@@ -144,11 +144,17 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   const obs = status?.observations || doctor?.data || {};
   const observations = { total: obs.total ?? obs.observations ?? 0, active: obs.active ?? 0 };
   // 数据后端:doctor.data.backend;issues 里有 data 类问题=不健康。
-  // 20261126 用户裁定口径:后端不可知/项目未建(backend=unknown/unavailable,「No project detected」类
-  // issue)=初始态或无项目,不是故障 → 黄灯(降级提示);只有确证的存储损坏/degraded/unavailable 才红。
+  // 20261126 用户裁定口径:后端不可知/项目未建=初始态或无项目,不是故障 → 黄灯(降级提示);
+  // 只有确证的存储损坏/degraded 才红。
+  // 20261127 二修(0.2.27 测试机实证):上轮只兜了 backend=unknown 分支,漏了 issue 文本路——
+  // 「No project detected — data status unavailable.」「requires a git repo」含 data/project 字样,
+  // 正则误判不健康 → 红。no-project/git-repo 类 issue 是环境初始态,与「存储损坏」区分:先剔除
+  // no-project 类文本再判 data 类问题;剔除后无 data 类问题但 backend 仍 unknown/unavailable → 黄。
   const issues = Array.isArray(doctor?.issues) ? doctor.issues : [];
+  const noProject = (i) => /no project|requires a git repo|git repo to establish/i.test(JSON.stringify(i));
+  const dataIssues = issues.filter((i) => !noProject(i));
   const dataBackend = String(doctor?.data?.backend || 'unknown');
-  const dataHealthy = !issues.some((i) => /data|sqlite|store|backend/i.test(JSON.stringify(i)));
+  const dataHealthy = !dataIssues.some((i) => /data|sqlite|store|backend/i.test(JSON.stringify(i)));
   const data = {
     backend: dataBackend,
     healthy: dataHealthy,
@@ -268,8 +274,38 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy 
   return out;
 }
 
-/** 采集主流程:resolve CLI → spawn status/doctor --json(只取 stdout)→ 归一。fail-open。 */
-export async function collectMemorixStatus({ home = os.homedir(), resourcesPath = null, project = process.cwd(), timeoutMs = 30_000, dataDir = null } = {}) {
+/** 采集主流程:resolve CLI → spawn status/doctor --json(只取 stdout)→ 归一。fail-open。
+ *  project 解析(20261127 修:托盘 cwd 固定在安装目录,非 git 目录 → Memorix 判 no-project,
+ *  数据后端灯误红、记忆量恒 0):--project 显式 > env CODE_INDEX_MEMORIX_PROJECT > 配置 roots 首个
+ *  在盘目录 > cwd。roots 均不在盘/未配置时回落 cwd(保持旧行为,灯由 no-project 黄灯口径兜底)。 */
+export function resolveMemorixProject({ project = null, moduleDir = here } = {}) {
+  if (project) return project;
+  if (process.env.CODE_INDEX_MEMORIX_PROJECT) return process.env.CODE_INDEX_MEMORIX_PROJECT;
+  try {
+    for (const r of memorixConfigRoots(moduleDir)) {
+      try { if (fs.existsSync(r) && isGitRoot(r)) return r; } catch { /* 下一候选 */ }
+    }
+  } catch { /* 配置不可读回落 cwd */ }
+  return process.cwd();
+}
+
+/** 读 data/code-index.config.json 的 roots(极简,与 loadConfig 同文件同键;不引整份 loadConfig
+ *  是因其 process.exit(1) 语义不适合托盘微 CLI——解析失败按无 roots 处理,fail-open)。 */
+function memorixConfigRoots(moduleDir) {
+  try {
+    const DATA_DIR = resolveLayout({ moduleDir, cwd: process.cwd() }).dataDir;
+    const j = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8'));
+    return Array.isArray(j.roots) ? j.roots.filter(Boolean) : [];
+  } catch { return []; }
+}
+
+function isGitRoot(dir) {
+  try { return fs.existsSync(path.join(dir, '.git')); } catch { return false; }
+}
+
+export async function collectMemorixStatus({ home = os.homedir(), resourcesPath = null, project = null, timeoutMs = 30_000, dataDir = null } = {}) {
+  // project 解析单源(20261127):显式参数 > env > 配置 roots 首个 git 目录 > cwd。
+  const proj = resolveMemorixProject({ project });
   const cli = resolveMemorixCli({ resourcesPath, home });
   const mcpRegistered = memorixMcpRegistered({ home });
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
@@ -283,7 +319,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
     try {
       // 跳过 memorix CLI 自重启 wrapper(与 memorix-hook.mjs 同源):托盘每分钟轮询这两个 spawn,
       // 实测 status 3992→2105ms、doctor 5238→3237ms,少一半的后台 CPU 占用
-      const r = spawnSync(cli.command, [...cli.args, sub, '--json', '--cwd', project], { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, cwd: project, env: { ...process.env, __MEMORIX_HEAP: '1' } });
+      const r = spawnSync(cli.command, [...cli.args, sub, '--json', '--cwd', proj], { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, cwd: proj, env: { ...process.env, __MEMORIX_HEAP: '1' } });
       return extractMemorixJson(r.stdout); // 只取 stdout;日志在 stderr,extractMemorixJson 防御兜底
     } catch { return null; }
   };
@@ -297,7 +333,7 @@ const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.reso
 if (directRun) {
   const argv = process.argv.slice(2);
   const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
-  const out = await collectMemorixStatus({ home: opt('--home', os.homedir()), project: opt('--project', process.cwd()), resourcesPath: opt('--resources', null) });
+  const out = await collectMemorixStatus({ home: opt('--home', os.homedir()), project: opt('--project', null), resourcesPath: opt('--resources', null) });
   process.stdout.write(JSON.stringify(out) + '\n');
   process.exit(0); // 恒 0(只读,托盘解析 stdout)
 }
