@@ -1103,10 +1103,13 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
 // resources/node_modules/memorix(B1),装机态只免安装这一步,嵌入配置+三宿主 MCP 注册照做;
 // CLI 用 packed 入口(node 绝对路径+JS 入口,N102 口径),不探 PATH(测试机无全局 memorix)。
 // 20261125 二次拍板:CLI 模式也不占全局 npm——installMemorixLocal 装进 code-index/vendor/memorix(与随包同构)。
+// 20261126 用户裁定(修复语义 per-host):MCP 注册/嵌入配置跟随 --hooks 门控——面板修复按钮只修本工具,
+// 不再代写其余宿主的 MCP。--hooks 未指定(resolveHookTargets 默认三套全接)时保持全注册(首装/向导全量)。
 {
   const packedCli = PACKED_INSTALL ? resolvePackedMemorixCli({}) : null;
   const mx = PACKED_INSTALL ? { installed: !!packedCli } : installMemorixLocal({});
   if (mx.installed) {
+    const hookTools = resolveHookTargets(parsedArgs.hooks);
     let cfgModelIn = null;
     try { cfgModelIn = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8'))?.modelIn; } catch { /* 无配置 */ }
     const chosen = (modelInArg || cfgModelIn) || 'local';
@@ -1114,12 +1117,18 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
     console.error(`  [ok] Memorix 嵌入配置(${chosen === 'local' ? 'CPU/8118 jina 768d' : 'GPU/11434 qwen 1024d'}):${cfg.note}(${cfg.file})`);
     const inj = syncMemorixInject({});
     if (inj.synced) console.error(`  [ok] Memorix 注入档:${inj.note}(${inj.file})`);
-    const mcp = ensureMemorixMcp({ cli: packedCli });
-    console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(ZCode):${mcp.note}`);
-    const qmcp = ensureQoderMemorixMcp({ cli: packedCli });
-    console.error(`  [${qmcp.registered ? 'ok' : 'note'}] Memorix MCP(Qoder):${qmcp.note}`);
-    const cmcp = ensureCursorMemorixMcp({ cli: packedCli });
-    console.error(`  [${cmcp.registered ? 'ok' : 'note'}] Memorix MCP(Cursor):${cmcp.note}`);
+    if (hookTools.includes('zcode')) {
+      const mcp = ensureMemorixMcp({ cli: packedCli });
+      console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(ZCode):${mcp.note}`);
+    } else console.error('  [note] Memorix MCP(ZCode):本次 --hooks 未含 zcode,跳过(per-host 修复语义)');
+    if (hookTools.includes('qoder')) {
+      const qmcp = ensureQoderMemorixMcp({ cli: packedCli });
+      console.error(`  [${qmcp.registered ? 'ok' : 'note'}] Memorix MCP(Qoder):${qmcp.note}`);
+    } else console.error('  [note] Memorix MCP(Qoder):本次 --hooks 未含 qoder,跳过(per-host 修复语义)');
+    if (hookTools.includes('cursor')) {
+      const cmcp = ensureCursorMemorixMcp({ cli: packedCli });
+      console.error(`  [${cmcp.registered ? 'ok' : 'note'}] Memorix MCP(Cursor):${cmcp.note}`);
+    } else console.error('  [note] Memorix MCP(Cursor):本次 --hooks 未含 cursor,跳过(per-host 修复语义)');
   }
 }
 }
@@ -1359,10 +1368,13 @@ export function cleanCursorWorkspaceHooks(root) {
   ok(`[${path.basename(root)}] Cursor 工作区钩子已清理${fileGone ? '(空壳 hooks.json 已删除)' : ''}(钩子在用户级 ~/.cursor/hooks.json)`);
 }
 
-/** GUI 子系统中继 exe(闪窗方案 C' 本地等效,2026-11-13):ZCode 每条钩子入口经它启动 node,
- *  入口(GUI 子系统,永不分配控制台)与子进程(CREATE_NO_WINDOW)双双零闪,stdout 契约不变,
- *  超时由 Job Object 级联回收。缺 exe 且为 Windows 时用系统 csc 现编;exe 过期(源码改过没重编)仅 init 主流程重编替换;
- *  编不出:无 exe 回退 node 直启(仅剩入口闪),有过期 exe 则沿用(缺新能力但不闪窗)。 */
+/** GUI 子系统中继 exe(闪窗方案 C' 本地等效,2026-11-13;2026-11-26 退役,保留作兜底)。
+ *  【当前状态】运行时不使用:ZCode 3.18.2 已给钩子 spawn 加 windowsHide,且不用 KILL_ON_JOB_CLOSE
+ *  级联杀,中继的两个存在理由都消失 → rewriteZcodeUserHooks 默认 relayExe=null 走 node 直启。
+ *  打包也不含编译产物(见 tray/electron-builder.yml 的 "!bin/hook-relay.exe")。
+ *  【兜底用途】源码 hook-relay.cs 仍在包内:若将来 ZCode 回归闪窗/级联杀,三种方式可重新启用——
+ *  ①init 传 relayExe:'auto';②调用方显式传 exe 路径;③本函数会按需用系统 csc 现编(无需发布新包)。
+ *  编不出时回退 node 直启(仅剩入口闪窗),不影响功能。 */
 export const HOOK_RELAY_EXE = path.join(here, 'bin', 'hook-relay.exe');
 export const HOOK_RELAY_CS = path.join(here, 'hook-relay.cs');
 
@@ -1419,7 +1431,8 @@ export function ensureHookRelay({ rebuild = false, exe = HOOK_RELAY_EXE, cs = HO
 }
 
 function zcodeProcess(script, timeoutMs, statusMessage, extraArgs = [], relayExe = null) {
-  // C'(2026-11-13):有中继时入口换成 GUI 子系统 exe(零闪),脚本进 args;无中继回退 node 直启
+  // 2026-11-26 relay 退役:默认 node 直启(ZCode 3.18.2 已带 windowsHide,不再闪窗)。
+  // 仅当显式传 relayExe(兜底启用钩子中继)时改走 GUI 子系统 exe,脚本进 args。
   const scriptPosix = script.split(path.sep).join('/');
   if (relayExe) return { type: 'process', command: relayExe.split(path.sep).join('/'), args: [scriptPosix, ...extraArgs], timeoutMs, statusMessage };
   return { type: 'process', command: 'node', args: [scriptPosix, ...extraArgs], timeoutMs, statusMessage };
@@ -1565,7 +1578,8 @@ function qoderAgentUsageScanSource(hooksDir) {
 export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, rebuildRelay = false } = {}) {
   // 2026-11-26 relay 退役:ZCode 3.18.2 已修闪窗(钩子 spawn 带 windowsHide)且不用 KILL_ON_JOB_CLOSE
   // (JobObject 仅 SILENT_BREAKAWAY_OK),node 直启既不闪窗也不杀后台——relay 的两个存在理由都消失。
-  // 默认 null=node 直启;显式传路径=回退 relay 形(新版 ZCode 若回归闪窗/级联杀时用);'auto'=ensureHookRelay 实况(历史兼容)。
+  // 默认 null=node 直启(生产唯一路径)。hook-relay.cs 保留作兜底:显式传 exe 路径或 'auto'
+  // 才会启用中继形(新版 ZCode 若回归闪窗/级联杀时用);'auto'=ensureHookRelay 按需现编。
   const relay = relayExe === 'auto' ? ensureHookRelay({ rebuild: rebuildRelay }).relay : relayExe;
   const cfgPath = path.join(home, '.zcode', 'cli', 'config.json');
   let cfg = {};
@@ -1792,6 +1806,7 @@ export function disciplineItems({ rel, dataRel, packed = false }) {
     P(13, '**修复复盘自更新**:按缺陷文档修完 bug 后,除回写缺陷文档(第 12 条)与归档修复日志(第 14 条)外,还须复盘本轮踩到的问题(缺陷可能已在工作区修过/断言空跑/守卫没进门禁链/文档行号漂移/范围外的坑等),把可互鉴的教训写成「触发条件→下次先做什么」追加进本仓 `bugfix-sop.md` 的「注意事项」(定位顺序:仓根目录,无则 `tools/`;只增不删,失效条目标【已废】),并在同文件「复盘流水」追加本轮小结——小结必须写「本轮用上了哪几条既有 N」,至少一条真实复用。开工前先读该文件,避免重复犯同样的错;两处均无该文件时,首次修复时按「作业规程 / 注意事项 / 复盘流水」三段骨架创建(铺在仓根目录)。`bugfix-sop.md` 是可演进的作业细则,本纪律段是它的索引与强制入口'),
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
+    P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
   ];
   return items;
 }
@@ -1904,7 +1919,9 @@ currentStep = 'user-hooks(用户级钩子接线)';
 log(`\n[user] 用户级钩子接线(${hookTools.join(', ')})`);
 if (hookTools.includes('zcode')) {
   currentStep = 'zcode-virtual-entry(ZCode auto 档播种)';
-  rewriteZcodeUserHooks({ rebuildRelay: true });
+  // relay 已退役(2026-11-26):默认 relayExe=null 走 node 直启,不传 rebuildRelay——
+  // 传了也不会编(rebuildRelay 只在 relayExe==='auto' 分支被消费),留着会误导读者以为还在用中继。
+  rewriteZcodeUserHooks({});
   // autoName 不传(2026-11-07 定影语义):现有 auto 系名原样保持,改名权只在会话开启钩子
   const vp = ensureVirtualProviderEntry();
   // 播种/同步时函数内已打过日志,这里只补"无事发生"的说明,避免重复两行

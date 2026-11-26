@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { extractMemorixJson } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
+import { resolveLayout } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -95,6 +96,29 @@ export async function probeMemorixEndpoint({ home = os.homedir(), timeoutMs = 12
   }
 }
 
+/** 从 CLI 解析结果回溯 memorix 真实 package.json 版本(20261126):CLI 入口(JS 路径在 cli.args 首个
+ *  .js)沿目录链向上找 node_modules/memorix/package.json(packed/vendor/staged/全局 npm 同构);
+ *  读不到(裸命令名/自装布局)返回 null。纯函数供单测(entryPath/readFile 注入)。 */
+export function memorixCliPackageVersion(cli, { readFile = (p) => JSON.parse(fs.readFileSync(p, 'utf8')) } = {}) {
+  const entry = Array.isArray(cli?.args) ? cli.args.find((a) => typeof a === 'string' && /\.js$/i.test(a)) : null;
+  if (!entry) return null;
+  let dir = path.dirname(path.resolve(entry));
+  for (let i = 0; i < 8; i++) {
+    // 入口在 <pkg>/dist/cli/index.js → package.json 在入口向上最多三级;沿链找 node_modules/memorix/package.json
+    const cand = path.join(dir, 'package.json');
+    if (path.basename(path.dirname(dir)) === 'memorix' || path.basename(dir) === 'memorix') {
+      try {
+        const pkg = readFile(cand);
+        if (pkg && typeof pkg === 'object' && typeof pkg.version === 'string') return pkg.version;
+      } catch { /* 继续向上 */ }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
+}
+
 /** 归一 memorix status+doctor JSON → 面板灯契约(纯函数,单测注入假 JSON)。
  *  status/doctor 任一缺失按可得字段降级;全缺=installed:false。
  *  endpointUp(可选,true/false/null):端点真探活结果;false 时嵌入灯强制 red(维度缓存假绿防线)。 */
@@ -119,11 +143,19 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   };
   const obs = status?.observations || doctor?.data || {};
   const observations = { total: obs.total ?? obs.observations ?? 0, active: obs.active ?? 0 };
-  // 数据后端:doctor.data.backend;issues 里有 data 类问题=不健康
+  // 数据后端:doctor.data.backend;issues 里有 data 类问题=不健康。
+  // 20261126 用户裁定口径:后端不可知/项目未建(backend=unknown/unavailable,「No project detected」类
+  // issue)=初始态或无项目,不是故障 → 黄灯(降级提示);只有确证的存储损坏/degraded/unavailable 才红。
   const issues = Array.isArray(doctor?.issues) ? doctor.issues : [];
-  const dataBackend = doctor?.data?.backend || 'unknown';
+  const dataBackend = String(doctor?.data?.backend || 'unknown');
   const dataHealthy = !issues.some((i) => /data|sqlite|store|backend/i.test(JSON.stringify(i)));
-  const data = { backend: dataBackend, healthy: dataHealthy, state: dataHealthy ? 'green' : 'red' };
+  const data = {
+    backend: dataBackend,
+    healthy: dataHealthy,
+    state: dataHealthy
+      ? (['unknown', 'unavailable'].includes(dataBackend) ? 'yellow' : 'green')
+      : 'red',
+  };
   // 代码记忆图谱(2026-11-26 用户裁定:取消该状态灯,改为文字信息)
   // 理由:freshness(stale/suspect)是「内容新鲜度」而非运行状态——代码一改,旧符号必然不再被索引,
   // stale>0 是恒真条件,当灯看只会误导(用户明确「不能准确反映 Memorix 运行状态」)。故:
@@ -158,7 +190,10 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   // 冲突
   const conflictsFound = doctor?.conflicts?.found === true || (Array.isArray(status?.rules?.conflicts) && status.rules.conflicts.length > 0);
   const conflicts = { found: conflictsFound, state: conflictsFound ? 'red' : 'green' };
-  const version = doctor?.autoUpdate?.currentVersion || null;
+  // 版本(20261126 用户裁定):CLI 入口真实 package.json 版本优先——上游 dist 的 getCliVersion() 写死
+  // `true ? "1.10.3" : pkg.version`(恒 1.10.3,真值在死分支),doctor.autoUpdate.currentVersion 随之
+  // 错报;CLI args 里首个 .js 入口沿 node_modules/memorix/package.json 回溯真实版本,读不到回落自报值。
+  const version = memorixCliPackageVersion(cli) || doctor?.autoUpdate?.currentVersion || null;
   // 总灯:任一红=red;黄=yellow;全绿=green。2026-11-26 起 freshness 不进聚合(见 codeMemory 注释),
   // 但 parserErrors 作为真故障单列进聚合。
   const parts = [embedding.state, data.state, codeMemory.parserErrorState, maintenance.state, conflicts.state];
@@ -203,9 +238,13 @@ export function memorixMcpPerHost({ home = os.homedir() } = {}) {
  *  返回 {zcode,qoder,cursor} 各 green/red/absent。纯读快照+TCP 探活,fail-open。 */
 export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy = null } = {}) {
   const out = { zcode: 'absent', qoder: 'absent', cursor: 'absent' };
+  // 兜底单源(20261126 修复):原硬编码 ~/.tokensaver/data 与 config.mjs resolveLayout 真实布局分裂——
+  // dev 布局 data 在仓根 data/、packed 在 %LOCALAPPDATA%\TokenSaver\data,硬编码两处都读不到 → 恒 absent。
+  // 现走 resolveLayout({moduleDir}) 单源推导(moduleDir 即本文件目录,packed 布局下 moduleDir 在
+  // resources/node_modules/code-index,resolveLayout 自判 isInsideNodeModules 归用户目录)。
+  const dir = dataDir || process.env.CODE_INDEX_DATA_DIR || resolveLayout({ moduleDir: here, cwd: process.cwd() }).dataDir;
   let snap = null;
   try {
-    const dir = dataDir || process.env.CODE_INDEX_DATA_DIR || path.join(os.homedir(), '.tokensaver', 'data');
     snap = JSON.parse(fs.readFileSync(path.join(dir, 'routing', 'proxy-upstreams.json'), 'utf8'));
   } catch { return out; /* 无快照=全 absent */ }
   const hostHas = { zcode: false, qoder: false, cursor: false };
@@ -219,7 +258,6 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy 
   if (typeof probeProxy === 'function') proxyUp = !!probeProxy(proxyPort);
   else {
     try {
-      const dir = dataDir || process.env.CODE_INDEX_DATA_DIR || path.join(os.homedir(), '.tokensaver', 'data');
       const pj = JSON.parse(fs.readFileSync(path.join(dir, 'usage', 'proxy.pid'), 'utf8'));
       if (pj?.pid) { try { process.kill(pj.pid, 0); proxyUp = true; } catch { proxyUp = false; } }
     } catch { proxyUp = false; }
