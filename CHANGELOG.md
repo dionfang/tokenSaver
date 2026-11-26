@@ -7,6 +7,13 @@
 
 ### 新增
 
+**托盘客户端 0.2.27:修复按钮 per-host 语义 + auto 灯点亮链 + 记忆面板口径**
+- 工具接入状态「修复」按钮严格 per-host:按 `--hooks <host>` 只修该工具的钩子与 Memorix MCP 注册,不再代写其余两端的 MCP(测试机反馈:点 ZCode 修复把三端都"修好"违背修复语义)
+- 修复即点亮 auto 灯:修复按钮修完主动同步上游快照(snapshot-refresh),此前快照仅由会话钩子惰性生成——新装机/刚接好钩子时 auto 灯恒灰,须等一次会话
+- 修复链/状态微 CLI 子进程显式注入托盘侧解析的数据目录 env:测试机实证钩子可继承安装器残留的机器级 CODE_INDEX_DATA_DIR(ProgramData),快照写错目录致代理 502、auto 灯恒 absent
+- 动态路由 auto 灯数据目录兜底改布局单源(resolveLayout):原硬编码路径在 dev/安装两种布局下都读不到快照,灯恒 absent
+- 跨会话记忆数据后端 unknown/unavailable 判黄灯(项目未建/初始态非故障);版本号改沿 CLI 入口回溯 package.json 真值(上游 memorix CLI 自报恒 1.10.3 死分支,实际 1.10.4)
+
 **记账口径:超上下文拦截节约封顶(contextCapTokens)**
 - 超上下文大文件(如 13MB dist 产物)的全量 Read 即使放行也会被上游 context-length 拒绝,按 bytes/4 全额记账高估(实弹:单文件记 3.3M tokens、×2 迭代=9.9M 虚账);单事件节约改为 min(bytes/4, 上下文上限)——入口一次(Read deny/改写/Prefetch 转正/Bash)与 computeAccumulation 的迭代放大、void 退款同源封顶,防退款大于入账
 - 新增配置键 `contextCapTokens`(code-index.config.json,默认 1000000),Read 守卫与模型状态句同一取值链;历史账不重写,仅向前生效
