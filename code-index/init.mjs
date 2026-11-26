@@ -1183,13 +1183,20 @@ export function isCodeIndexHookRef(value) {
   const s = String(value || '').replace(/\\/g, '/');
   // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
   if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close)\.mjs(?:\s+\S+)?$/.test(s)) return true;
+  // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
+  // 位置后 herePosix 兜底失效,旧条目(含 relay exe 形)清不掉,与新条目并存成 13 条。
+  if (/(?:^|\/)session-start\.mjs(?:\s+\S+)?$/.test(s)) return true;
+  // hook-relay exe 补册(20261126):relay 已退役,历史 relay 形条目(command=bin/hook-relay.exe,
+  // 脚本进 args)在 rewrite 清理时须整体识别——exe 不带 .mjs 后缀,此前名单全漏。
+  // 收窄:必须处于 code-index/tokensaver 目录链下(与下方 names.mjs 同一目录约束),防误伤他人同名 exe。
+  if (/(?:^|\/)(?:code-index|tokensaver)\/bin\/hook-relay(?:-\w+)?\.exe(?:\s+\S+)?$/.test(s)) return true;
   // 路A(2026-11-25):Memorix 记忆钩子。ZCode 直挂 memorix-hook.mjs;Qoder 每事件 memorix-hook-<event>.mjs;Cursor 单文件 memorix-hook-cursor.mjs(可带 --event=)
   if (/(?:^|\/)memorix-hook(?:-[A-Za-z]+)?\.mjs(?:\s+\S+)?$/.test(s)) return true;
   // settings.json 里存的是整条命令(`node .qoder/hooks/...`),.qoder 前是空格而非 /,故前缀要含空白和引号
   if (/(?:^|[\s/"'])\.qoder(?:-cn)?\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard|read-nudge|turn-close)\.mjs(?:\s+\S+)?$/.test(s)) return true;
   if (/(?:^|[\s/"'])\.zcode\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard)\.mjs$/.test(s)) return true;
   const dir = path.basename(here).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const names = 'agent-usage|agent-usage-scan|auto|commit-refresh|prompt-guard|read-guard|read-nudge|snapshot-refresh|warm|output-savings|turn-close|memorix-hook';
+  const names = 'session-start|agent-usage|agent-usage-scan|auto|commit-refresh|prompt-guard|read-guard|read-nudge|snapshot-refresh|warm|output-savings|turn-close|memorix-hook';
   if (new RegExp(`(?:^|/)(?:code-index|tokensaver|${dir})/(?:${names})\\.mjs$`).test(s)) return true;
   const herePosix = here.replace(/\\/g, '/');
   return s.includes(herePosix + '/') || s.endsWith(herePosix);
