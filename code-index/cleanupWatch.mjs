@@ -4,8 +4,8 @@
  *
  * 为什么需要看护:ZCode 的钩子只有七个事件(SessionStart / UserPromptSubmit / PreToolUse /
  * PermissionRequest / PostToolUse / PostToolUseFailure / Stop),**没有 SessionEnd**——
- * 宿主进程退出时没有任何回调能拿到"我要走了"这个信号。而 Ollama 的 keep_alive 默认 2h、
- * transformers.js 常驻进程空闲 2h 才自退,于是宿主关了模型还在后台占着显存。
+ * 宿主进程退出时没有任何回调能拿到"我要走了"这个信号。Ollama 的 keep_alive 默认 2h,
+ * transformers.js 常驻进程按 TokenSaver 的 OLLAMA_KEEP_ALIVE(默认 24h)空闲自退,于是宿主关了模型还在后台占着显存。
  * 本模块补这个洞:会话开始时拉起一个脱离父进程的看护,盯住宿主进程;宿主退出即卸掉本地模型。
  *
  * 判"宿主已退出"的口径(2026-11-08 实弹修正):**祖先链上的进程全死**且**机器上没有宿主应用在跑**。

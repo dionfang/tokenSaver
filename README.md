@@ -1,17 +1,30 @@
 # TokenSaver
 客户端下载 
-[https://gitcode.com/dionfang/TokenSaver/releases/download/v2.0.0/TokenSaver-Setup-0.2.24.exe](url)
+[https://gitcode.com/dionfang/TokenSaver/releases/download/v2.0.0/TokenSaver-Setup-0.2.27.exe](url)
 ## 中文项目简介
 
 ### 项目简介
 
 TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。
 
-**模块一:省耗记账(Token Ledger)**——为代码库建语义检索索引,Agent 定位代码只读需要的区间;过长的整文件读取会被守卫改写为语义最相关区间,选不出才拒绝;每轮节约按 token 精确入账,会话状态句实时展示今日与累计。**Cursor、ZCode、Qoder 三端通用**。
+#### 各 Agent 工具的模块支持一览
+
+| Agent 工具 | 模块一:省耗记账(Token Ledger) | 模块二:动态模型路由(AutoTier) | 模块三:跨会话记忆(Memorix) |
+|---|:---:|:---:|:---:|
+| ZCode | ✓ | ✓ | ✓ |
+| Qoder | ✓ | ✓ | ✓ |
+| Cursor | ✓ | ✗ | ✓ |
+| TRAE | ✓ | ✗ | ✓ |
+
+- **✓ 支持**:该工具由安装程序自动接线(`init` 写入用户级钩子与 MCP 注册),装完即用。
+- **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
+  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor 与 TRAE 不满足:TRAE 的模型清单在服务端(本地取不到,无法按难度换模型),Cursor 不提供自定义模型清单。内置模型一律不参与路由。
+
+**模块一:省耗记账(Token Ledger)**——为代码库建语义检索索引,Agent 定位代码只读需要的区间;过长的整文件读取会被守卫改写为语义最相关区间,选不出才拒绝;每轮节约按 token 精确入账,会话状态句实时展示今日与累计。
 
 **模块二:动态模型路由(AutoTier)**——本地代理即自定义模型端点,客户端多出一个虚拟模型档位 `auto`;选中它的会话由代理按 prompt 难度四档定档(R1-R4,以 R3=1x 为基准),贵模型只在必要时使用;自进化闭环持续降本。**仅 ZCode 与 Qoder 支持,且只对以自定义模型接入的供应商生效——供应商清单允许混合协议(Anthropic Messages / OpenAI Chat Completions / OpenAI Responses),但连续 `auto` 激活段只同协议透传;显式模型请求保留跨协议桥接能力**。
 
-**模块三:跨会话记忆(Memorix)**——内置记忆层让 Agent 跨会话、跨工具记住项目知识:会话开始默认 full 档直接注入整份记忆简报(所有项目生效,确保跨会话记忆到场),续接/压缩恢复时用户输入再注前情;工具调用/会话结束自动捕获沉淀(只读/检索类噪声前置过滤不落库);嵌入复用本仓模型零新增下载,切换运行模式自动同步记忆嵌入配置;记忆数据存本机 SQLite 归用户所有,卸载不删。**Cursor、ZCode、Qoder 三端 MCP 接入**。注入是否真到达模型可用 `node tools/checkCursorMemorix.mjs` 读 Cursor 钩子日志分三层(接线/执行/产出)判定,不靠询问模型。
+**模块三:跨会话记忆(Memorix)**——内置记忆层让 Agent 跨会话、跨工具记住项目知识:会话开始默认 full 档直接注入整份记忆简报(所有项目生效,确保跨会话记忆到场),续接/压缩恢复时用户输入再注前情;工具调用/会话结束自动捕获沉淀(只读/检索类噪声前置过滤不落库);嵌入复用本仓模型零新增下载,切换运行模式自动同步记忆嵌入配置;记忆数据存本机 SQLite 归用户所有,卸载不删。**ZCode / Qoder / Cursor / TRAE 四端 MCP 接入**。注入是否真到达模型可用 `node tools/checkCursorMemorix.mjs` 读 Cursor 钩子日志分三层(接线/执行/产出)判定,不靠询问模型。
 
 适合在本地代码库上用 Agent 开发。默认推荐**桌面客户端(托盘守护程序)**安装,无需命令行;纯命令行只是不装守护程序时的备选。一个 TokenSaver 可以用 `--roots` 索引多个目录。代码、分块和向量写在本机 `data/`,不进入 git。
 
@@ -30,7 +43,7 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。
 #### 动态模型路由(要点)
 
 - 会话选 `auto` 虚拟模型即启用;每轮按难度定档 R1-R4,R1 为 sticky 基准,宽限/阶段粘住/切换税门控压低换档频率;短确认/短指令等续接轮沿用阶段档不拆阶段。
-- 定档链:词法底档(品牌三档表 + 轻量后缀降档)→ 本地判定模型双臂救回(R1 升 R2、R2 升 R3);R4 唯一入口=显式点名旗舰模型。费率以 R3=1x 为基准(R1≈0.05x / R2≈0.5x / R4≈3.6x),长期实测综合费率 ≈0.15x。
+- 定档链:词法底档(品牌三档表 + 轻量后缀降档)→ 本地判定模型双臂救回(R1 升 R2、R2 升 R3);R4 唯一正常入口=显式点名旗舰模型。auto 的 sticky 基准例外:R1-R3 全不可用而仅 R4 有货时取最低有货档 R4 并带 warn,不是分类失败自动升 R4。费率以 R3=1x 为基准(R1≈0.05x / R2≈0.5x / R4≈3.6x),长期实测综合费率 ≈0.15x。
 - 上游 429/配额墙同轮滑链或降档;门控连续拦截满 3 次疲劳放行。
 - 协议边界:连续 `auto` 激活段只选协议标签明确匹配入站的供应商,不转信封;首个干净成功的 auto 请求按入站协议建锁,续接/重试/升档均留在锁内。同段改入口协议返回 409 且不打上游;显式模型请求立即结束 auto 段并清锁,之后重新启用 auto 按当时入站协议建锁并重新定档(不继承显式段留下的模型)。未知协议供应商不进 auto 池。
 - 自进化闭环:真实流量自动生长黄金集,每 6h 学习信号权重与门槛,折外过门控自动晋升,成本恶化自动回滚。
@@ -38,9 +51,9 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。
 
 #### 跨工具会话记忆(要点)
 
-- 内置 Memorix 记忆层(替代 OpenViking):本地安装进 code-index/vendor/memorix 隔离区(不占全局 npm,客户端模式随安装包内置);ZCode/Qoder/Cursor 三端 MCP 接入,编辑器内即用记忆工具;会话开始默认 full 档注入整份记忆简报(所有项目;改 ~/.memorix/config.toml 的 inject 或项目根 memorix.toml 可换 minimal/silent),续接/压缩恢复时用户输入再注前情;工具调用/会话结束自动捕获沉淀(只读/检索类噪声前置过滤),跨会话、跨工具共享。
+- 内置 Memorix 记忆层(替代 OpenViking):本地安装进 code-index/vendor/memorix 隔离区(不占全局 npm,客户端模式随安装包内置);ZCode/Qoder/Cursor/TRAE 四端 MCP 接入,编辑器内即用记忆工具;会话开始默认 full 档注入整份记忆简报(所有项目;改 ~/.memorix/config.toml 的 inject 或项目根 memorix.toml 可换 minimal/silent),续接/压缩恢复时用户输入再注前情;工具调用/会话结束自动捕获沉淀(只读/检索类噪声前置过滤),跨会话、跨工具共享。
 - 嵌入复用本仓模型,零新增下载:CPU 模式指本地常驻端点(jina 768d),GPU 模式指 Ollama(qwen3-embedding 1024d);切换运行模式时预热自动同步记忆嵌入配置(仅重写工具生成段,用户自定义不覆盖),并结束持有旧配置的常驻记忆 MCP 进程——宿主随即按注册条目重拉,无需手动重启。记忆数据本体存 SQLite 与嵌入模型无关,切换不丢数据;维度不同的向量索引分表共存,切回即恢复。
-- 记忆嵌入端点每次采集真探活:端点连不上记忆灯判红(维度缓存假绿防线);端点暂不可达时记忆写入照常、检索降级词法,恢复后自动回血。
+- 记忆嵌入端点每次采集真探活:端点连不上记忆灯判红(维度缓存假绿防线);端点暂不可达时记忆写入照常、检索降级词法,恢复后自动回血。数据后端 unknown/unavailable 或 no-project/非 git 环境判黄(初始态,不是存储故障),确证存储损坏才判红;图谱 freshness 只显示文字,不参与健康灯,parserErrors>0 仍判红。Memorix 探测项目按 `--project` > `CODE_INDEX_MEMORIX_PROJECT` > 配置 roots 首个在盘 git 目录 > cwd 解析。
 - 数据归用户:`~/.memorix/`(SQLite);卸载工具只摘钩子/MCP/配置,数据保留可手动删。历史知识可用 `node tools/memorix-import-docs.mjs` 一次性导入(幂等台账去重)。
 
 ### 环境
@@ -69,9 +82,9 @@ ollama pull tev1:0.8b
 
 安装包随 Release 发布:在线包 ≈225MB(三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
-首次配置走安装向导五步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
+首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
-之后由托盘守护程序负责日常运行:四组状态灯 + 面板反映索引与三个本地模型状态;「更新」按钮下载最新公共决策包并上传本地决策包(本地不存在时静默跳过);应用升级走托盘菜单「检查应用更新」(差量下载 + sha512 完整性门)。全程无需命令行。
+之后由托盘守护程序负责日常运行:四组状态灯 + 面板反映索引与三个本地模型状态;「更新」按钮下载最新公共决策包并上传本地决策包(本地不存在时静默跳过);工具接入状态的「修复」按宿主独立执行,只修该端钩子与 Memorix MCP,并主动同步上游快照让 auto 灯及时点亮;应用升级走托盘菜单「检查应用更新」(差量下载 + sha512 完整性门)。全程无需命令行。
 
 两类数据落点:①向量索引数据(分块/向量/配置/记账账本)在 `%LOCALAPPDATA%\TokenSaver\data`;②模型文件在 `%USERPROFILE%\.tokensaver\hf-cache`(cpu 模式的三权重,由安装器/向导下载),gpu 模式的模型由 Ollama 自管(默认 `%USERPROFILE%\.ollama\models`)。
 
@@ -121,7 +134,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--set-roots`:逗号分隔目录**整表替换**(与 `--roots` 的合并语义相反;可重复传,传空=清空)。
 
-`--hooks`:`all` | `cursor` | `zcode` | `qoder`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围:省耗记账三端都装,动态模型路由只装 ZCode 与 Qoder。
+`--hooks`:`all` | `detected` | `cursor` | `zcode` | `qoder` | `trae`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围:省耗记账四端都装,动态模型路由只装 ZCode 与 Qoder。
 
 `--model-in`:`ollama` 或 `local`,写入 `modelIn`,不改模型名。新建配置时不传则为 `local`,已有配置不传则保持原路径。
 
@@ -153,6 +166,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 | `jsonWhitelist` | 允许收录的 json 文件名 |
 | `maxFileBytes` | 单文件上限,默认 `819200` |
 | `readMaxLines` | 全量 Read 行数上限,默认 `300`。设得很大等于关掉拦截 |
+| `contextCapTokens` | 超上下文大文件单次拦截节约上限,默认 `1000000`;只向前生效,不回填历史账 |
 | `chunk` | `targetLines` 70,`maxLines` 120,`overlapLines` 10,`minTail` 15 |
 | `staleNonGitMs` | 非 git 目录重建间隔,毫秒,默认 `86400000` |
 | `embedCpuThreads` | 本地嵌入的 CPU 线程上限。默认 `min(4, max(2, 物理核数/4))`;`0`=全核 |
@@ -161,7 +175,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 #### modelRouting(动态模型路由配置)
 
-`modelRouting` 段由 init 自动生成骨架(`enabled` 默认 `true`),**已有配置不覆盖**;只认 `data/code-index.config.json`。常用配置项:
+`modelRouting` 段由 init 自动生成骨架(`enabled` 默认 `true`),**已有显式值原样保留,缺失的可选键只补默认骨架**;只认 `data/code-index.config.json`。常用配置项:
 
 | 键 | 说明 |
 |---|---|
@@ -199,11 +213,24 @@ MIT。
 
 TokenSaver is a local agent productivity tool with three core feature modules.
 
-**Module 1: Token Ledger (省耗记账)** — builds a semantic search index over the codebase so the agent reads only the spans it needs; over-long full-file reads are rewritten to the closest semantic range, denied only when nothing fits; every turn's savings are accounted in tokens and shown live in the session status line. **Works on all three clients: Cursor, ZCode, and Qoder.**
+#### Module support per agent tool
+
+| Agent tool | Module 1: Token Ledger (省耗记账) | Module 2: Dynamic Model Routing (AutoTier) | Module 3: Cross-session Memory (Memorix) |
+|---|:---:|:---:|:---:|
+| ZCode | ✓ | ✓ | ✓ |
+| Qoder | ✓ | ✓ | ✓ |
+| Cursor | ✓ | ✗ | ✓ |
+| TRAE | ✓ | ✗ | ✓ |
+
+- **✓ supported**: the installer wires this tool automatically (init writes the user-level hooks and MCP registration) — it works right after install.
+- **✗ not supported**: the capability does not hold on that tool, its status lamp stays grey, and nothing is auto-injected.
+  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor and TRAE do not qualify: TRAE's model list lives on the server (not readable locally, so it cannot switch models by difficulty), and Cursor exposes no custom-model list. Built-in models never take part in routing.
+
+**Module 1: Token Ledger (省耗记账)** — builds a semantic search index over the codebase so the agent reads only the spans it needs; over-long full-file reads are rewritten to the closest semantic range, denied only when nothing fits; every turn's savings are accounted in tokens and shown live in the session status line.
 
 **Module 2: Dynamic Model Routing (AutoTier)** — the local proxy doubles as a custom-model endpoint and the client gains a virtual model tier `auto`; sessions that select it are dispatched across four difficulty tiers (R1-R4, with R3 = 1x as base), so expensive models run only when needed; a self-evolution loop keeps reducing cost. **ZCode and Qoder only, and only for providers wired in as custom models — the provider inventory may mix protocols (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses), but a continuous `auto` activation segment is same-protocol pass-through only; explicit-model requests retain cross-protocol bridging.**
 
-**Module 3: Cross-session Memory (Memorix)** — a built-in memory layer lets the agent remember project knowledge across sessions and across tools: session start defaults to the full injection tier, pushing a complete memory brief into context for every project so cross-session memory actually lands; continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new memories (read-only / search noise is pre-filtered and never stored); embedding reuses this repo's models with zero extra downloads and syncs automatically on mode switches; memory data lives in local SQLite owned by the user and survives uninstall. **MCP wiring on all three clients: Cursor, ZCode, and Qoder.** Whether an injection actually reaches the model can be verified with `node tools/checkCursorMemorix.mjs`, which reads Cursor's own hook log and judges it in three layers (wiring / execution / payload) instead of asking the model.
+**Module 3: Cross-session Memory (Memorix)** — a built-in memory layer lets the agent remember project knowledge across sessions and across tools: session start defaults to the full injection tier, pushing a complete memory brief into context for every project so cross-session memory actually lands; continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new memories (read-only / search noise is pre-filtered and never stored); embedding reuses this repo's models with zero extra downloads and syncs automatically on mode switches; memory data lives in local SQLite owned by the user and survives uninstall. **MCP wiring on all four clients: ZCode, Qoder, Cursor and TRAE.** Whether an injection actually reaches the model can be verified with `node tools/checkCursorMemorix.mjs`, which reads Cursor's own hook log and judges it in three layers (wiring / execution / payload) instead of asking the model.
 
 Built for agent-based development on local repositories. The **desktop client (tray guardian)** is the recommended install — no command line needed; the pure CLI is the fallback for when you prefer not to install the guardian. One TokenSaver can index several directories with `--roots`. Chunks and vectors stay in a local `data/` directory and are not committed to git.
 
@@ -222,7 +249,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 #### Dynamic model routing (key points)
 
 - Selecting the `auto` virtual model enables it; each turn is tiered R1-R4, with R1 as the sticky base and grace / phase stickiness / a switch-tax gate damping tier changes. Short continuation turns keep the current phase tier instead of splitting a new phase.
-- Tiering chain: a lexical base tier (brand three-grade table + lightweight-suffix demotion) is rescued by the always-local judge model in two arms (R1 → R2, R2 → R3); R4 is never reached by auto-escalation — the only entry is explicitly naming a flagship model. Rates use R3 = 1x as base (R1≈0.05x / R2≈0.5x / R4≈3.6x), with the long-run blended rate measured at ≈0.15x.
+- Tiering chain: a lexical base tier (brand three-grade table + lightweight-suffix demotion) is rescued by the always-local judge model in two arms (R1 → R2, R2 → R3); R4 is never reached by auto-escalation — the only normal entry is explicitly naming a flagship model. One auto-base exception applies: when R1-R3 are all unavailable and only R4 has stock, `resolveAutoBase` selects the cheapest available tier, R4, with a warning; this is availability fallback, not classification-driven escalation. Rates use R3 = 1x as base (R1≈0.05x / R2≈0.5x / R4≈3.6x), with the long-run blended rate measured at ≈0.15x.
 - Upstream 429 / quota walls trigger a same-turn chain slide or downgrade; the gate releases by fatigue after 3 consecutive blocks.
 - Protocol boundary: a continuous `auto` activation segment uses only providers explicitly tagged with the inbound protocol and never rewrites envelopes. The first clean auto success locks that segment to its inbound protocol; continuations, retries and upgrades stay inside it. An inbound-protocol change within the segment returns 409 without contacting an upstream. An explicit-model request ends the segment and clears the lock; re-enabling auto establishes a new lock from the then-current inbound protocol and re-grades from scratch (it does not inherit the explicit segment's model). Unknown-protocol providers are excluded from auto.
 - Self-evolution loop: real traffic grows the golden set automatically; every 6h weights and thresholds are learned, out-of-fold gate passing auto-promotes, and cost regressions auto-roll back.
@@ -232,7 +259,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 - Built-in Memorix memory layer (replacing OpenViking): installed locally into the isolated code-index/vendor/memorix directory (no global npm footprint; the client install bundles it inside the package); MCP wiring on ZCode/Qoder/Cursor puts memory tools inside the editor; session start defaults to the full tier and injects a complete memory brief for every project (switch via `inject` in ~/.memorix/config.toml or a project-root memorix.toml: minimal/silent), continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new ones (read-only / search noise pre-filtered) — shared across sessions and across tools.
 - Embedding reuses this repo's models, zero extra downloads: CPU mode points at the local resident endpoint (jina 768d), GPU mode at Ollama (qwen3-embedding 1024d); warm-up syncs the memory embedding config on every mode switch (only tool-generated sections are rewritten; user customizations are never overwritten) and ends resident memory-MCP processes that still hold the old config — the host then re-pulls them from their registered entry, so no manual restart is needed. Memory records live in SQLite independently of the embedding model, so switching loses no data; vector indexes of different dimensions coexist in separate tables and resume on switch-back.
-- The memory embedding endpoint is genuinely probed on every status collection: an unreachable endpoint turns the memory lamp red (guard against dims-cache false green); while the endpoint is down, memory writes continue and retrieval degrades to lexical search, recovering automatically once it is back.
+- The memory embedding endpoint is genuinely probed on every status collection: an unreachable endpoint turns the memory lamp red (guard against dims-cache false green); while the endpoint is down, memory writes continue and retrieval degrades to lexical search, recovering automatically once it is back. An unknown/unavailable data backend or a no-project/non-git environment is yellow (initial state, not storage failure); only confirmed storage damage is red. Graph freshness is text-only and excluded from health lamps, while parserErrors>0 still turns the lamp red. Memorix resolves its probe project as `--project` > `CODE_INDEX_MEMORIX_PROJECT` > the first existing git directory in configured roots > cwd.
 - Data belongs to the user: `~/.memorix/` (SQLite); uninstalling the tool only removes hooks/MCP/config and keeps the data (delete manually if desired). Historical knowledge can be imported once via `node tools/memorix-import-docs.mjs` (idempotent ledger dedup).
 
 ### Requirements
@@ -261,9 +288,9 @@ If the model names were changed in `code-index/config.mjs`, pull those names ins
 
 The installer ships with the Release: the online package ≈225MB (three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
-First-time setup runs the five-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
+First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 
-Afterwards the tray guardian handles day-to-day operation: four status lamps + panel reflect the index and the three local models; the "update" button downloads the latest public decision pack and uploads the local one (silently skipped when the local pack is absent); app upgrades go through the tray menu "check for app updates" (differential download + sha512 integrity gate). No command line needed.
+Afterwards the tray guardian handles day-to-day operation: four status lamps + panel reflect the index and the three local models; the "update" button downloads the latest public decision pack and uploads the local one (silently skipped when the local pack is absent); "repair" in tool-access status runs per host, fixing only that host's hooks and Memorix MCP registration and actively refreshing the upstream snapshot so the auto lamp can turn green promptly; app upgrades go through the tray menu "check for app updates" (differential download + sha512 integrity gate). No command line needed.
 
 Two kinds of data live in fixed locations: (1) vector-index data (chunks / vectors / config / ledgers) in `%LOCALAPPDATA%\TokenSaver\data`; (2) model files in `%USERPROFILE%\.tokensaver\hf-cache` (the three CPU-mode weights, downloaded by the installer/wizard), while gpu-mode models are managed by Ollama itself (default `%USERPROFILE%\.ollama\models`).
 
@@ -313,7 +340,7 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--set-roots`: comma-separated directories that **replace the whole list** (opposite of `--roots`, which merges; repeatable; an empty value clears it).
 
-`--hooks`: `all` | `cursor` | `zcode` | `qoder`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": the Token Ledger installs on all three clients, dynamic model routing on ZCode and Qoder only.
+`--hooks`: `all` | `detected` | `cursor` | `zcode` | `qoder` | `trae`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": the Token Ledger installs on all four clients, dynamic model routing on ZCode and Qoder only.
 
 `--model-in`: `ollama` or `local`. It writes `modelIn` and does not change model names. Omitted on a new config, the path is `local`; omitted when a config already exists, the current path is kept.
 
@@ -345,6 +372,7 @@ Project settings live in `data/code-index.config.json`, beside `code-index/`. Ke
 | `jsonWhitelist` | JSON filenames allowed into the index |
 | `maxFileBytes` | Per-file size cap. Default `819200` |
 | `readMaxLines` | Line cap for a full-file Read. Default `300`. A very large value turns the guard off |
+| `contextCapTokens` | Per-event savings cap for over-context files. Default `1000000`; forward-only, never rewrites historical accounting |
 | `chunk` | `targetLines` 70, `maxLines` 120, `overlapLines` 10, `minTail` 15 |
 | `staleNonGitMs` | Non-git directory rebuild interval, in milliseconds. Default `86400000` |
 | `embedCpuThreads` | CPU thread cap for local embedding. Default `min(4, max(2, cores/4))`; `0` = all cores |
@@ -353,7 +381,7 @@ Project settings live in `data/code-index.config.json`, beside `code-index/`. Ke
 
 #### modelRouting (dynamic model routing config)
 
-The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`), and **an existing config is never overwritten**; it is read only from `data/code-index.config.json`. Common keys:
+The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`); **existing explicit values are preserved, and only missing optional keys receive default scaffolding**. It is read only from `data/code-index.config.json`. Common keys:
 
 | Key | Meaning |
 |---|---|

@@ -170,3 +170,22 @@ export function atomicWriteFileSync(file, data) {
 export function atomicWriteJsonSync(file, obj, space = 2) {
   atomicWriteFileSync(file, JSON.stringify(obj, null, space));
 }
+
+/** crash-tail 安全 JSONL append(20261127 修 P1 S12-N1/N3):既有文件末字节非换行(进程崩溃留半行)时
+ *  先补一个换行再写,保证首条新记录独立可解析,不粘到半行上。空文件/正常换行结尾零额外开销。
+ *  只读末字节(O(1)),不整读文件。调用方自行 catch(记账旁路不阻断主流程)。 */
+export function appendJsonlCrashSafe(file, text) {
+  let needNL = false;
+  try {
+    const st = fs.statSync(file);
+    if (st.size > 0) {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const b = Buffer.alloc(1);
+        fs.readSync(fd, b, 0, 1, st.size - 1);
+        needNL = b[0] !== 0x0a;
+      } finally { fs.closeSync(fd); }
+    }
+  } catch { /* 文件不存在=空,直接写 */ }
+  fs.appendFileSync(file, (needNL ? '\n' : '') + text);
+}

@@ -79,12 +79,20 @@ export function vectorStoreNeedsEmbed(backend, wantModel) {
   const emb = vectorPaths(backend).emb;
   if (!meta || meta.model !== wantModel || !fs.existsSync(emb)) return { need: true, meta };
   if (vectorSignatureStale(meta)) return { need: true, meta };
+  // S7-F1(20261127 修):dim 必须有限正整数——NaN/0/负数/字符串曾让字节差比较恒 false(fail-open),
+  // 错维向量被当新鲜库,检索按错维切片静默产出垃圾相似度。
+  const dim = Number(meta.dim);
+  if (!Number.isFinite(dim) || !Number.isInteger(dim) || dim <= 0) return { need: true, meta, reason: 'meta.dim 非有限正整数' };
   // S12-C11(2026-11-10 落地):meta.dim 与 embeddings.bin 实际字节数自洽校验(f32le:pairedN*dim*4)。
-  // 夜审实测:手改 meta.dim 后需要重嵌却照常放行 → 检索按错维切片,静默产出垃圾相似度。
+  // S7-F1(20261127 修):paired 缺失/空/读取异常不再 fail-open——不可自洽校验=不可信,转 need:true。
+  let pairedN = 0;
   try {
-    const pairedN = fs.readFileSync(vectorPaths(backend).paired, 'utf8').split('\n').filter(Boolean).length;
-    const expectBytes = pairedN * Number(meta.dim) * 4;
+    pairedN = fs.readFileSync(vectorPaths(backend).paired, 'utf8').split('\n').filter(Boolean).length;
+  } catch { return { need: true, meta, reason: 'paired 快照缺失或不可读' }; }
+  if (!pairedN) return { need: true, meta, reason: 'paired 快照为空' };
+  try {
+    const expectBytes = pairedN * dim * 4;
     if (Math.abs(fs.statSync(emb).size - expectBytes) > 4) return { need: true, meta, reason: 'dim 与 embeddings.bin 字节数不符' };
-  } catch { /* paired 清单缺失等场景:维持现行为 */ }
+  } catch { return { need: true, meta, reason: 'embeddings.bin 不可 stat' }; }
   return { need: false, meta };
 }

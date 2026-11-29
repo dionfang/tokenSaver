@@ -139,7 +139,7 @@ function respond(obj) {
  * 兼容两种载荷:ZCode(toolResponse.stdoutBytes/stdout)与 Cursor(tool_output 为字符串或 {output})。
  * opts: stateDir 覆盖状态目录(测试密闭);account=false 跳过记账(测试)。
  */
-export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, 'read-guard'), account = true, statusRefresh = true } = {}) {
+export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, 'read-guard'), account = true, statusRefresh = true, host = 'zcode' } = {}) {
   let payload = {};
   try {
     payload = JSON.parse(String(stdinText != null ? stdinText : await new Promise((resolve) => {
@@ -165,9 +165,10 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
       toolResponse = typeof to === 'string' ? { stdout: to }
         : (typeof to.output === 'string' ? { stdout: to.output, stdoutBytes: Number(to.outputBytes) || undefined } : to);
     }
+    const toolName = payload.llm_tool_name || payload.llmToolName || payload.toolName || payload.tool_name;
     const r = evaluateNudge({
       hookEventName: payload.hookEventName || payload.hook_event_name,
-      toolName: payload.toolName || payload.tool_name,
+      toolName,
       toolInput: payload.toolInput || payload.tool_input,
       toolResponse,
       history,
@@ -190,7 +191,6 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
     // 检索事件归属:Bash 里跑的 search.mjs 先落了无主 Search 事件;主会话的 PostToolUse 按命令原文认领,
     // 之后 modelStatus 才能对该事件做会话累计修正。子代理无钩子,检索事件保持无主(只记入口一次)。
     try {
-      const toolName = payload.toolName || payload.tool_name;
       const cmd = (payload.toolInput || payload.tool_input)?.command;
       if ((toolName === 'Bash' || toolName === 'Shell') && typeof cmd === 'string' && cmd.includes('search.mjs')) {
         const ref = findSearchEventRef(readReadEvents(), cmd, Date.now());
@@ -209,14 +209,19 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
         if (fresh) context = context ? `${context}\n${fresh}` : fresh;
       } catch { /* 刷新失败不影响导航注入 */ }
     }
-    const result = context ? { additionalContext: context } : {};
+    const hookEventName = payload.hookEventName || payload.hook_event_name || 'PostToolUse';
+    const result = !context ? {} : host === 'trae'
+      ? { hookSpecificOutput: { hookEventName, additionalContext: context } }
+      : { additionalContext: context };
     respond(result);
     return result;
   } catch { respond({}); return {}; }
 }
 
 async function main() {
-  await runReadNudge({});
+  const hostIdx = process.argv.indexOf('--host');
+  const host = hostIdx >= 0 ? process.argv[hostIdx + 1] : (process.env.CODE_INDEX_HOST || 'zcode');
+  await runReadNudge({ host });
   process.exit(0);
 }
 

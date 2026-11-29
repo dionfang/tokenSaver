@@ -19,7 +19,7 @@ import { ensureLocalResident, stopLocalResident } from './localResident.mjs';
 import { registerWarmed } from './warmedRegistry.mjs';
 import { embedBusy } from './embedGate.mjs'; // S4-F3(2026-11-11 夜审):busy 判定单源化
 import { pidAlive } from './proc.mjs';
-import { syncMemorixEmbedding, killStaleMemorixServe, resolveMemorixCliForInit } from './init.mjs'; // 切档同步 Memorix 嵌入端点 + 结束旧 serve 进程(init 有 directRun 守卫,import 无副作用)
+import { syncMemorixEmbedding, killStaleMemorixServe, resolveMemorixCliForInit, memorixSyncAllowed } from './init.mjs'; // 切档同步 Memorix 嵌入端点 + 结束旧 serve 进程(init 有 directRun 守卫,import 无副作用)
 
 const cfg = loadConfig();
 const MODELS_CFG = cfg.models;
@@ -119,12 +119,17 @@ if (backend === 'local') {
 // 幂等:受管模板段才重写,用户自定义不动;已同步 no-op 不打日志。
 // 配置真改写时同步结束「指向旧安装路径」的 memorix serve 长驻进程(上游无配置热重载,实测 vendor dist:
 // resetProvider 零调用点 + toml 缓存无失效入口),宿主 MCP 客户端随 stdio 断开重连并按注册条目重拉 → 新入口生效。
+// 门闩(2026-11-29):仅默认数据目录 + 数据配置显式写 modelIn 时同步;沙盒/缺省一律跳过,防误改真实 ~/.memorix/config.toml。
 try {
-  const mx = syncMemorixEmbedding({ modelIn: cfg.modelIn });
-  if (mx.synced) {
-    console.error(`[ok] Memorix 嵌入配置${mx.note}(${mx.file})`);
-    const cli = resolveMemorixCliForInit({});
-    killStaleMemorixServe({ newEntry: cli?.args?.[0] || '', cfgChangedAt: mx.changedAt || Date.now(), onInfo: console.error });
+  if (!memorixSyncAllowed()) {
+    console.error('[info] 非默认数据目录或未显式写 modelIn,跳过 Memorix 嵌入同步(防沙盒数据目录误改真实 ~/.memorix/config.toml)');
+  } else {
+    const mx = syncMemorixEmbedding({ modelIn: cfg.modelIn });
+    if (mx.synced) {
+      console.error(`[ok] Memorix 嵌入配置${mx.note}(${mx.file})`);
+      const cli = resolveMemorixCliForInit({});
+      killStaleMemorixServe({ newEntry: cli?.args?.[0] || '', cfgChangedAt: mx.changedAt || Date.now(), onInfo: console.error });
+    }
   }
 } catch { /* fail-open,不阻预热 */ }
 

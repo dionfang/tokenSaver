@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * 模型判定档案参数标定(2026-11-09 v3 方案 §2):用本机 240 条黄金集评测数据
+ * 模型判定档案参数标定(2026-11-09 v3 方案 §2):用固定 240 行评测集
  * (data/routing/decision-model-eval.jsonl,tev1 列)对 ollama:tev1:* 档案的
- * arm1.minConf / window 与 signing.min / twoVote 做网格回放,产出标定依据。
+ * arm1.minConf / window 与 signing.min / twoVote 做网格回放,黄金证据按 id 从 golden-set.jsonl 关联;产出标定依据。
  *
  * ⚠ 口径近似(报告须如实标注):eval 数据的 tev1 票是**三任务类**判定(TYPE_CRITERIA),
  * 而 arm1/arm2 走**四档**判定(TIER_CRITERDA);本标定按 type→R 档设计映射
@@ -54,7 +54,7 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
   const evalRows = readJsonl(path.join(dataDir, 'routing', 'decision-model-eval.jsonl'));
   const golden = readJsonl(path.join(dataDir, 'routing', 'golden-set.jsonl'));
   const gmap = new Map(golden.map((r) => [r.id, r]));
-  // 后端列:tev1(ollama systemone)/strands(本地常驻 ONNX q8)——同一套标定流程,只换判定列。
+  // 后端列:tev1(ollama systemone)/strands(本地常驻 ONNX q4f16 当前指针;q8 仅历史备档)——同一套标定流程,只换判定列。
   const COL = backend === 'strands' ? 'strands' : 'tev1';
   const rows = evalRows.map((r) => ({
     id: r.id, truth: r.truthTier || TYPE2TIER[r.truth] || null,
@@ -138,7 +138,7 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
   const lines = [
     `# 模型判定档案参数标定报告(${COL} 后端)`,
     '',
-    `> 生成:${new Date().toISOString()}|样本:${rows.length} 条黄金集评测行(R1/R2 真值)|判定列:${COL}|数据源 decision-model-eval.jsonl`,
+    `> 生成:${new Date().toISOString()}|样本:${rows.length} 条固定评测集行(R1/R2 真值;S6-F13 20261127:实际为 decision-model-eval.jsonl 固定 240 行,非黄金集——黄金证据按 id 关联且持续增长)|判定列:${COL}|数据源 decision-model-eval.jsonl`,
     '> ⚠ 口径近似:eval 的 tev1 票是**三任务类**判定,arm1/arm2 走**四档**判定;本报告按 type→R 设计映射(multi→R2,routine/light→R1)近似 arm1 行为,故 arm2 命中不可标定(见 §2)。',
     '> 代签侧"标签一致率"以 humanLabel 为代理 —— humanLabel 本身是合议弱真值(决策票参与过),该指标**含循环性**,只作同口径横比,不作绝对质量结论。',
     '',

@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { kickWatchdogIfStale } from './memorixWatchdog.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -83,8 +84,9 @@ export function extractMemorixInjection(stdout) {
 
 /** 捕获类事件(2026-11-26 用户裁定):上游这些分支只落 observation、output 无 systemMessage,
  *  宿主拿到的必然是 {}——等它纯属白等,而 memorix CLI 每次启动约 2-3s(13MB bundle + 128 模块,与内容无关)。
- *  只列 ZCode 实际挂载的捕获事件;未列入的事件一律同步,新增挂载默认走慢而正确的路径。 */
-export const CAPTURE_ONLY_EVENTS = new Set(['PostToolUse', 'Stop']);
+ *  只列实际挂载的捕获事件;未列入的事件一律同步,新增挂载默认走慢而正确的路径。
+ *  2026-11-27 TRAE 接入:加 PostCompact(与 Stop 同语义,压缩后立即落 observation)。 */
+export const CAPTURE_ONLY_EVENTS = new Set(['PostToolUse', 'Stop', 'PostCompact']);
 
 /** 捕获前置过滤(2026-11-26 收紧口径):上游 STORAGE_POLICY/isTrivialCommand 硬编码、无按工具关捕获的配置,
  *  噪声流水("Ran: grep…"/"Changed package.json")只能在我们这侧挡。命中即回 {} 不 spawn,省 ~2s CLI 启动。
@@ -113,7 +115,7 @@ const CODEINDEX_READONLY_RE = /^node\s+(?:"[^"]*"|'[^']*'|\S*[/\\])?(search|anno
 export function shouldCaptureEvent(event, payload) {
   if (!CAPTURE_FILTER_EVENTS.has(event)) return true; // 注入类/未知事件恒放行
   if (!payload || typeof payload !== 'object') return true; // 形状不认 → fail-open 放行
-  const tool = String(payload.tool_name ?? payload.toolName ?? '').trim();
+  const tool = String(payload.llm_tool_name || payload.llmToolName || payload.tool_name || payload.toolName || '').trim();
   if (tool) {
     if (CAPTURE_DROP_TOOLS.has(tool)) return false;
     if (/^mcp__memorix__/i.test(tool)) return false; // 记忆自身 MCP 调用不回灌
@@ -199,6 +201,7 @@ const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.reso
 if (directRun) {
   const argv = process.argv.slice(2);
   const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
+  kickWatchdogIfStale(); // 守护 control plane:心跳陈旧才分离拉起(同步只读,fail-open)
   let stdinJson = '';
   try { stdinJson = fs.readFileSync(0, 'utf8'); } catch { /* 无 stdin */ }
   const ev = opt('--event', '');

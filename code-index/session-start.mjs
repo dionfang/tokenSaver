@@ -25,18 +25,33 @@ const run = (script, timeoutMs) => spawnSync(process.execPath, [path.join(here, 
   stdio: ['ignore', 'pipe', 'inherit'], // stderr 透传(日志可见性不变);stdout 捕获做合并
 });
 
-// 先 snapshot-refresh:重抓路由库存 + auto 条目自愈,恒回 {}(不透传,只吃掉它的 stdout)
-run('snapshot-refresh.mjs', 10000);
-
-// 再 auto:预热前置(2026-11-12)后的主链,cleanup/warm/保鲜 build/状态句都在里面
-let out = {};
-const auto = run('auto.mjs', 400000);
-const lines = String(auto.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
-for (let i = lines.length - 1; i >= 0; i--) {
-  try {
-    const j = JSON.parse(lines[i]);
-    if (j && typeof j === 'object' && Object.keys(j).length) { out = j; break; }
-  } catch { /* 非 JSON 行(理论上 stdout 不该有)继续向前找 */ }
+export function formatSessionStartOutput(out, host) {
+  if (host !== 'trae' || typeof out?.additionalContext !== 'string') return out;
+  const { additionalContext, ...rest } = out;
+  return { ...rest, hookSpecificOutput: { ...(out.hookSpecificOutput || {}), hookEventName: 'SessionStart', additionalContext } };
 }
-process.stdout.write(JSON.stringify(out) + '\n');
-process.exit(0);
+
+export function runSessionStart() {
+  // 先 snapshot-refresh:重抓路由库存 + auto 条目自愈,恒回 {}(不透传,只吃掉它的 stdout)
+  run('snapshot-refresh.mjs', 10000);
+
+  // 再 auto:预热前置(2026-11-12)后的主链,cleanup/warm/保鲜 build/状态句都在里面
+  let out = {};
+  const auto = run('auto.mjs', 400000);
+  const lines = String(auto.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const j = JSON.parse(lines[i]);
+      if (j && typeof j === 'object' && Object.keys(j).length) { out = j; break; }
+    } catch { /* 非 JSON 行(理论上 stdout 不该有)继续向前找 */ }
+  }
+  return out;
+}
+
+const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (directRun) {
+  const hostIdx = process.argv.indexOf('--host');
+  const host = hostIdx >= 0 ? process.argv[hostIdx + 1] : (process.env.CODE_INDEX_HOST || 'zcode');
+  process.stdout.write(JSON.stringify(formatSessionStartOutput(runSessionStart(), host)) + '\n');
+  process.exit(0);
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 三端钩子配置状态判定(tray 方案 §5.3.4,2026-11-15):ZCode/Cursor/Qoder 用户级钩子是否接线正确。
+ * 四端钩子配置状态判定(tray 方案 §5.3.4,2026-11-15):ZCode/Cursor/Qoder/TRAE 用户级钩子是否接线正确。
  *   node hooksStatus.mjs [--home <dir>]     # stdout JSON;exit 恒 0(只读,托盘解析 stdout)
  * 单一真源铁律:谓词复用 init.mjs 现成 export(isOurZcodeHook/isCodeIndexHookRef),判定=写入逻辑的镜像,
  * 禁止复制正则;数据面只读宿主配置与转发器文件,不 import modelStatus(避免拉起 Ollama 探测,§20.2-P3-3)。
@@ -10,13 +10,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isOurZcodeHook, isCodeIndexHookRef, qoderUserDir, USER_FORWARDER_FILES } from './init.mjs';
+import { isOurZcodeHook, isCodeIndexHookRef, qoderUserDir, USER_FORWARDER_FILES, traeHookPlan } from './init.mjs';
+
+const TRAE_PLAN = traeHookPlan();
 
 /** init.mjs 各端装配的预期事件清单(判定=写入镜像;改动 rewrite*UserHooks 时同步此表)。 */
 const EXPECTED_EVENTS = {
   zcode: ['SessionStart', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
   cursor: ['sessionStart', 'beforeSubmitPrompt', 'preToolUse', 'beforeShellExecution', 'postToolUse', 'postToolUseFailure', 'afterAgentResponse', 'afterFileEdit', 'afterMCPExecution'],
   qoder: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'Stop'],
+  trae: [...new Set(TRAE_PLAN.map((g) => g.event))],
 };
 
 /** 每个事件至少要有这么多条本模块钩子(与 init rewrite* 写入条数一致,含路A memorix 记忆钩子)。
@@ -132,9 +135,36 @@ const assessQoder = (home) => {
   });
 };
 
-/** 纯判定(供单测与 CLI):{ zcode, cursor, qoder }。 */
+const assessTrae = (home) => {
+  const configPath = path.join(home, '.trae-cn', 'hooks.json');
+  const cfgRes = readJson(configPath);
+  if (cfgRes.missing || cfgRes.broken) return lamp('trae', configPath, cfgRes, {});
+  const hooks = cfgRes.cfg?.hooks && typeof cfgRes.cfg.hooks === 'object' ? cfgRes.cfg.hooks : {};
+  const missingEvents = [], brokenRefs = [];
+  let fullyMissing = 0;
+  for (const ev of EXPECTED_EVENTS.trae) {
+    const entries = Array.isArray(hooks[ev]) ? hooks[ev] : [];
+    const actual = entries.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])
+      .filter((h) => isCodeIndexHookRef(h?.command))
+      .map((h) => ({ matcher: g.matcher, type: h.type, command: h.command, timeout: h.timeout })));
+    if (!actual.length) fullyMissing++;
+    const unmatched = [...actual];
+    let complete = true;
+    for (const g of TRAE_PLAN.filter((item) => item.event === ev)) for (const h of g.hooks) {
+      const idx = unmatched.findIndex((a) => a.matcher === g.matcher && a.type === h.type && a.command === h.command && a.timeout === h.timeout);
+      if (idx < 0) complete = false;
+      else unmatched.splice(idx, 1);
+    }
+    if (unmatched.length) complete = false; // 计划完整但残留旧钩子同样判黄;第三方条目已在 actual 外排除
+    if (!complete) missingEvents.push(ev);
+    for (const h of actual) for (const ref of scriptRefsIn(h.command)) if (!fs.existsSync(ref)) brokenRefs.push(ref);
+  }
+  return lamp('trae', configPath, cfgRes, { missingEvents, brokenRefs, forwardersMissing: [], form: 'node', totalEvents: EXPECTED_EVENTS.trae.length, fullyMissing });
+};
+
+/** 纯判定(供单测与 CLI):{ zcode, cursor, qoder, trae }。 */
 export function assessHooksStatus({ home = os.homedir() } = {}) {
-  return { zcode: assessZcode(home), cursor: assessCursor(home), qoder: assessQoder(home) };
+  return { zcode: assessZcode(home), cursor: assessCursor(home), qoder: assessQoder(home), trae: assessTrae(home) };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

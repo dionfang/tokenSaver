@@ -209,8 +209,8 @@ export const DEFAULT_CONFIG = {
   // decisionModel(v4 2026-11-09 本地化收口):决策票恒本地判定(modelIn=ollama 打 models.decision
   //   tev1:0.8b / modelIn=local 打常驻 models.localDecision Strands q4f16),零远程调用、零 key 依赖;
   //   旧键 model/providers/chunkSize/rRef 已废弃不读——实弹定档 arm1/arm2 参数与代签门槛全部走
-  //   模型判定档案(resolveDecisionProfile:默认表 tev1 0.4/strands 0.4+FALLBACK,data JSON
-  //   modelRouting.decisionModel.profiles 可覆盖)。四票合议口径见 autoLabel.mjs 头注;
+  //   模型判定档案(resolveDecisionProfile:默认表 tev1 0.4/strands 0.4+FALLBACK;权威参数来自
+  //   代码档案表 → 服务器档案层,客户端 config profiles 覆盖通道已移除)。四票合议口径见 autoLabel.mjs 头注;
   //   失败自动跳闸(断路器),恢复=人工 --probe 探活或下次会话启动自动探活;
   //   独立复核 CLI(node decisionModel.mjs --review-golden)只出报告不改量尺。
   // maxPhaseTurns(2026-11-04 自 switchGuard 迁出):升档阶段最多持续的人类轮数,到顶回主循环;

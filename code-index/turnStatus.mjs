@@ -66,7 +66,9 @@ export async function freshStatusLine({ stateDir = path.join(DATA_DIR, 'read-gua
       prevTurnId: turn ? turn.turnId : (st.prevTurnId ?? null),
       at: now,
     });
-    return `[code-index] 状态(本轮实时值,回复末尾原样附上):${relay}`;
+    // 2026-11-28 用户定:只返回 ⚙ 状态句本身,去掉前缀"[code-index] 状态(本轮实时值,回复末尾原样附上):";
+    // 取不到模型(无【】段)仍返回 relay,只是没有【模型】段。
+    return relay;
   } catch { return null; }
 }
 

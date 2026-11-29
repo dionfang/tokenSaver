@@ -1,7 +1,7 @@
 /**
  * local 路径的常驻进程:把 jina 嵌入和 bge 精排留在这个进程里。
  * warm.mjs 拉起后自己会退出;检索和嵌入连 127.0.0.1,避免每次重新加载。
- * 空闲时限读 config.mjs 的 OLLAMA_KEEP_ALIVE(默认 2h),与 Ollama 驻留一致。模型名只认 config.mjs。
+ * 空闲时限读 config.mjs 的 OLLAMA_KEEP_ALIVE(默认 24h);Ollama 服务自身 keep_alive 默认仍为 2h。模型名只认 config.mjs。
  * 直接运行即当服务;被 import 时只提供客户端。
  */
 import fs from 'node:fs';
@@ -40,7 +40,14 @@ function keepAliveMs(text) {
 export async function openaiEmbeddingsResponse(body, pipe) {
   const input = body?.input;
   // 空字符串=无内容,与空数组同判 400(空串不该产生一条"向量全由 padding 决定"的嵌入)
-  const texts = typeof input === 'string' ? (input.trim() ? [input] : null) : Array.isArray(input) ? input.map(t => String(t)) : null;
+  // S14-N2(20261127):数组元素逐项校验——旧实现统一 String(t),['ok',''] / [null] / [{}] 都变成
+  // 合法字符串并返回 200 与向量,等于把非法成员静默嵌入。标量路径保持既有空串 400 语义。
+  let texts = null;
+  if (typeof input === 'string') texts = input.trim() ? [input] : null;
+  else if (Array.isArray(input)) {
+    if (!input.every((t) => typeof t === 'string' && t.trim())) return { status: 400, payload: { error: 'input 数组成员须为非空字符串' } };
+    texts = input;
+  }
   if (!texts?.length || texts.length > 64) return { status: 400, payload: { error: 'input 须为字符串或 1..64 条数组' } };
   const out = await pipe(texts, { pooling: 'mean', normalize: true });
   const data = out.tolist().map((embedding, index) => ({ object: 'embedding', index, embedding }));

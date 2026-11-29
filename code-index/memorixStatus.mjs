@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { extractMemorixJson } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
 import { resolveLayout } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
+import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -69,6 +70,29 @@ export function memorixEmbeddingEndpoint({ home = os.homedir() } = {}) {
       if (m?.[1] === 'model') model = m[2];
     }
     return baseUrl ? { baseUrl, model } : null;
+  } catch { return null; }
+}
+
+/** 读 ~/.memorix/config.toml [agent] 段(蒸馏 LLM,2026-11-28 面板回显用):provider/model/base_url
+ *  平铺键极简解析(与 memorixEmbeddingEndpoint 同口径);api_key 不回显(只回 configured: true/false,
+ *  面板只需知道配没配 key,不把密钥读进渲染层)。读不到/无段 → null。 */
+export function memorixAgentConfig({ home = os.homedir() } = {}) {
+  try {
+    const text = fs.readFileSync(path.join(home, '.memorix', 'config.toml'), 'utf8');
+    const lines = text.split('\n');
+    const s = lines.findIndex((l) => l.trim() === '[agent]');
+    if (s < 0) return null;
+    const out = { provider: null, model: null, baseUrl: null, apiKey: false };
+    for (let i = s + 1; i < lines.length; i++) {
+      if (/^\s*\[/.test(lines[i])) break;
+      const m = /^\s*(provider|model|base_url|api_key)\s*=\s*"([^"]*)"/.exec(lines[i]);
+      if (!m) continue;
+      if (m[1] === 'provider') out.provider = m[2];
+      if (m[1] === 'model') out.model = m[2];
+      if (m[1] === 'base_url') out.baseUrl = m[2];
+      if (m[1] === 'api_key' && m[2] && m[2] !== 'none') out.apiKey = true;
+    }
+    return out.provider || out.model || out.baseUrl ? out : null;
   } catch { return null; }
 }
 
@@ -200,10 +224,16 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   // `true ? "1.10.3" : pkg.version`(恒 1.10.3,真值在死分支),doctor.autoUpdate.currentVersion 随之
   // 错报;CLI args 里首个 .js 入口沿 node_modules/memorix/package.json 回溯真实版本,读不到回落自报值。
   const version = memorixCliPackageVersion(cli) || doctor?.autoUpdate?.currentVersion || null;
-  // 总灯:任一红=red;黄=yellow;全绿=green。2026-11-26 起 freshness 不进聚合(见 codeMemory 注释),
-  // 但 parserErrors 作为真故障单列进聚合。
+  // 总灯(2026-11-29 用户裁定 A):红灯只在「彻底不可用」=存储确证损坏(data red,新记忆完全写不进,
+  // 沉淀通道死掉)时亮;嵌入端点不可达/维护失败/冲突/语义解析失败都属降级或局部问题——子灯照红便于
+  // 定位,但总灯至多黄(刚安装未建库=data yellow 同属黄:环境初始态,不代表故障)。
+  // 2026-11-26 起 freshness 不进聚合(见 codeMemory 注释)。
+  // 判据:data.state==='red' ⇒ red;否则任一子项红或黄 ⇒ yellow;全绿 ⇒ green。
+  // 取舍理由:总灯是概览,子灯定位。若把任何子项红都上提为总红,新装机/端点未预热这类常见初始态会让
+  // 「跨会话记忆」整块常红,用户无法区分「真坏了」与「还没用起来」(20261129 面板实拍即此现象)。
   const parts = [embedding.state, data.state, codeMemory.parserErrorState, maintenance.state, conflicts.state];
-  const state = parts.includes('red') ? 'red' : (parts.includes('yellow') ? 'yellow' : 'green');
+  const state = data.state === 'red' ? 'red'
+    : (parts.includes('red') || parts.includes('yellow') ? 'yellow' : 'green');
   return {
     installed: true, cliPath: `${cli.command} ${cli.args.join(' ')}`.trim(), source: cli.source,
     embedding, observations, data, codeMemory, maintenance, conflicts,
@@ -216,12 +246,12 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
  *  任一在位即算注册——面板单灯口径,不按宿主细分。 */
 export function memorixMcpRegistered({ home = os.homedir() } = {}) {
   const per = memorixMcpPerHost({ home });
-  return per.zcode || per.qoder || per.cursor;
+  return per.zcode || per.qoder || per.cursor || per.trae;
 }
 
 /** per-host MCP 在位判定(阶段C 面板「工具接入状态」用):各宿主独立判,供 per-tool 记忆灯。 */
-export function memorixMcpPerHost({ home = os.homedir() } = {}) {
-  const out = { zcode: false, qoder: false, cursor: false };
+export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming') } = {}) {
+  const out = { zcode: false, qoder: false, cursor: false, trae: false };
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, '.zcode', 'cli', 'config.json'), 'utf8'));
     out.zcode = !!cfg?.mcp?.servers?.memorix;
@@ -236,14 +266,28 @@ export function memorixMcpPerHost({ home = os.homedir() } = {}) {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8'));
     out.cursor = !!cfg?.mcpServers?.memorix;
   } catch { /* 未配/非法 JSON */ }
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(appData, 'Trae CN', 'User', 'mcp.json'), 'utf8'));
+    out.trae = !!cfg?.mcpServers?.memorix;
+  } catch { /* 未配/非法 JSON */ }
   return out;
 }
 
-/** per-host 动态路由 auto 灯(阶段C,口径A 用户拍板):该 host 在 proxy-upstreams 快照里有路由供应商
- *  × 8117 代理可达。Cursor 无 auto 供应商→absent(它本就不走 auto 路由,如实反映)。
- *  返回 {zcode,qoder,cursor} 各 green/red/absent。纯读快照+TCP 探活,fail-open。 */
-export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy = null } = {}) {
-  const out = { zcode: 'absent', qoder: 'absent', cursor: 'absent' };
+/** per-host 动态路由 auto 灯(2026-11-28 用户裁定口径重定):
+ *  「auto 档动态模型路由」的基本要求(用户定档):auto 虚拟模型必须能被写进**工具内自定义模型清单**,
+ *  由本地代理透传做难度定档与换模型;工具的模型清单取不到(清单在服务端)或没有可透传的本地代理,
+ *  就**不做 auto 档虚拟模型的自动配置导入**,该工具的 auto 灯恒灰(不支持)。
+ *  ⇒ 支持 auto 路由的工具只有 ZCode 与 Qoder(各自模型清单本地可读+本地可写,可播种 auto 虚拟条目);
+ *    Cursor 与 TRAE 恒 absent(灰)。
+ *  支持端的口径(用户裁定):该工具有 auto 虚拟条目 + 快照里有带 Key 的路由供应商 + 代理在跑 = 绿;
+ *    有条目与供应商但代理没跑 = 红(代理离线);缺可路由供应商 = 黄(未配置供应商)。
+ *  返回 {zcode,qoder,cursor,trae} 各 green/yellow/red/absent。纯读快照+探活,fail-open。 */
+export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy = null, home = os.homedir() } = {}) {
+  // 支持 auto 档动态模型路由的宿主(单源,2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种
+  // auto 虚拟条目并由本地代理透传做难度定档与换模型。**不在此表的宿主(Cursor/TRAE)恒灰**:
+  // Cursor 本就不走 auto;TRAE 的模型清单在服务端、本地取不到 ⇒ 放弃该能力(与 Cursor 同档)。
+  const AUTO_SUPPORTED = ['zcode', 'qoder'];
+  const out = { zcode: 'absent', qoder: 'absent', cursor: 'absent', trae: 'absent' };
   // 兜底单源(20261126 修复):原硬编码 ~/.tokensaver/data 与 config.mjs resolveLayout 真实布局分裂——
   // dev 布局 data 在仓根 data/、packed 在 %LOCALAPPDATA%\TokenSaver\data,硬编码两处都读不到 → 恒 absent。
   // 现走 resolveLayout({moduleDir}) 单源推导(moduleDir 即本文件目录,packed 布局下 moduleDir 在
@@ -252,12 +296,38 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy 
   let snap = null;
   try {
     snap = JSON.parse(fs.readFileSync(path.join(dir, 'routing', 'proxy-upstreams.json'), 'utf8'));
-  } catch { return out; /* 无快照=全 absent */ }
-  const hostHas = { zcode: false, qoder: false, cursor: false };
+  } catch { snap = null; }
+  const hostHas = { zcode: false, qoder: false };
   for (const p of Object.values(snap?.providers || {})) {
     if (p?.enabled === false || !p?.apiKey) continue;
     const h = p?.host;
-    if (h === 'zcode' || h === 'qoder' || h === 'cursor') hostHas[h] = true;
+    if (h === 'zcode' || h === 'qoder') hostHas[h] = true;
+  }
+  // auto 虚拟条目是否在位(用户口径:入口在位才算「接入了 auto」):ZCode=provider_config.json 的 providerRules,
+  // Qoder=settings.json 的 providers 里含 auto 模型名的条目。二者都读不到 ⇒ 视为未注入。
+  const autoEntry = { zcode: false, qoder: false };
+  try {
+    // ZCode v2 目录定位与 modelRouteProxy.snapshotUpstreams 同口径:显式 home(≠本机)时直接拼路径,
+    // 否则走 resolveZcodeV2Dir 探测(它读本机主目录,沙箱 home 下会读串)。
+    const zcodeV2Dir = (home && home !== os.homedir())
+      ? path.join(home, '.zcode', 'v2')
+      : resolveZcodeV2Dir({ dataDir: dir }).dir;
+    const pc = JSON.parse(fs.readFileSync(path.join(zcodeV2Dir, 'provider_config.json'), 'utf8'));
+    const rules = pc?.config?.providerConfigRules?.providerRules || [];
+    autoEntry.zcode = rules.some((r) => {
+      const ids = r?.config?.personalModelIds || [];
+      return ids.some((m) => isAutoModelName(m)) || isAutoModelName(r?.providerName);
+    });
+  } catch { /* ZCode 未装/读不到 ⇒ 未注入 */ }
+  for (const d of ['.qoder-cn', '.qoder']) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(home, d, 'settings.json'), 'utf8'));
+      for (const p of Object.values(cfg?.providers || {})) {
+        const ids = (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean);
+        if (ids.some(isAutoModelName) || isAutoModelName(p?.model)) { autoEntry.qoder = true; break; }
+      }
+      if (autoEntry.qoder) break;
+    } catch { /* 同上 */ }
   }
   // 代理可达性:注入 probeProxy 供单测;默认用 proxy.pid 判活(与 proxyKeepalive 同口径,pid 在且进程活≈可达)
   let proxyUp = false;
@@ -268,9 +338,12 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy 
       if (pj?.pid) { try { process.kill(pj.pid, 0); proxyUp = true; } catch { proxyUp = false; } }
     } catch { proxyUp = false; }
   }
-  for (const h of ['zcode', 'qoder', 'cursor']) {
-    out[h] = hostHas[h] ? (proxyUp ? 'green' : 'red') : 'absent';
+  for (const h of AUTO_SUPPORTED) {
+    if (!autoEntry[h]) { out[h] = 'yellow'; continue; }        // 未注入 auto 入口(点「修复」可补)
+    if (!hostHas[h]) { out[h] = 'yellow'; continue; }          // 未配置可路由的供应商
+    out[h] = proxyUp ? 'green' : 'red';                        // 代理离线=红
   }
+  // 不在 AUTO_SUPPORTED 的宿主(Cursor/TRAE)恒 absent(灰)=不支持 auto 档动态模型路由
   return out;
 }
 
@@ -311,9 +384,11 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
   const mcpPerHost = memorixMcpPerHost({ home });
   const autoPerHost = autoRoutePerHost({ dataDir });
+  // [agent] 蒸馏 LLM 配置回显(2026-11-28:托盘面板回显用,平铺只读无 key)
+  const agent = memorixAgentConfig({ home });
   // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
   const endpointUp = await probeMemorixEndpoint({ home });
-  const extra = { mcpPerHost, autoPerHost };
+  const extra = { mcpPerHost, autoPerHost, ...(agent ? { agent } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
   const run = (sub) => {
     try {

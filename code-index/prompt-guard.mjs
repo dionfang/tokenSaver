@@ -357,10 +357,16 @@ async function main() {
   // 口径 A(实际费 ÷ R3 基准费,2026-11-06 基准换挡)按**最近会话**(文件按 conv 覆盖,钩子载荷无会话键可核,不冒充"本会话")
   const blendLine = routingHostEnabled(host, cfg) ? blendNoticeLine(cfg) : null;
   if (blendLine) parts.push(blendLine);
-  // 每轮实时状态句(最新值,模型原样搬运;会话开始那句仅作首轮兜底);无 prompt 时不注入
+  // 每轮实时状态句(最新值,模型原样搬运;会话开始那句仅作首轮兜底);无 prompt 时不注入。
+  // 2026-11-28 用户定:只注入 ⚙ 状态句本身,去掉前缀"[code-index] 状态(本轮实时值,回复末尾原样附上):";
+  // 取不到模型(relay 无【】段,如 Trae)时仍注入 ⚙ 文案,只是没有【模型】段。
   const statusLine = extractPrompt(payload) ? await liveStatusLine(payload) : null;
-  if (statusLine) parts.push(`[code-index] 状态(本轮实时值,回复末尾原样附上):${statusLine}`);
-  process.stdout.write(JSON.stringify(parts.length ? { additionalContext: parts.join('\n') } : {}) + '\n');
+  if (statusLine) parts.push(statusLine);
+  const context = parts.join('\n');
+  const body = !context ? {} : host === 'trae'
+    ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } }
+    : { additionalContext: context };
+  process.stdout.write(JSON.stringify(body) + '\n');
   process.exit(0);
 }
 

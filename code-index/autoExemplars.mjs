@@ -476,7 +476,7 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
   // 旧硬编码 0.75 在边际置信口径下让 L2 票几乎恒弃权,配置调阈值不生效。
   if (l2MinConf == null) l2MinConf = readL2MinConf(dataDir);
   // 决策票门槛缺省读模型判定档案(v3,2026-11-09):signing.min=起投 / signing.twoVote=2 票权重;
-  // 未建档模型回退 FALLBACK(0.6/0.9,与旧硬编码一致,行为零漂移)。
+  // 未建档模型回退 FALLBACK(signing 0.6/0.9 沿用旧硬编码;arm1 live:false 恒影子,并非全行为零漂移)。
   if (decisionMinConf == null || twoVoteConf == null) {
     const { resolveDecisionProfile } = await import('./decisionModel.mjs');
     const prof = resolveDecisionProfile();

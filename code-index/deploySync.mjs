@@ -10,10 +10,11 @@
  * 比较用「段落多重集」(排序后逐段比),对段落顺序调整和空白差异免疫。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findGitRoot, DATA_DIR } from './config.mjs';
-import { disciplineBlock, DIET_MARK, dietBlock, USER_FORWARDER_FILES } from './init.mjs';
+import { disciplineBlock, DIET_MARK, dietBlock, USER_FORWARDER_FILES, traeHookPlan, rewriteTraeUserHooks, ensureTraeMemorixMcp, resolveMemorixCliForInit, memorixMcpServerEntry, isCodeIndexHookRef } from './init.mjs';
 import { CURSOR_FORWARDERS, QODER_FORWARDERS } from './uninit.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -93,6 +94,62 @@ export function checkForwarderSync({ initSource = '' } = {}) {
   return issues;
 }
 
+/** TRAE 用户级配置一致性门禁:仅当 ~/.trae-cn 在才校验,未装零影响。
+ *  hooks 逐组核对 traeHookPlan 的 event/matcher/command/timeout,并拒绝本模块残留/路径漂移;
+ *  MCP 核对 mcpServers.memorix 与当前 CLI 解析出的 command/args(serve --mode micro)一致。 */
+export function checkTraeConfig({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming'), cli = null } = {}) {
+  const issues = [];
+  const traeDir = path.join(home, '.trae-cn');
+  if (!fs.existsSync(traeDir)) return issues; // 未装 TRAE,零影响
+  const plan = traeHookPlan();
+  const expectedCommands = new Set(plan.map((g) => g.hooks[0].command));
+  const knownScript = /(?:^|[\\/])(?:read-guard|read-nudge|prompt-guard|commit-refresh|session-start|snapshot-refresh|turn-close|memorix-hook)\.mjs(?:"|'|\s|$)/;
+  const file = path.join(traeDir, 'hooks.json');
+  if (!fs.existsSync(file)) issues.push('trae:~/.trae-cn/hooks.json 缺失(TRAE 已装但未接 hooks,需 node init.mjs --hooks trae)');
+  let hooks = {};
+  if (fs.existsSync(file)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+      hooks = cfg?.hooks && typeof cfg.hooks === 'object' && !Array.isArray(cfg.hooks) ? cfg.hooks : {};
+      if (cfg?.version !== 1) issues.push('trae:hooks.json version 应为 1');
+    } catch { issues.push('trae:hooks.json 非合法 JSON'); }
+  }
+  for (const expected of plan) {
+    const eh = expected.hooks[0];
+    const groups = Array.isArray(hooks[expected.event]) ? hooks[expected.event] : [];
+    const found = groups.some((g) => g?.matcher === expected.matcher && (Array.isArray(g?.hooks) ? g.hooks : []).some((h) => h?.type === eh.type && h?.command === eh.command && h?.timeout === eh.timeout));
+    if (!found) issues.push(`trae:${expected.event} 缺/漂移 matcher=${expected.matcher || '*'} command=${eh.command} timeout=${eh.timeout}`);
+  }
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const g of groups) for (const h of (Array.isArray(g?.hooks) ? g.hooks : [])) {
+      const command = String(h?.command || '');
+      if ((isCodeIndexHookRef(command) || knownScript.test(command)) && !expectedCommands.has(command)) issues.push(`trae:${event} 有残留/路径漂移 command=${command}`);
+    }
+  }
+  const mcpFile = path.join(appData, 'Trae CN', 'User', 'mcp.json');
+  if (!fs.existsSync(mcpFile)) issues.push('trae:%APPDATA%/Trae CN/User/mcp.json 缺失(需 node init.mjs --hooks trae)');
+  else {
+    let mcp = null;
+    try { mcp = JSON.parse(fs.readFileSync(mcpFile, 'utf8')); }
+    catch { issues.push('trae:mcp.json 非合法 JSON'); }
+    if (mcp) {
+      const entry = mcp?.mcpServers?.memorix;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) issues.push('trae:mcp.json 缺有效的 mcpServers.memorix');
+      else {
+        const resolved = cli || resolveMemorixCliForInit();
+        if (!resolved) issues.push('trae:memorix CLI 未探到,无法校验 MCP 当前入口');
+        else {
+          const expected = memorixMcpServerEntry(resolved);
+          if (entry.command !== expected.command || JSON.stringify(entry.args) !== JSON.stringify(expected.args)) issues.push('trae:mcpServers.memorix command/args 与当前 CLI 入口漂移');
+          if (!entry.env || typeof entry.env !== 'object' || Array.isArray(entry.env)) issues.push('trae:mcpServers.memorix env 应为对象');
+        }
+      }
+    }
+  }
+  return issues;
+}
+
 function selftest() {
   const rel = 'code-index', dataRel = 'data';
   const disc = disciplineBlock({ rel, dataRel, packed: false });
@@ -123,6 +180,42 @@ function selftest() {
   if (!checkForwarderSync({ initSource: "fs.writeFileSync(path.join(hooksDir, 'ghost.mjs'), x)" }).some(x => x.includes('ghost.mjs'))) {
     throw new Error('自检失败:未登记的安装未被识别');
   }
+  // TRAE 门禁:用真实 writer 生成合法样本;缺文件/事件、事件错挂、hooks 路径与 MCP 入口漂移都必须被识别。
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-trae-'));
+  const fakeCli = { command: process.execPath, args: [path.join(tmpHome, 'memorix', 'index.js')], source: 'local' };
+  try {
+    if (checkTraeConfig({ home: tmpHome, cli: fakeCli }).length) throw new Error('自检失败:未装 TRAE 应零影响');
+    fs.mkdirSync(path.join(tmpHome, '.trae-cn'), { recursive: true });
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('hooks.json 缺失'))) throw new Error('自检失败:TRAE 已装但 hooks.json 缺失未被识别');
+    fs.mkdirSync(path.join(tmpHome, 'AppData', 'Roaming', 'Trae CN', 'User'), { recursive: true });
+    rewriteTraeUserHooks({ home: tmpHome });
+    ensureTraeMemorixMcp({ home: tmpHome, cli: fakeCli });
+    const okIssues = checkTraeConfig({ home: tmpHome, cli: fakeCli });
+    if (okIssues.length) throw new Error('自检失败:真实 writer 生成的 TRAE 配置被判不同步\n' + okIssues.join('\n'));
+    const cfgFile = path.join(tmpHome, '.trae-cn', 'hooks.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    const savedStop = cfg.hooks.Stop;
+    delete cfg.hooks.Stop;
+    fs.writeFileSync(cfgFile, JSON.stringify(cfg));
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('Stop'))) throw new Error('自检失败:缺 Stop 事件未被识别');
+    cfg.hooks.Stop = savedStop;
+    const wrongCommand = traeHookPlan().find(g => g.event === 'SessionStart' && g.hooks[0].command.includes('session-start')).hooks[0].command;
+    cfg.hooks.PreToolUse = [{ matcher: 'Read', hooks: [{ type: 'command', command: wrongCommand, timeout: 10 }] }];
+    fs.writeFileSync(cfgFile, JSON.stringify(cfg));
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('PreToolUse'))) throw new Error('自检失败:全事件错挂/缺组未被识别');
+    cfg.hooks.PreToolUse = [{ matcher: 'Read', hooks: [{ type: 'command', command: 'node "D:/elsewhere/read-guard.mjs"', timeout: 10 }] }];
+    fs.writeFileSync(cfgFile, JSON.stringify(cfg));
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('路径漂移'))) throw new Error('自检失败:hooks 路径漂移未被识别');
+    const mcpFile = path.join(tmpHome, 'AppData', 'Roaming', 'Trae CN', 'User', 'mcp.json');
+    const mcp = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
+    mcp.mcpServers.memorix.args[0] = path.join(tmpHome, 'old', 'index.js');
+    fs.writeFileSync(mcpFile, JSON.stringify(mcp));
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('MCP') || x.includes('mcpServers.memorix'))) throw new Error('自检失败:MCP 入口漂移未被识别');
+    fs.rmSync(mcpFile);
+    if (!checkTraeConfig({ home: tmpHome, cli: fakeCli }).some(x => x.includes('mcp.json 缺失'))) throw new Error('自检失败:MCP 文件缺失未被识别');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
   console.log('[selftest] deploySync ok');
 }
 
@@ -141,6 +234,7 @@ if (!fs.existsSync(agentsPath)) {
 }
 const result = checkAgents(fs.readFileSync(agentsPath, 'utf8'), { rel, dataRel });
 result.issues.push(...checkForwarderSync({ initSource: fs.readFileSync(path.join(here, 'init.mjs'), 'utf8') }));
+result.issues.push(...checkTraeConfig({}));
 result.ok = result.issues.length === 0;
 if (argv.includes('--json')) {
   console.log(JSON.stringify({ root, rel, dataRel, ...result }, null, 1));

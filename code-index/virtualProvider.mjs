@@ -211,7 +211,34 @@ function zcodeConfigFile({ home = os.homedir(), zcodeV2Dir = null } = {}) {
   return path.join(v2, 'provider_config.json');
 }
 
-export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', baseUrl = 'http://127.0.0.1:8117/apps/zcode', qoder = false, autoName = null, zcodeV2Dir = null } = {}) {
+/** auto 档入站协议取值域(2026-11-29 用户裁定:安装时可选,默认 anthropic)。
+ *  三个值 = 代理三协议适配器的一一对应:anthropic→/v1/messages、openai→/chat/completions、
+ *  openai-responses→/responses。播种进客户端的入口协议标签与该取值同源,
+ *  auto 档只在同协议池里选上游(同协议锁),见 modelRoute.mjs PROTOCOL_ALIASES。 */
+export const AUTO_PROTOCOLS = ['anthropic', 'openai', 'openai-responses'];
+
+/** 归一 auto 档入站协议参数(纯):接受 anthropic|openai|openai-responses|responses(别名);
+ *  无效/缺省返回 null(调用方回落默认 anthropic)。 */
+export function normalizeAutoProtocol(v) {
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === 'responses') return 'openai-responses'; // 用户口径「response 协议」的别名
+  return AUTO_PROTOCOLS.includes(s) ? s : null;
+}
+
+/** 协议 → 客户端条目协议标签(2026-11-29)。**两端标签域不同**(与快照 PROTOCOL_ALIASES 同一套取值):
+ *  ZCode api.type:anthropic-messages / openai-chat-completions / openai-responses(内置模板真实取值集合);
+ *  Qoder protocol:anthropic / openai(openai-responses 在 Qoder 端无对应形态,回落 openai 兼容标签)。 */
+const zcodeProtocolTag = (p) => (p === 'anthropic' ? 'anthropic-messages' : p === 'openai' ? 'openai-chat-completions' : p);
+/** Qoder 条目 protocol 标签(2026-11-29 实机校正):Qoder 真实取值域含三值
+ *  anthropic / openai / openai-responses(用户机上的真实供应商条目即有用 openai-responses 的),
+ *  故直接透传,不再折叠成 openai——折叠会让 openai-responses 的 auto 落进 chat-completions 池,协议不符。
+ *  authType 与 protocol 配对(实机形态):anthropic→api-key(Anthropic Messages 用 x-api-key),
+ *  其余两种(OpenAI 方言)→bearer。 */
+const qoderProtocolTag = (p) => (p === 'anthropic' ? 'anthropic' : p === 'openai' ? 'openai' : 'openai-responses');
+const qoderAuthType = (p) => (qoderProtocolTag(p) === 'anthropic' ? 'api-key' : 'bearer');
+
+export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', baseUrl = 'http://127.0.0.1:8117/apps/zcode', qoder = false, autoName = null, zcodeV2Dir = null, autoProtocol = null } = {}) {
+  const protocol = normalizeAutoProtocol(autoProtocol) || 'anthropic'; // 默认 anthropic(2026-11-29 用户裁定)
   const target = autoName != null && isAutoModelName(autoName) ? autoName : null; // null=保持现状;非 auto 系名字拒绝(锚不可漂移)
   let file;
   if (qoder) {
@@ -230,8 +257,9 @@ export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = '
     // Qoder 端 id 恒为纯 auto(会话绑定锚;带×的 id 会令客户端绑定失效,2026-11-07 实证),
     // 倍率只进 displayName——选择器渲染 displayName 不渲染 id,可见性不受影响。
     // ZCode 无 per-model displayName 字段,倍率必须留在 id 里。
-    ? { baseUrl, apiKey: 'tokensaver-placeholder', type: 'openai-compatible', protocol: 'anthropic', authType: 'api-key', model: AUTO_MODEL, models: [{ model: AUTO_MODEL, displayName: `TokenSaver ${name}`, contextWindow: 200000, maxOutputTokens: 8192 }], displayName: providerName }
-    : zcodeAutoRule(providerId, providerName, baseUrl, name);
+    // protocol 随 autoProtocol(2026-11-29):客户端按该标签发对应协议的报文。
+    ? { baseUrl, apiKey: 'tokensaver-placeholder', type: 'openai-compatible', protocol: qoderProtocolTag(protocol), authType: qoderAuthType(protocol), model: AUTO_MODEL, models: [{ model: AUTO_MODEL, displayName: `TokenSaver ${name}`, contextWindow: 200000, maxOutputTokens: 8192 }], displayName: providerName }
+    : zcodeAutoRule(providerId, providerName, baseUrl, name, protocol);
 
   if (qoder) {
     // Qoder 形态:providers.{id} 对象;条目 id 用固定名(可读)
@@ -244,16 +272,17 @@ export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = '
       const keepName = listed.find(isAutoModelName) || AUTO_MODEL;
       const writeName = target || keepName;
       const baseOk = String(e.baseUrl || '').replace(/\/+$/, '') === baseUrl;
+      const protoOk = String(e.protocol || '') === qoderProtocolTag(protocol); // 协议漂移(日常切换)就地刷新,2026-11-29
       const shown = Array.isArray(e.models) && e.models[0] && typeof e.models[0] === 'object' ? String(e.models[0].displayName || '') : '';
       const nameOk = listed.length === 1 && listed[0] === AUTO_MODEL && (target == null || shown === `TokenSaver ${target}`);
-      if (nameOk && baseOk) return { seeded: false, note: '条目已存在(auto 档),无需改动' };
+      if (nameOk && baseOk && protoOk) return { seeded: false, note: '条目已存在(auto 档),无需改动' };
       if (e.tokenSaverMirror === 'manual') return { seeded: false, note: '条目已存在且标记手工维护,不改', extra };
       const backup = file + '.bak-tokensaver';
       fs.copyFileSync(file, backup);
       pc.providers[providerId] = { ...autoEntry('TokenSaver', writeName), tokenSaverMirrorAuto: true };
       atomicWriteFileSync(file, JSON.stringify(pc, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
-      ok(`[user] Qoder 虚拟条目 ${providerId} 已刷新(${nameOk ? 'auto 档' : `清单收敛为 ${writeName}`}${baseOk ? '' : ';baseUrl 已切到宿主专属前缀'};已备份 ${path.basename(backup)})`);
-      return { seeded: false, refreshed: true, note: nameOk ? 'baseUrl 已对齐' : `清单已刷新为 ${writeName}`, extra };
+      ok(`[user] Qoder 虚拟条目 ${providerId} 已刷新(${nameOk ? 'auto 档' : `清单收敛为 ${writeName}`}${baseOk ? '' : ';baseUrl 已切到宿主专属前缀'}${protoOk ? '' : `;入站协议→${qoderProtocolTag(protocol)}`};已备份 ${path.basename(backup)})`);
+      return { seeded: false, refreshed: true, note: nameOk && protoOk ? '已对齐' : `清单已刷新为 ${writeName}${protoOk ? '' : `,协议 ${qoderProtocolTag(protocol)}`}`, extra };
     }
     const backup = file + '.bak-tokensaver';
     fs.copyFileSync(file, backup);
@@ -275,16 +304,19 @@ export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = '
     const keepName = listed.find(isAutoModelName) || AUTO_MODEL;
     const writeName = target || keepName;
     const baseOk = String(entry.config?.api?.baseUrl || '').replace(/\/+$/, '') === baseUrl;
+    const protoOk = String(entry.config?.api?.type || '') === zcodeProtocolTag(protocol); // 协议漂移(日常切换)就地刷新,2026-11-29
     const nameOk = listed.length === 1 && listed.some(isAutoModelName) && (target == null || listed[0] === target);
-    if (nameOk && baseOk) return { seeded: false, note: '条目已存在(auto 档),清单恒定', extra };
+    if (nameOk && baseOk && protoOk) return { seeded: false, note: '条目已存在(auto 档),清单恒定', extra };
     // 手工维护退出通道
     if (entry.config?.tokenSaverMirror === 'manual') {
       return { seeded: false, note: '条目已存在且标记为手工维护(tokenSaverMirror=manual),不改清单', extra };
     }
-    // 旧镜像形态 → 收敛为 auto 档;baseUrl 变更 → 就地刷新(2026-11-04 双端隔离)
+    // 旧镜像形态 → 收敛为 auto 档;baseUrl 变更 → 就地刷新(2026-11-04 双端隔离);
+    // 协议漂移 → 就地刷新 api.type(2026-11-29 日常切换)
     const backup = file + '.bak-tokensaver';
     fs.copyFileSync(file, backup);
     if (!baseOk && entry.config) entry.config.api = { ...(entry.config.api || { type: 'anthropic-messages' }), baseUrl };
+    if (!protoOk && entry.config) entry.config.api = { ...(entry.config.api || {}), type: zcodeProtocolTag(protocol) };
     entry.config.personalModelIds = [writeName];
     if (Array.isArray(entry.config.modelOrder)) entry.config.modelOrder = [writeName];
     const modelRules = pc.config.modelConfigRules?.providerModelRules;
@@ -310,8 +342,8 @@ export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = '
   return { seeded: true, models: [target || AUTO_MODEL], backup, file };
 }
 
-/** ZCode 形态 auto 条目(播种/迁移兜底共用;name 恒为 auto 系名)。 */
-const zcodeAutoRule = (providerId, providerName, baseUrl, name) => ({ providerId, providerName, config: { group: 'standard-personal', access: { type: 'api-key', apiKey: 'tokensaver-placeholder' }, api: { type: 'anthropic-messages', baseUrl }, personalModelIds: [name], modelOrder: [name] } });
+/** ZCode 形态 auto 条目(播种/迁移兜底共用;name 恒为 auto 系名;protocol=入站协议标签,2026-11-29)。 */
+const zcodeAutoRule = (providerId, providerName, baseUrl, name, protocol = 'anthropic') => ({ providerId, providerName, config: { group: 'standard-personal', access: { type: 'api-key', apiKey: 'tokensaver-placeholder' }, api: { type: zcodeProtocolTag(protocol), baseUrl }, personalModelIds: [name], modelOrder: [name] } });
 
 /**
  * v2Dir 主干兜底播种(2026-11-07 v2Dir 配置制):用户迁移数据路径后,迁移过来的 provider_config
@@ -320,7 +352,7 @@ const zcodeAutoRule = (providerId, providerName, baseUrl, name) => ({ providerId
  * 只写虚拟条目,不碰真实供应商条目;**禁写根级杂字段**(2026-11-08 用户裁定,取代 writeAutoRateField)。
  * fail-open:异常返回 {skipped}。
  */
-export function ensureAutoEntryOnV2Dir({ dataDir = DATA_DIR, rate = null, zcodeV2Dir = null } = {}) {
+export function ensureAutoEntryOnV2Dir({ dataDir = DATA_DIR, rate = null, zcodeV2Dir = null, autoProtocol = null } = {}) {
   try {
     const v2Dir = zcodeV2Dir || resolveZcodeV2Dir({ dataDir }).dir;
     const file = path.join(v2Dir, 'provider_config.json');
@@ -331,7 +363,8 @@ export function ensureAutoEntryOnV2Dir({ dataDir = DATA_DIR, rate = null, zcodeV
     if (rules.some((r) => (r?.config?.personalModelIds || []).some(isAutoModelName))) return { skipped: 'auto 条目已存在(名字定影)' };
     const backup = file + '.bak-tokensaver';
     fs.copyFileSync(file, backup);
-    rules.push(zcodeAutoRule('tokenSaverModel', 'TokenSaver', 'http://127.0.0.1:8117/apps/zcode', autoDisplayName(rate)));
+    // autoProtocol(2026-11-29):兜底播种也按配置的入站协议写标签;缺省 anthropic
+    rules.push(zcodeAutoRule('tokenSaverModel', 'TokenSaver', 'http://127.0.0.1:8117/apps/zcode', autoDisplayName(rate), normalizeAutoProtocol(autoProtocol) || 'anthropic'));
     const order = pc.config.providerOrder;
     if (Array.isArray(order) && !order.includes('tokenSaverModel')) order.push('tokenSaverModel');
     const modelRules = pc.config.modelConfigRules?.providerModelRules;
@@ -353,6 +386,16 @@ export function ensureAutoEntryOnV2Dir({ dataDir = DATA_DIR, rate = null, zcodeV
 export function refreshAutoModelName({ home = os.homedir(), rate = null } = {}) {
   const autoName = autoDisplayName(rate);
   if (autoName === AUTO_MODEL) return { zcode: { skipped: '无有效费率,名字保持现名' }, qoder: { skipped: '无有效费率,名字保持现名' } };
+  // autoProtocol(2026-11-29 修 bug):本函数由 SessionStart 每会话调用,原实现不传协议 ⇒ 回退默认
+  // anthropic ⇒ 把用户切好的 openai-responses 条目刷回去。现从 config 读单源。
+  const curAutoProtocol = (() => {
+    try {
+      const p = String(JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8')).autoProtocol ?? '').trim().toLowerCase();
+      if (['anthropic', 'openai', 'openai-responses'].includes(p)) return p;
+      if (p === 'responses') return 'openai-responses';
+    } catch { /* 无配置 → 默认 */ }
+    return 'anthropic';
+  })();
   const out = {};
   for (const qoder of [false, true]) {
     try {
@@ -360,6 +403,7 @@ export function refreshAutoModelName({ home = os.homedir(), rate = null } = {}) 
         home, qoder,
         providerId: qoder ? 'tokensaver-auto' : 'tokenSaverModel',
         autoName,
+        autoProtocol: curAutoProtocol,
         baseUrl: qoder ? 'http://127.0.0.1:8117/apps/qoder' : 'http://127.0.0.1:8117/apps/zcode',
       });
     } catch (e) {

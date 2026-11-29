@@ -1373,7 +1373,7 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     const health = await residentHealth();
     residentReady = !!(health?.embedOk && health?.rerankOk);
     decisionOk = decisionLocalWanted() ? (health?.decisionOk === true) : null;
-    // local 常驻自愈(2026-11-03):常驻进程 2h 空闲自退或崩溃后,原设计靠下次检索懒拉起(冷启动数秒);
+    // local 常驻自愈(2026-11-03):常驻进程按 OLLAMA_KEEP_ALIVE(默认 24h)空闲自退或崩溃后,原设计靠下次检索懒拉起(冷启动数秒);
     // 这里借每轮健康评估判定,缺位即 detached 后台跑 warm.mjs(其 local 分支=ensureLocalResident);fail-open。
     // 2026-11-08:decisionOk 并入判定——嵌入/精排就绪但决策模型未拉起时周期补预热;
     // decisionWanted=false(开关关/显式远程)时不传决策字段 → 决策闸整体失效,不因"预期无决策"反复补拉。
@@ -1508,7 +1508,7 @@ export function healthIsHealthy(h) {
 export function rerankerWarmDue(health, lastAt, now = Date.now(), minIntervalMs = 10 * 60 * 1000) {
   if (!health || typeof health !== 'object') return { due: false, reason: '无健康数据' };
   if (health.modelIn === 'local') {
-    // local 常驻进程 2h 空闲自退/崩溃后,原设计靠下次检索懒拉起(冷启动数秒)——这里主动补,免掉那笔冷启动
+    // local 常驻进程按 OLLAMA_KEEP_ALIVE(默认 24h)空闲自退/崩溃后,原设计靠下次检索懒拉起(冷启动数秒)——这里主动补,免掉那笔冷启动
     if (health.embedOk === true && health.rerankOk === true) {
       // 决策模型闸只在 decisionWanted=true(本地判定通电)时生效;开关关/显式远程 = 决策缺席属预期,不补
       if (health.decisionWanted === true) {

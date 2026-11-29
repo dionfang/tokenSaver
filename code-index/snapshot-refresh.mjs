@@ -94,13 +94,23 @@ function main() {
   // 虚拟条目保鲜(2026-11-02 auto 档位制):宿主选器里只有 auto 一个档位,baseUrl/形态变更时在这里对账收敛,
   // 真实模型清单继续由快照(providers)维护。autoName 不传(2026-11-07 定影语义):现有 auto 系名
   // (含 auto×倍率)原样保持,改名权只在会话开启钩子(auto.mjs SessionStart)。
+  // autoProtocol(2026-11-29 修 bug):本脚本被会话钩子每轮调用,原实现不传 autoProtocol ⇒ 回退默认
+  // anthropic ⇒ 把 init/面板刚切好的 openai-responses 条目**刷回 anthropic**(用户实测:切换后条目又变回去)。
+  // 现从 config 读 autoProtocol 单源(与 init 的 resolvedAutoProtocol 同取值链:显式 > config > 默认)。
+  let resolvedAutoProtocol = 'anthropic';
   try {
-    const vp = ensureVirtualProviderEntry();
+    const cfg = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8'));
+    const p = String(cfg.autoProtocol ?? '').trim().toLowerCase();
+    if (['anthropic', 'openai', 'openai-responses'].includes(p)) resolvedAutoProtocol = p;
+    else if (p === 'responses') resolvedAutoProtocol = 'openai-responses';
+  } catch { /* 无配置 → 默认 anthropic */ }
+  try {
+    const vp = ensureVirtualProviderEntry({ autoProtocol: resolvedAutoProtocol });
     if (vp.refreshed) log(`virtual-provider synced: ${vp.note}`);
   } catch (e) { log(`virtual-provider sync FAILED: ${e && e.message || e}`); }
   // Qoder 虚拟条目同源同步(2026-11-04 双端隔离:baseUrl 切宿主专属前缀 /apps/qoder 也在这里自动对齐)
   try {
-    const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder' });
+    const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder', autoProtocol: resolvedAutoProtocol });
     if (vq.refreshed) log(`qoder virtual-provider synced: ${vq.note}`);
   } catch (e) { log(`qoder virtual-provider sync FAILED: ${e && e.message || e}`); }
 }

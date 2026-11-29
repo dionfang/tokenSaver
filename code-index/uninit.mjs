@@ -36,6 +36,7 @@ import {
   removeMemorixMcp,
   removeQoderMemorixMcp,
   removeCursorMemorixMcp,
+  removeTraeMemorixMcp,
 } from './init.mjs';
 import { resolveZcodeV2Dir } from './virtualProvider.mjs';
 
@@ -141,6 +142,29 @@ export function uninstallQoderUserHooks({ home = os.homedir() } = {}) {
   rmdirIfEmpty(hooksDir);
   rmdirIfEmpty(userDir);
   return { host: 'Qoder', file, touched: groups > 0 || forwarders > 0 || fileDeleted, groups, forwarders, fileDeleted };
+}
+
+/** 摘除 TRAE 用户级钩子(~/.trae-cn/hooks.json,Claude 分组格式;trae 无转发器文件,只摘配置条目)。
+ *  按 isCodeIndexHookRef 识别本模块 command(绝对路径含 code-index/),他牌条目保留;
+ *  文件只剩 {version,hooks:{}} 骨架则整删(注册时新建的空壳不留)。 */
+export function uninstallTraeUserHooks({ home = os.homedir() } = {}) {
+  const file = path.join(home, '.trae-cn', 'hooks.json');
+  const cfg = readJson(file);
+  let groups = 0;
+  let fileDeleted = false;
+  if (cfg && typeof cfg === 'object' && cfg.hooks && typeof cfg.hooks === 'object') {
+    for (const key of Object.keys(cfg.hooks)) {
+      if (!Array.isArray(cfg.hooks[key])) continue;
+      const before = cfg.hooks[key].length;
+      cfg.hooks[key] = dropHookGroups(cfg.hooks[key], (h) => isCodeIndexHookRef(h?.command));
+      groups += before - cfg.hooks[key].length;
+      if (!cfg.hooks[key].length) delete cfg.hooks[key];
+    }
+    const skeletonOnly = Object.keys(cfg).every(k => k === 'version' || k === 'hooks') && Object.keys(cfg.hooks).length === 0;
+    if (skeletonOnly) { rmIfExists(file); fileDeleted = true; }
+    else fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
+  }
+  return { host: 'TRAE', file, touched: groups > 0 || fileDeleted, groups, forwarders: 0, fileDeleted };
 }
 
 // ---------- 步骤 4:AGENTS.md ----------
@@ -298,6 +322,8 @@ function main() {
   say(`  [ok] Qoder:${qd.touched ? `移除 ${qd.groups} 组钩子、${qd.forwarders} 个转发器` : '无本模块钩子'}${qd.fileDeleted ? ',空壳配置已删除' : ''}(${qd.file})`);
   const vq = removeVirtualProviderEntry({ providerId: 'tokensaver-auto', qoder: true });
   say(`  [ok] Qoder:${vq.removed ? '已移除虚拟供应商条目 tokensaver-auto' : `虚拟供应商条目:${vq.note}`}`);
+  const tr = uninstallTraeUserHooks();
+  say(`  [ok] TRAE:${tr.touched ? `移除 ${tr.groups} 组钩子` : '无本模块钩子'}${tr.fileDeleted ? ',空壳配置已删除' : ''}(${tr.file})`);
 
   say('[3/5] 清理各项目工作区钩子残留');
   for (const r of roots) {
@@ -328,7 +354,8 @@ function main() {
   const mxMcp = removeMemorixMcp();
   const qxMcp = removeQoderMemorixMcp();
   const cxMcp = removeCursorMemorixMcp();
-  say(`  [${mx.removedPkg || mx.removedCfg ? 'ok' : 'skip'}] Memorix:${mx.removedPkg ? '已删本地包(code-index/vendor/memorix)' : '未装/卸载跳过'}${mx.removedCfg ? ',config.toml 已删' : ''}${mxMcp.removed ? ',ZCode MCP 注册已摘' : ''}${qxMcp.removed ? ',Qoder MCP 注册已摘' : ''}${cxMcp.removed ? ',Cursor MCP 注册已摘' : ''};数据目录 ~/.memorix/ 保留(手动可删);全局 npm 环境不动(自装的全局 memorix 不代卸)`);
+  const txMcp = removeTraeMemorixMcp();
+  say(`  [${mx.removedPkg || mx.removedCfg ? 'ok' : 'skip'}] Memorix:${mx.removedPkg ? '已删本地包(code-index/vendor/memorix)' : '未装/卸载跳过'}${mx.removedCfg ? ',config.toml 已删' : ''}${mxMcp.removed ? ',ZCode MCP 注册已摘' : ''}${qxMcp.removed ? ',Qoder MCP 注册已摘' : ''}${cxMcp.removed ? ',Cursor MCP 注册已摘' : ''}${txMcp.removed ? ',TRAE MCP 注册已摘' : ''};数据目录 ~/.memorix/ 保留(手动可删);全局 npm 环境不动(自装的全局 memorix 不代卸)`);
 
   say('============ 卸载完成 ============');
   say('未动:data/(索引、节约账、read-guard 记录)、code-index/ 本体、CODE_MAP.md、.gitignore、用户自己的 skills 与其他工具的钩子');

@@ -57,7 +57,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, loadConfig } from './config.mjs';
-import { atomicWriteFileSync } from './proc.mjs';
+import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
 import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122)
@@ -1189,7 +1189,9 @@ export function updateAutoBlend({ dataDir = DATA_DIR, conv = null, row = null, p
     }
     // 全期累计段(2026-11-07 用户定案:注入行/模型名定影都改读全量口径——单会话倍率波动极大且
     // 会话内名字已定影,参考价值低)。首次缺失时从账本全量重算做种子,此后跨会话单调累计。
-    if (!cur.global || typeof cur.global !== 'object') cur.global = seedGlobalBlend({ dataDir, priceTable, configPath });
+    // excludeRow(20261127 修 P0 S1-N2):调用方可能已把当前行 append 进账本(logProxyUsage 旧顺序、
+    // 外部直调、崩溃重放),种子若含它则随后 += 会双计。按 ts+conv+served 排除当前行,保证种子=纯历史。
+    if (!cur.global || typeof cur.global !== 'object') cur.global = seedGlobalBlend({ dataDir, priceTable, configPath, excludeRow: row });
     cur.global.actualCost = (Number(cur.global.actualCost) || 0) + blended.actualCost;
     cur.global.baseCost = (Number(cur.global.baseCost) || 0) + blended.baseCost;
     cur.global.reqs = (Number(cur.global.reqs) || 0) + blended.reqs;
@@ -1214,13 +1216,19 @@ export function updateAutoBlend({ dataDir = DATA_DIR, conv = null, row = null, p
  * 行内 tier/servedTier 缺失的旧行按 served 模型名推档(与 updateAutoBlend 同口径)。
  * 只读账本,不写;算不出任何行返回零值。
  */
-export function seedGlobalBlend({ dataDir = DATA_DIR, priceTable = null, configPath = null } = {}) {
+export function seedGlobalBlend({ dataDir = DATA_DIR, priceTable = null, configPath = null, excludeRow = null } = {}) {
   const out = { actualCost: 0, baseCost: 0, reqs: 0, failed: 0, byTier: {} };
   try {
     const ro = mrRoutingOptions(configPath || path.join(DATA_DIR, 'code-index.config.json'));
     const prices = priceTable || loadModelPrices({ dataDir });
     if (!prices?.tiers) return out;
-    const rows = readJsonlSafe(path.join(dataDir, 'usage', 'proxy-usage.jsonl')).filter((r) => r.requested === AUTO_MODEL);
+    let rows = readJsonlSafe(path.join(dataDir, 'usage', 'proxy-usage.jsonl')).filter((r) => r.requested === AUTO_MODEL);
+    // 排除当前行(20261127 修 P0 S1-N2):调用方随后会对它做一次增量累计,种子必须只含历史。
+    // 匹配键 ts+conv+served(rec 无稳定 ID);只排除首个命中,避免同 ts 同模型的历史行被误删。
+    if (excludeRow && excludeRow.ts != null) {
+      const i = rows.findIndex((r) => r.ts === excludeRow.ts && r.conv === excludeRow.conv && r.served === excludeRow.served);
+      if (i >= 0) rows = rows.slice(0, i).concat(rows.slice(i + 1));
+    }
     const blended = blendedRate({ rows, priceTable: prices, tierOf: (m) => tierOfModel(m, { modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes }) });
     out.actualCost = blended.actualCost || 0;
     out.baseCost = blended.baseCost || 0;
@@ -1287,6 +1295,12 @@ export function resolveAutoBase({ tierChains = {}, providerPriority = [], provid
   }
   return { modelId: null, providerId: null, warn: '四档链全部为空', tier: null };
 }
+
+// ---------- TRAE auto 档动态模型路由已放弃(2026-11-28 用户裁定) ----------
+// TRAE 的自定义模型清单在服务端(本地只有缓存,列表刷新即覆盖),取不到「工具内自定义模型清单」,
+// 无法实现 auto 档的难度定档与换模型路由 ⇒ 放弃该能力,与 Cursor 同档:仅保留输入端节约/记账与
+// memorix 跨会话记忆。此前实现的「镜像 ZCode 供应商成 host:trae 条目 / /apps/trae 前缀 / 进站
+// 模型名归一化 / 空报文测试连接短路」已全部撤销(详见 tools/bugfix-sop.md 20261128 其七)。
 
 export function decideTarget({ requestedModel, lastKind, diff = null, tierChains = null, providerPriority = [], providerOrder = [], aliases = {}, inventory, health, upstreams, phase = null, guard = null, contextBytes = 0, errStreak = 0, escalate = false, eagerR3 = false, loopStreak = 0, tierClassify = null, continuation = false, protocol = null, brandPriority = null } = {}) {
   const g = { ...DEFAULT_GUARD, ...(guard && typeof guard === 'object' ? guard : {}) };
@@ -1448,7 +1462,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   const wantTier = diff && diff.tier && diff.tier !== 'R1' ? diff.tier : null;
   const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
   // 粘住门槛(修正#2/#3/#4):目标档高于阶段档(旗舰点名)→ 不粘,立即升;
-  // 阶段在 R4 且目标不是 R4 → 不粘(100x 盈亏平衡 0.3 轮),按目标档步降;缓存已冷(超 TTL)→ 不粘,按当轮难度重定档。
+  // 阶段在 R4 且目标不是 R4 → 不粘(R3=1x 画像下 R4→R2 盈亏平衡约 0.5 轮),按目标档步降;缓存已冷(超 TTL)→ 不粘,按当轮难度重定档。
   // 续接轮豁免 cacheCold(2026-11-22):任务连续性优先于热缓存经济学,轮数上限(phaseAtCap)仍是硬边界。
   const wantAbove = !!(inPhase && wantTier && phaseTier && RANK[wantTier] > RANK[phaseTier]);
   const r4StepDown = !!(inPhase && phaseTier === 'R4' && wantTier && wantTier !== 'R4');
@@ -1735,19 +1749,44 @@ function commitBufferedError(clientRes, usage) {
   } catch { try { clientRes.end(); } catch { /* 客户端已断开 */ } }
 }
 
+/** 账本写入失败告警限频(20261127 修 P0 S1-N3):同一失败原因 60s 内只报一次,避免刷屏;
+ *  计数始终累加,便于事后核对丢了多少轮。不阻断用户响应(转发已成功,记账是旁路)。 */
+const usageWriteFail = { lastAt: 0, lastKey: '', count: 0 };
+function reportUsageWriteFail(err, usageFile) {
+  usageWriteFail.count += 1;
+  const key = `${err && err.code ? err.code : 'ERR'}|${usageFile}`;
+  const now = Date.now();
+  if (key === usageWriteFail.lastKey && now - usageWriteFail.lastAt < 60000) return;
+  usageWriteFail.lastKey = key; usageWriteFail.lastAt = now;
+  console.error(`[warn] 代理账本写入失败(累计 ${usageWriteFail.count} 次,本轮次未入账):${key} — ${err && err.message ? err.message : err}`);
+}
+
 function logProxyUsage(rec, usageFile = PROXY_USAGE_LOG, configPath = null) {
-  try {
-    fs.mkdirSync(path.dirname(usageFile), { recursive: true });
-    fs.appendFileSync(usageFile, JSON.stringify(rec) + '\n');
-  } catch { /* 记不上就算了 */ }
   // auto 综合费率累计(2026-11-05):只记 auto 流量(显式选模与本口径无关),按 conv 累进
   // auto-blend.json——成功计入费率,served 且无 token 计失败;费率表缺失静默跳过
+  // 顺序(20261127 修 P0 S1-N2):**必须先累计再 append**。updateAutoBlend 在 global 段缺失时
+  // 会 seedGlobalBlend 从账本全量重算做种子,若当前行已 append 进账本,种子已含它,随后又 += 一次
+  // → 当前行双计(换会话必触发 global 缺失)。先累计时账本尚无当前行,种子=纯历史,增量恰好补上它。
   if (rec.conv && rec.served && rec.requested === AUTO_MODEL) {
     try {
       const prices = loadModelPrices({ dataDir: DATA_DIR });
       if (prices) updateAutoBlend({ dataDir: DATA_DIR, conv: rec.conv, row: rec, priceTable: prices, configPath });
-    } catch { /* 费率累计失败不影响记账 */ }
+    } catch (e) { reportUsageWriteFail(e, 'auto-blend'); }
   }
+  try {
+    fs.mkdirSync(path.dirname(usageFile), { recursive: true });
+    appendJsonlCrashSafe(usageFile, JSON.stringify(rec) + '\n'); // S12-N1(20261127):crash-tail 安全,半行不粘新记录
+  } catch (e) { reportUsageWriteFail(e, usageFile); }
+}
+
+/** 请求 URL → 宿主(qoder|zcode)。/apps/<host> 前缀判定;其余(含 /apps/anthropic)归 zcode。
+ *  单源出口:代理转发端(reqHost)与查询端/测试同口径,加新宿主只改此处。
+ *  2026-11-28 用户裁定:**TRAE 放弃 auto 档动态模型路由**(TRAE 模型清单在服务端,本地取不到,
+ *  无法做「工具内自定义模型清单 → 难度定档 → 换模型」的路由),故不设 /apps/trae 前缀;
+ *  TRAE 与 Cursor 一样只保留输入端节约/记账与 memorix 记忆。 */
+export function hostOfUrl(url = '') {
+  if (url.startsWith('/apps/qoder')) return 'qoder';
+  return 'zcode';
 }
 
 // ---------- HTTP 服务 ----------
@@ -1770,9 +1809,10 @@ export function createProxyServer({ port = 8117, upstreamsFile = UPSTREAMS_FILE,
       if (over) { if (overKill) { clearTimeout(overKill); overKill = null; } return; }
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) { try { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: 'empty request body' } })); } catch { /* 已断开 */ } return; } // S12-3:空体 400
-      // 双端隔离(2026-11-04):/apps/qoder 前缀=Qoder 宿主,其余(/apps/anthropic 等)=ZCode;
+      // 宿主隔离(2026-11-04 双端):/apps/qoder=Qoder、其余(/apps/anthropic 等)=ZCode;
       // 各宿主只在自己的路由清单里决策,互不混池;旧快照无 host 标签退回合并池(兼容未刷新部署)。
-      const reqHost = req.url.startsWith('/apps/qoder') ? 'qoder' : 'zcode';
+      // 2026-11-28 用户裁定:TRAE 放弃 auto 路由,无 /apps/trae 前缀 ⇒ TRAE 流量按 zcode 池处理(其客户端本就不指向本代理)。
+      const reqHost = hostOfUrl(req.url);
       const upstreams = upstreamsForHost(readJson(upstreamsFile) || { providers: {} }, reqHost);
       let bodyObj = null;
       try { bodyObj = JSON.parse(raw); } catch { /* 非 JSON */ }

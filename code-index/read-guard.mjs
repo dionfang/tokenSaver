@@ -57,6 +57,9 @@ export function formatDecision(dialect, permission, reason) {
 
 /** 判定宿主。环境变量优先,事件名只能区分 Cursor 与 Claude 系。 */
 export function detectAgentType(input, env = process.env) {
+  const hostIdx = process.argv.indexOf('--host');
+  const explicitHost = String((hostIdx >= 0 ? process.argv[hostIdx + 1] : env.CODE_INDEX_HOST) || '').toLowerCase();
+  if (explicitHost === 'trae') return 'trae';
   if (env.ZCODE_PROJECT_DIR || env.ZCODE_SESSION_ID || env.ZCODE_PLUGIN_ROOT) return 'zcode';
   if (env.QODER_PROJECT_DIR || env.QODER_CONFIG_DIR || env.QODER_SESSION_ID || env.QODER_CWD) return 'qoder';
   if (env.CURSOR_AGENT || env.CURSOR_CONVERSATION_ID) return 'cursor';
@@ -67,7 +70,7 @@ export function detectAgentType(input, env = process.env) {
 /** 改写入参:ZCode/Qoder 的 updatedInput,Cursor preToolUse 的 updated_input。无宿主标记则不改。 */
 export function supportsRewrite(input, env = process.env) {
   const t = detectAgentType(input, env);
-  return t === 'zcode' || t === 'qoder' || t === 'cursor';
+  return t === 'zcode' || t === 'qoder' || t === 'cursor' || t === 'trae';
 }
 
 export function evaluateReadGuard({
@@ -625,8 +628,9 @@ export async function runReadGuard({ stdinText } = {}) {
   }
   const dialect = detectDialect(input || {});
   const ev = String(input?.hook_event_name || input?.hookEventName || '');
-  const tool = input?.tool_name;
-  // Bash/Shell 与 Cursor beforeShellExecution 走整读拦截;Grep 三端补 head_limit。
+  const tool = input?.llm_tool_name || input?.llmToolName || input?.tool_name || input?.toolName;
+  // TRAE 终端的 tool_name=RunCommand,语义工具名在 llm_tool_name;Bash/Shell 与 Cursor beforeShellExecution 走整读拦截。
+  // Grep 三端补 head_limit。
   if (tool === 'Bash' || tool === 'Shell' || ev === 'beforeShellExecution') {
     return bashGuard(input, dialect);
   }
@@ -666,7 +670,7 @@ export async function runReadGuard({ stdinText } = {}) {
   }
 
   const decision = evaluateReadGuard({
-    toolName: input.tool_name || 'Read',
+    toolName: tool || 'Read',
     toolInput: ti,
     now,
     denialAt: denials[dkey]?.at,

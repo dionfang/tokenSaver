@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractMemorixInjection, memorixHookTimeoutMs, resolveMemorixHookCli, shouldCaptureEvent } from './memorix-hook.mjs';
+import { kickWatchdogIfStale } from './memorixWatchdog.mjs';
 
 /** hooks.json 事件名。顺序即追加顺序;超时由 memorixHookTimeoutMs 单源换算成秒。 */
 export const CURSOR_MEMORIX_EVENTS = [
@@ -114,6 +115,7 @@ function eventFromArgv(argv) {
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (directRun) {
+  kickWatchdogIfStale(); // 守护 control plane:心跳陈旧才分离拉起(同步只读,fail-open)
   let stdinJson = '';
   try { stdinJson = fs.readFileSync(0, 'utf8'); } catch { /* 无 stdin */ }
   const result = runCursorMemorixHook({ event: eventFromArgv(process.argv.slice(2)), stdinJson });

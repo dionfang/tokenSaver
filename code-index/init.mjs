@@ -52,15 +52,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG, DATA_DIR, PACKED_INSTALL, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
+import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
 import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
+import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
-export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --hooks all|cursor|zcode|qoder  --routing-on(显式开路由记账,向导完成携带)。等号写法也认。';
+export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -95,12 +97,13 @@ export function detectInstalledAgents(home = os.homedir()) {
   if (fs.existsSync(path.join(home, '.zcode'))) out.push('zcode');
   if (fs.existsSync(path.join(home, '.cursor'))) out.push('cursor');
   if (fs.existsSync(path.join(home, '.qoder-cn')) || fs.existsSync(path.join(home, '.qoder'))) out.push('qoder');
+  if (fs.existsSync(path.join(home, '.trae-cn'))) out.push('trae');
   return out;
 }
 
 /** 解析 init 参数。错误时返回 { error },不写配置。同一参数出现多次时后者生效。 */
 export function parseInitArgs(argv) {
-  const out = { roots: null, modelIn: null, hooks: null };
+  const out = { roots: null, modelIn: null, hooks: null, memorixLlm: null, interactive: false };
   const unknown = [];
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -112,12 +115,14 @@ export function parseInitArgs(argv) {
     let value;
     // 20261120 裁定A:无值旗标(向导 DONE 携带)——显式开路由记账
     if (token === '--routing-on') { out.routingOn = true; continue; }
+    // 命令行交互式接入(2026-11-27):无值旗标,进入 readline 问答
+    if (token === '--interactive') { out.interactive = true; continue; }
     const eq = token.indexOf('=');
     if (eq !== -1) {
       name = token.slice(0, eq);
       value = token.slice(eq + 1);
     }
-    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on') {
+    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && !name.startsWith('--memorix-llm-')) {
       unknown.push(name);
       continue;
     }
@@ -146,10 +151,15 @@ export function parseInitArgs(argv) {
       if (!parts.length) out.setRootsClear = true;
       out.setRoots = [...(out.setRoots || []), ...parts];
     } else if (name === '--model-in') out.modelIn = value;
+    else if (name === '--auto-protocol') out.autoProtocol = value;
+    else if (name === '--memorix-llm-provider') out.memorixLlm = { ...(out.memorixLlm || {}), provider: value };
+    else if (name === '--memorix-llm-model') out.memorixLlm = { ...(out.memorixLlm || {}), model: value };
+    else if (name === '--memorix-llm-base-url') out.memorixLlm = { ...(out.memorixLlm || {}), baseUrl: value };
+    else if (name === '--memorix-llm-api-key') out.memorixLlm = { ...(out.memorixLlm || {}), apiKey: value };
     else {
       const v = String(value).trim().toLowerCase();
       if (v !== 'all' && v !== 'detected' && !HOOK_TOOLS.includes(v)) {
-        return { error: `--hooks 只能是 all|detected|cursor|zcode|qoder,收到 ${value}` };
+        return { error: `--hooks 只能是 all|detected|cursor|zcode|qoder|trae,收到 ${value}` };
       }
       out.hooks = v;
     }
@@ -157,6 +167,24 @@ export function parseInitArgs(argv) {
   if (unknown.length) return { error: `无法识别的参数: ${unknown.join(' ')}。${INIT_USAGE}` };
   if (out.modelIn && out.modelIn !== 'ollama' && out.modelIn !== 'local') {
     return { error: `--model-in 只能是 ollama 或 local,收到 ${out.modelIn}` };
+  }
+  // auto 档入站协议(2026-11-29 用户裁定:安装时可配,默认 anthropic):取值域三协议,
+  // 'responses' 作 'openai-responses' 的别名接受(用户口径「response 协议」)。
+  if (out.autoProtocol != null) {
+    const p = normalizeAutoProtocol(out.autoProtocol);
+    if (!p) return { error: `--auto-protocol 只能是 anthropic|openai|openai-responses,收到 ${out.autoProtocol}` };
+    out.autoProtocol = p;
+  }
+  if (out.memorixLlm) {
+    const llm = out.memorixLlm;
+    const prov = String(llm.provider || '').trim().toLowerCase();
+    if (prov !== 'openai' && prov !== 'anthropic') {
+      return { error: `--memorix-llm-provider 只能是 openai 或 anthropic(独立 API),收到 ${llm.provider}` };
+    }
+    if (!llm.model || !String(llm.model).trim() || !llm.baseUrl || !String(llm.baseUrl).trim() || !llm.apiKey || !String(llm.apiKey).trim()) {
+      return { error: `--memorix-llm 四参成组:provider/model/base-url/api-key 缺一不可。${INIT_USAGE}` };
+    }
+    out.memorixLlm.provider = prov;
   }
   if (out.roots != null && out.setRootsGiven) {
     return { error: `--roots 与 --set-roots 不可同时使用(前者并入,后者整表替换)。${INIT_USAGE}` };
@@ -169,6 +197,55 @@ export function parseInitArgs(argv) {
 
 export function splitRoots(raw) {
   return String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/** 命令行交互式收集(2026-11-27):--interactive 时问答收集 hooks 与 memorix 蒸馏 LLM 配置。
+ *  只做参数收集,不落业务逻辑;结果 { hooks, memorixLlm } 供 parseInitArgs 合并。
+ *  hooks 口径与 resolveHookTargets 对齐(单值:detected|all|单个工具名)。
+ *  ask 队列化(2026-11-28 修):rl.question 在输入流一次性喂入多行(管道/脚本喂数)时,第二问起
+ *  行事件已被旧 callback 消费/丢弃 → promise 永不 resolve → init 挂死(EXIT 13 实测);
+ *  自建 line 队列 + closed 兜底(EOF 后的 ask 直接空串),TTY 交互行为不变。 */
+export function makeAsk(stream, out = process.stdout) {
+  const rl = readline.createInterface({ input: stream, output: out, terminal: false });
+  const queue = [];
+  let pending = null;
+  let closed = false;
+  const onLine = (l) => { if (pending) { const p = pending; pending = null; p(l); } else queue.push(l); };
+  const onClose = () => { closed = true; if (pending) { const p = pending; pending = null; p(''); } };
+  rl.on('line', onLine);
+  rl.on('close', onClose);
+  const ask = (q) => { out.write(q); return new Promise((r) => { if (queue.length) r(queue.shift()); else if (closed) r(''); else pending = r; }); };
+  ask.finish = () => { rl.removeListener('line', onLine); rl.removeListener('close', onClose); };
+  return ask;
+}
+
+export async function interactiveCollect(initial = {}, { stream = process.stdin, out = process.stdout } = {}) {
+  const ask = makeAsk(stream, out);
+  try {
+    const installed = detectInstalledAgents();
+    const hint = installed.length ? `已装:${installed.join('/')}` : `可选:${HOOK_TOOLS.join('/')}`;
+    const hooksAns = (await ask(`接入哪些工具?[${hint}] 回车=已安装的全部,或 all/具体工具名:`)).trim().toLowerCase();
+    let hooks;
+    if (hooksAns === 'all') hooks = 'all';
+    else if (HOOK_TOOLS.includes(hooksAns)) hooks = hooksAns;
+    else hooks = installed.length ? 'detected' : 'all';
+    const llmAns = (await ask('配置 memorix 蒸馏 LLM 吗?[y/N] 只支持独立 API(openai/anthropic):')).trim().toLowerCase();
+    if (llmAns === 'y' || llmAns === 'yes') {
+      const prov = (await ask('协议(openai/anthropic):')).trim().toLowerCase() || 'openai';
+      const model = (await ask('模型名:')).trim();
+      const baseUrl = (await ask('base_url:')).trim();
+      const apiKey = (await ask('api_key:')).trim();
+      const llm = (prov === 'openai' || prov === 'anthropic') && model && baseUrl && apiKey
+        ? { provider: prov, model, baseUrl, apiKey }
+        : null;
+      return { hooks, memorixLlm: llm };
+    }
+    return { hooks, memorixLlm: null };
+  } finally {
+    // stdin 是宿主资源不归本工具所有,不 rl.close()(只摘自己的 line/close 监听),
+    // 防 EOF 残余事件复挂;out 不动。
+    ask.finish?.();
+  }
 }
 
 /** 注解保留策略:roots 实际变化时旧注解可能指向已剔除的目录,整表重置;--roots 未变或未传则增量保留。 */
@@ -237,7 +314,9 @@ export function memorixNodeOk(nodeVersion) {
 /** 按 modelIn 生成 Memorix 嵌入 TOML(阶段A,2026-11-25):GPU=Ollama OpenAI 兼容层(须带 /v1,
  *  memorix 1.10.x 直拼 ${base_url}/embeddings);CPU=本地常驻 8118 的 OpenAI 方言 shim(同 pipe)。
  *  两种接法均已实弹验证(api-qwen3 1024d / api-jina 768d)。纯函数。 */
-export function memorixEmbeddingToml(modelIn) {
+/** 只产 [embedding] 段(补写场景用;20261127 修 S14-N1:旧实现连同 [memory] 一起返回,
+ *  导致已有 [memory] 的配置文件被追加出第二个 memory 表 → TOML 非法/覆盖用户设置)。 */
+export function memorixEmbeddingSection(modelIn) {
   if (modelIn === 'local') {
     return ['[embedding]',
       'provider = "api"',
@@ -245,10 +324,6 @@ export function memorixEmbeddingToml(modelIn) {
       'base_url = "http://127.0.0.1:8118"',
       'api_key = "none"',
       'dimensions = 768',
-      '',
-      '[memory]',
-      'inject = "full"',
-      'formation = "active"',
       ''].join('\n');
   }
   return ['[embedding]',
@@ -257,26 +332,28 @@ export function memorixEmbeddingToml(modelIn) {
     'base_url = "http://127.0.0.1:11434/v1"',
     'api_key = "none"',
     'dimensions = 1024',
-    '',
-    '[memory]',
-    'inject = "full"',
-    'formation = "active"',
     ''].join('\n');
 }
 
-/** 写 ~/.memorix/config.toml(已存在则只在缺失 [embedding] 段时补;用户改过则不动)。返回 {written, file, note}。 */
+/** 完整默认模板([embedding]+[memory])——**仅用于新建文件**。 */
+export function memorixEmbeddingToml(modelIn) {
+  return memorixEmbeddingSection(modelIn) + ['[memory]', 'inject = "full"', 'formation = "active"', ''].join('\n');
+}
+
+/** 写 ~/.memorix/config.toml。新建=完整模板;已存在则**只补缺失的 [embedding] 段**(既有 [memory] 原样保留;
+ *  用户改过则整体不动)。返回 {written, file, note}。 */
 export function ensureMemorixConfig({ home = os.homedir(), modelIn = 'local' } = {}) {
   const file = path.join(home, '.memorix', 'config.toml');
-  const embeddingToml = memorixEmbeddingToml(modelIn);
   try {
     if (fs.existsSync(file)) {
       const prev = fs.readFileSync(file, 'utf8');
       if (/\[embedding\]/.test(prev)) return { written: false, file, note: '已有 config.toml(含 [embedding]),不覆盖' };
-      fs.writeFileSync(file, prev.trimEnd() + '\n\n' + embeddingToml);
-      return { written: true, file, note: '已有 config.toml,已补 [embedding] 段' };
+      // S14-N1(20261127):补写只追加 [embedding] 段——旧实现追加完整模板会把 [memory] 写第二遍。
+      fs.writeFileSync(file, prev.trimEnd() + '\n\n' + memorixEmbeddingSection(modelIn));
+      return { written: true, file, note: '已有 config.toml,已补 [embedding] 段(既有 [memory] 原样保留)' };
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, embeddingToml);
+    fs.writeFileSync(file, memorixEmbeddingToml(modelIn));
     return { written: true, file, note: '新建' };
   } catch (e) { return { written: false, file, note: `写失败:${e.message}` }; }
 }
@@ -284,6 +361,28 @@ export function ensureMemorixConfig({ home = os.homedir(), modelIn = 'local' } =
 /** 切档同步 Memorix 嵌入配置(2026-11-25):现 [embedding] 段恰等于两套受管模板之一才按 modelIn 重写,
  *  用户自定义段不动(SOP N11);保留 [memory]/[agent] 等其余段落。warm.mjs 每次预热收尾调用,幂等。
  *  无文件/缺段委托 ensureMemorixConfig(播种口径不变)。返回 {synced, file, note}。fail-open。 */
+/** 数据配置是否显式写了 modelIn(ollama|local)。缺文件/缺键/非法值 → false。
+ *  warm 同步 Memorix 配置的门闩:缺省时 loadConfig 会回落 local,若在沙盒数据目录(CODE_INDEX_DATA_DIR)下
+ *  跑 warm,就会把真实 ~/.memorix/config.toml 误改成 local 模板并杀后台(2026-11-29 实测)。 */
+export function hasExplicitModelIn(configPath = CONFIG_PATH) {
+  try {
+    const m = JSON.parse(fs.readFileSync(configPath, 'utf8'))?.modelIn;
+    return m === 'ollama' || m === 'local';
+  } catch { return false; }
+}
+
+/** warm 能否同步真实 ~/.memorix/config.toml(2026-11-29 彻底收口):
+ *  ①数据目录必须是默认布局目录(托盘/安装态也走默认布局;沙盒 CODE_INDEX_DATA_DIR 指向别处 → 拒绝);
+ *  ②数据配置须显式写了 modelIn。二者缺一不可,否则沙盒 warm 会把真实 Memorix 配置改写并杀后台。 */
+export function memorixSyncAllowed({
+  dataDir = DATA_DIR,
+  configPath = CONFIG_PATH,
+  defaultDataDir = resolveLayout({ moduleDir: here, cwd: process.cwd(), env: {} }).dataDir,
+} = {}) {
+  if (path.resolve(dataDir) !== path.resolve(defaultDataDir)) return false;
+  return hasExplicitModelIn(configPath);
+}
+
 export function syncMemorixEmbedding({ home = os.homedir(), modelIn = 'local' } = {}) {
   const file = path.join(home, '.memorix', 'config.toml');
   try {
@@ -339,6 +438,68 @@ export function syncMemorixInject({ home = os.homedir() } = {}) {
   } catch (e) { return { synced: false, file, note: `同步失败:${e.message}` }; }
 }
 
+/** TOML 基本字符串转义(P3,2026-11-27):值含引号/反斜杠/换行会产非法 TOML,api_key 尤其高风险。 */
+export function tomlEscape(s) {
+  return String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '').replace(/\n/g, '\\n');
+}
+
+/** 只产 [agent] 段(蒸馏 LLM;2026-11-27 用户裁定:只支持独立 API,openai|anthropic)。
+ *  [agent] 行后带受管标记 # tokensaver-managed——syncMemorixAgent 只凭该标记(或 model="unused")判定受管,
+ *  不再用「是否含 base_url 键」的过宽启发式,杜绝覆盖用户手改段。 */
+export function memorixAgentSection(llm) {
+  const provider = tomlEscape(llm?.provider);
+  const model = tomlEscape(llm?.model);
+  const baseUrl = tomlEscape(llm?.baseUrl);
+  const apiKey = tomlEscape(llm?.apiKey);
+  return ['[agent]',
+    '# tokensaver-managed',
+    `provider = "${provider}"`,
+    `model = "${model}"`,
+    `base_url = "${baseUrl}"`,
+    `api_key = "${apiKey}"`,
+    ''].join('\n');
+}
+
+/** 写 ~/.memorix/config.toml 的 [agent] 段(蒸馏 LLM;2026-11-27)。只碰 [agent] 段:
+ *  无文件 → 委托 ensureMemorixConfig 播种后追加;有文件无 [agent] → 追加;
+ *  有 [agent] 且是受管(含 # tokensaver-managed 标记,或 memorix 自播种 model="unused")→ 重写;
+ *  用户手改过 → 不动(N11 口径)。provider 白名单在 parseInitArgs 已校验;此处 fail-open。 */
+export function syncMemorixAgent({ home = os.homedir(), llm = null } = {}) {
+  if (!llm) return { synced: false, file: null, note: '未提供 memorix LLM 配置,跳过' };
+  const file = path.join(home, '.memorix', 'config.toml');
+  try {
+    if (!fs.existsSync(file)) {
+      const r = ensureMemorixConfig({ home, modelIn: 'local' });
+      // P2(2026-11-27):written:false 除"写失败"外,还可能是竞态下文件已被别处创建(含 [embedding]),
+      // 此时应继续往下追加 [agent],而非误报播种失败提前返回。
+      if (!r.written && !fs.existsSync(file)) return { synced: false, file, note: `无 config.toml 且播种失败:${r.note}` };
+    }
+    const prev = fs.readFileSync(file, 'utf8');
+    const lines = prev.split('\n');
+    const start = lines.findIndex((l) => l.trim() === '[agent]');
+    if (start < 0) {
+      fs.writeFileSync(file, prev.trimEnd() + '\n\n' + memorixAgentSection(llm));
+      return { synced: true, file, note: '已追加 [agent] 段(蒸馏 LLM)' };
+    }
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^\s*\[/.test(lines[i])) { end = i; break; }
+    }
+    const norm = (ls) => ls.map((l) => l.trim()).filter(Boolean).join('\n');
+    const cur = norm(lines.slice(start, end));
+    // P1(2026-11-27):受管判定只认「本工具写入的 # tokensaver-managed 标记」或「memorix 自播种占位 model="unused"」。
+    // 旧实现用 hasBaseUrl(段内含 base_url 键)判受管——用户手改的 [agent] 几乎必含 base_url,会被误判覆盖,违反 N11。
+    const isManaged = /^#\s*tokensaver-managed\s*$/m.test(cur);
+    const isUnused = /^model\s*=\s*"unused"$/m.test(cur);
+    if (!isManaged && !isUnused) return { synced: false, file, note: '用户自定义 [agent] 段,不覆盖' };
+    const target = memorixAgentSection(llm).trim();
+    if (cur === target) return { synced: false, file, note: '已同步' };
+    const next = [...lines.slice(0, start), ...memorixAgentSection(llm).trim().split('\n'), ...lines.slice(end)].join('\n');
+    fs.writeFileSync(file, next.trimEnd() + '\n');
+    return { synced: true, file, note: '已更新 [agent] 段(蒸馏 LLM)', changedAt: Date.now() };
+  } catch (e) { return { synced: false, file, note: `同步失败:${e.message}` }; }
+}
+
 /** 判定某 memorix serve 进程是否「持有旧嵌入配置」(纯函数,供单测)。
  *  口径(用户拍板 2026-11-25):切档只改 ~/.memorix/config.toml 的嵌入端点,memorix 二进制路径不变,
  *  所以判据不是「路径不同」而是「进程启动早于配置改写时刻」——它读到的就是旧配置。
@@ -362,19 +523,37 @@ export function memorixServeIsStale(cmd, startedAt, cfgChangedAt, newEntry = '')
  *  改写 ~/.memorix/config.toml 后已在跑的 serve 进程仍持旧 provider → 记忆语义检索停留在旧端点。
  *  宿主(ZCode/Qoder/Cursor)的 MCP 客户端在 stdio 断开后重连并按注册条目重拉 → 新入口/新配置生效。
  *  只杀「持有旧配置」或「指向旧安装路径」的进程;用户自装且配置未变的实例不动。fail-open。 */
-export function killStaleMemorixServe({ newEntry = '', cfgChangedAt = 0, platform = process.platform, onInfo = console.error } = {}) {
+export function killStaleMemorixServe({
+  newEntry = '', cfgChangedAt = 0, platform = process.platform, onInfo = console.error,
+  listFn = findNodeScriptProcesses, killFn = (pid) => process.kill(pid),
+  startFn = startBackgroundSync, logFn = (e) => appendWatchdogLog(e),
+} = {}) {
   const scanned = [];
   const killed = [];
+  let controlPlaneKilled = false;
   try {
-    const procs = findNodeScriptProcesses({ scriptNames: ['memorix'], moduleDir: '', platform, withStartedAt: true });
+    const procs = listFn({ scriptNames: ['memorix'], moduleDir: '', platform, withStartedAt: true });
     for (const p of procs) {
       if (!memorixServeIsStale(p.cmd, p.startedAt, cfgChangedAt, newEntry)) continue;
       scanned.push(p.pid);
-      try { process.kill(p.pid); killed.push(p.pid); onInfo(`  [ok] 已结束旧 Memorix MCP 进程 ${p.pid}(嵌入配置已变更,宿主将按注册条目重拉)`); }
-      catch { /* 已退出 */ }
+      try {
+        killFn(p.pid);
+        killed.push(p.pid);
+        // serve-http = 后台 control plane:宿主不会替它重拉(无 stdio 连接),必须自己拉起,否则队列停滞
+        const isControlPlane = /\bserve-http\b/.test(p.cmd);
+        if (isControlPlane) controlPlaneKilled = true;
+        logFn({ action: 'killed-stale-serve', pid: p.pid, controlPlane: isControlPlane, cfgChangedAt });
+        onInfo(`  [ok] 已结束旧 Memorix ${isControlPlane ? '后台 control plane' : 'MCP'} 进程 ${p.pid}(嵌入配置已变更)`);
+      } catch { /* 已退出 */ }
     }
   } catch { /* 枚举失败 fail-open */ }
-  return { scanned, killed };
+  let relaunched = null;
+  if (controlPlaneKilled) {
+    relaunched = startFn();
+    logFn({ action: 'relaunch-control-plane', ok: relaunched.ok, detail: relaunched.detail });
+    onInfo(`  [${relaunched.ok ? 'ok' : 'warn'}] 后台 control plane 已按新配置重拉(${relaunched.detail})`);
+  }
+  return { scanned, killed, relaunched };
 }
 
 /** 安装/校验本地 memorix(2026-11-25 用户拍板:CLI 模式不占全局 npm,与客户端随包同构):
@@ -514,7 +693,7 @@ export function memorixMcpEntryStale(entry, resolved, existsSync = fs.existsSync
 }
 
 /** 三宿主共用的 Memorix MCP stdio 条目。command/args 前缀由 CLI 解析决定,这里只追加 serve。 */
-function memorixMcpServerEntry(resolved) {
+export function memorixMcpServerEntry(resolved) {
   return {
     command: resolved.command,
     args: [...resolved.args, 'serve', '--mode', 'micro'],
@@ -571,6 +750,59 @@ export function removeQoderMemorixMcp({ home = os.homedir() } = {}) {
   try {
     fs.copyFileSync(file, file + '.bak-tokensaver');
     atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
+    return { removed: true };
+  } catch { return { removed: false }; }
+}
+
+/** 注册 Memorix MCP 到 TRAE(2026-11-27):写用户级 %APPDATA%\Trae CN\User\mcp.json 的 mcpServers.memorix。
+ *  落点经 workbench 二进制实证:joinPath(userSettingsResource,"..","mcp.json"),scope=user——
+ *  与 Cursor 的 ~/.cursor/mcp.json 同构(标准形态 {mcpServers:{...}}),TRAE 面板 Global MCP 直接加载,无需项目级开关。
+ *  宿主未装(%APPDATA%/Trae CN/User 目录不在)则跳过;已有文件保留他牌条目,写前备份 .bak-tokensaver + 原子写。
+ *  appData 可注入(测试用临时目录,避免写真机)。 */
+export function ensureTraeMemorixMcp({ home = os.homedir(), cli = null, appData = path.join(home, 'AppData', 'Roaming') } = {}) {
+  const dir = path.join(appData, 'Trae CN', 'User');
+  if (!fs.existsSync(dir)) return { registered: false, note: '无 %APPDATA%/Trae CN/User(宿主未装)' };
+  const file = path.join(dir, 'mcp.json');
+  let raw = null;
+  let cfg = {};
+  if (fs.existsSync(file)) {
+    try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { return { registered: false, note: `读失败:${e.message}` }; }
+    try { cfg = JSON.parse(raw); } catch { return { registered: false, note: 'TRAE mcp.json 非合法 JSON,不动' }; }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { registered: false, note: 'TRAE mcp.json 非对象,不动' };
+  }
+  const resolved = cli || resolveMemorixCliForInit();
+  const existing = cfg.mcpServers?.memorix;
+  if (existing && !memorixMcpEntryStale(existing, resolved)) return { registered: true, note: '已注册,不覆盖' };
+  if (!resolved) return { registered: false, note: 'memorix CLI 未探到,跳过 MCP 注册' };
+  cfg.mcpServers = cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) ? cfg.mcpServers : {};
+  cfg.mcpServers.memorix = memorixMcpServerEntry(resolved);
+  try {
+    if (raw != null) fs.copyFileSync(file, file + '.bak-tokensaver');
+    const eol = raw == null || raw.endsWith('\n') ? '\n' : '';
+    atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + eol);
+    return { registered: true, note: raw == null ? '已新建 mcp.json 并注册 mcpServers.memorix' : (existing ? '入口漂移已刷新 mcpServers.memorix' : '已注册 mcpServers.memorix') };
+  } catch (e) { return { registered: false, note: `写失败:${e.message}` }; }
+}
+
+/** 摘除 TRAE 端 Memorix MCP 注册(对称清理,uninit 消费):删 mcpServers.memorix。他牌条目保留;摘空则删文件。 */
+export function removeTraeMemorixMcp({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming') } = {}) {
+  const file = path.join(appData, 'Trae CN', 'User', 'mcp.json');
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { removed: false }; }
+  let cfg;
+  try { cfg = JSON.parse(raw); } catch { return { removed: false }; }
+  if (!cfg?.mcpServers?.memorix) return { removed: false };
+  delete cfg.mcpServers.memorix;
+  if (cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) && Object.keys(cfg.mcpServers).length === 0) {
+    delete cfg.mcpServers;
+  }
+  try {
+    fs.copyFileSync(file, file + '.bak-tokensaver');
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg) || Object.keys(cfg).length === 0) {
+      fs.rmSync(file, { force: true });
+    } else {
+      atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
+    }
     return { removed: true };
   } catch { return { removed: false }; }
 }
@@ -868,15 +1100,26 @@ if (repoRootFallback) console.error('[note] 未发现工具仓 .git(打包/复�
 export function shouldAutoWireRepoRoot({ packed, alienDataDir }) {
   return !packed && !alienDataDir;
 }
+// 20261128 修:parsedArgs 声明提升到模块级——第二段([4/5]+[5/5] 接线段)要读 interactive 收集后的
+// hooks;旧实现两段各自 parseInitArgs(args)(各自 if(directRun) 块的局部量),交互结果被丢弃。
+let parsedArgs = null;
 if (directRun) {
-const parsedArgs = parseInitArgs(args);
+parsedArgs = parseInitArgs(args);
 if (parsedArgs.error) {
   console.error(`[err] ${parsedArgs.error}`);
   process.exit(1);
 }
+if (parsedArgs.interactive) {
+  const collected = await interactiveCollect(parsedArgs);
+  parsedArgs.hooks = collected.hooks ?? parsedArgs.hooks;
+  parsedArgs.memorixLlm = collected.memorixLlm ?? parsedArgs.memorixLlm;
+}
 const rootsArg = parsedArgs.roots;
 const setRootsArg = parsedArgs.setRootsGiven ? (parsedArgs.setRootsClear ? [] : (parsedArgs.setRoots || [])) : null;
 const modelInArg = parsedArgs.modelIn;
+// auto 档入站协议(2026-11-29 用户裁定):--auto-protocol 显式传值才改配置(N11 口径:人工改的值原样保留,
+// 不传=保持现状);播种两端虚拟条目时带上,条目协议标签与该值同源
+const autoProtocolArg = normalizeAutoProtocol(parsedArgs.autoProtocol);
 log(`\n[1/5] 生成配置`);
 const configPath = path.join(DATA_DIR, 'code-index.config.json');
 fs.mkdirSync(DATA_DIR, { recursive: true }); // 新项目首装:平行 data/ 目录尚不存在
@@ -957,8 +1200,17 @@ if (configExisted) {
       onMissing: (r) => console.error(`  [warn] root ${r} 在本机不存在且无法按兄弟目录定位,已剔除;改配置或 --roots 再纳入`),
     });
     if (!roots.length) {
-      console.error('  [warn] 配置里没有仍存在的 root,回退为工具仓自身;请在 data/code-index.config.json 填写业务目录后重跑 init');
-      roots = [hostRoot];
+      // N82 同款守卫(2026-11-29 修):临时/异位 DATA_DIR 跑真仓 init 时,「回退为工具仓自身」
+      // 会把工具仓补进 effRoots ⇒ 绕过 wireRoots 名单的 autoWireRepo 守卫 ⇒ 用临时 DATA_DIR 的
+      // dataRel 重写真仓 AGENTS.md 纪律段(实测:沙盒探针二跑起污染)。守卫态下不回退,roots 留空。
+      const n82FallbackGuard = PACKED_INSTALL || (path.resolve(DATA_DIR) !== path.resolve(resolveLayout({ moduleDir: here, cwd: process.cwd(), env: {} }).dataDir) && !!findGitRoot(here));
+      if (n82FallbackGuard) {
+        console.error('  [warn] 配置里没有仍存在的 root;N82 守卫下(临时/异位 DATA_DIR)不回退为工具仓自身,roots 保持空——工具仓 AGENTS.md 不被本次接线名单触碰');
+        roots = [];
+      } else {
+        console.error('  [warn] 配置里没有仍存在的 root,回退为工具仓自身;请在 data/code-index.config.json 填写业务目录后重跑 init');
+        roots = [hostRoot];
+      }
     }
     if (JSON.stringify(roots) !== JSON.stringify(cfgOld.roots || [])) {
       cfgOld.roots = roots;
@@ -975,6 +1227,16 @@ if (configExisted) {
       ok(`嵌入路径已设为 ${modelInArg}(${modelInArg === 'local' ? 'transformers.js,不依赖 Ollama' : 'Ollama'})`);
     } else {
       ok(`嵌入路径已是 ${modelInArg}`);
+    }
+  }
+  // auto 档入站协议(2026-11-29):显式传值才写/改;播种读取的是 resolvedAutoProtocol(本键>已有值>默认)
+  if (autoProtocolArg) {
+    if (cfgOld.autoProtocol !== autoProtocolArg) {
+      cfgOld.autoProtocol = autoProtocolArg;
+      dirty = true;
+      ok(`auto 档入站协议已设为 ${autoProtocolArg}`);
+    } else {
+      ok(`auto 档入站协议已是 ${autoProtocolArg}`);
     }
   }
   // modelRouting 骨架播种(#11):段缺失建整骨架,缺可选子键(tierOptimize/blendNotice/modelTiers/lightSuffixes)只补对应键(l2/decisionModel/l2Live 已回收不补,见 ensureModelRoutingSection);人工配置原样保留
@@ -1016,7 +1278,7 @@ if (configExisted) {
     roots = [];
     ok('未传 --roots:roots 置空完成安装(钩子与配置已就位);请在 data/code-index.config.json 的 roots 填入项目目录后重跑 node init.mjs(见下方提示框)');
   }
-  const desc = '项目配置。数据在 TokenSaver 自己的 data/。改 roots 后重新 node init.mjs(不必带参)即纳入新目录并挂钩子。未写的键用 config.mjs 默认值。模型名、ollamaBase、gpu、OLLAMA_KEEP_ALIVE、OLLAMA_NUM_CTX 只写 config.mjs。roots: 本文件为清单;init --roots 并入;CODE_INDEX_ROOTS 运行时可临时盖掉。modelIn: --model-in > 本文件 > local。skipDirs 整表替换。v2Dir: ZCode 数据存储路径迁移后填实际路径(带/不带 .zcode/v2 均可,空=默认 ~/.zcode/v2)。staleNonGitMs: 非git root 的重建回退时钟(毫秒,默认 86400000=24h;git root 走 HEAD 指纹,不受此值影响)。knownAnnotations 已拆出本文件(2026-11-07):独立存 data/known-annotations.json,首装为空;init --roots 使 roots 变化时整表重置,未变则原样保留,由深挖后手工追加。';
+  const desc = '项目配置。数据在 TokenSaver 自己的 data/。改 roots 后重新 node init.mjs(不必带参)即纳入新目录并挂钩子。未写的键用 config.mjs 默认值。模型名、ollamaBase、gpu、OLLAMA_KEEP_ALIVE、OLLAMA_NUM_CTX 只写 config.mjs。roots: 本文件为清单;init --roots 并入;CODE_INDEX_ROOTS 运行时可临时盖掉。modelIn: --model-in > 本文件 > local。autoProtocol(2026-11-29): auto 档入站协议 anthropic|openai|openai-responses,--auto-protocol 显式传值才改;播种虚拟条目读 本键>默认 anthropic;日常切换也可用状态面板「参数配置」菜单。skipDirs 整表替换。v2Dir: ZCode 数据存储路径迁移后填实际路径(带/不带 .zcode/v2 均可,空=默认 ~/.zcode/v2)。staleNonGitMs: 非git root 的重建回退时钟(毫秒,默认 86400000=24h;git root 走 HEAD 指纹,不受此值影响)。knownAnnotations 已拆出本文件(2026-11-07):独立存 data/known-annotations.json,首装为空;init --roots 使 roots 变化时整表重置,未变则原样保留,由深挖后手工追加。';
   const skipDirs = [...new Set([...DEFAULT_CONFIG.skipDirs, path.basename(here), 'code-index', '.cursor', '.zcode', '.qoder'])];
   fs.writeFileSync(configPath, JSON.stringify({
     $说明: desc,
@@ -1024,6 +1286,8 @@ if (configExisted) {
     v2Dir: '',
     roots,
     modelIn: chosenBackend,
+    // auto 档入站协议(2026-11-29):首装落显式值或默认 anthropic;日常切换用 --auto-protocol 或状态面板菜单
+    autoProtocol: autoProtocolArg || 'anthropic',
     skipDirs,
     staleNonGitMs: DEFAULT_CONFIG.staleNonGitMs,
     modelRouting: modelRoutingScaffold(),
@@ -1117,6 +1381,9 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
     console.error(`  [ok] Memorix 嵌入配置(${chosen === 'local' ? 'CPU/8118 jina 768d' : 'GPU/11434 qwen 1024d'}):${cfg.note}(${cfg.file})`);
     const inj = syncMemorixInject({});
     if (inj.synced) console.error(`  [ok] Memorix 注入档:${inj.note}(${inj.file})`);
+    const agent = syncMemorixAgent({ llm: parsedArgs.memorixLlm });
+    if (agent.synced) console.error(`  [ok] Memorix 蒸馏 LLM:${agent.note}(${agent.file})`);
+    else if (parsedArgs.memorixLlm) console.error(`  [note] Memorix 蒸馏 LLM:${agent.note}`);
     if (hookTools.includes('zcode')) {
       const mcp = ensureMemorixMcp({ cli: packedCli });
       console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(ZCode):${mcp.note}`);
@@ -1129,6 +1396,10 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
       const cmcp = ensureCursorMemorixMcp({ cli: packedCli });
       console.error(`  [${cmcp.registered ? 'ok' : 'note'}] Memorix MCP(Cursor):${cmcp.note}`);
     } else console.error('  [note] Memorix MCP(Cursor):本次 --hooks 未含 cursor,跳过(per-host 修复语义)');
+    if (hookTools.includes('trae')) {
+      const tmcp = ensureTraeMemorixMcp({ cli: packedCli });
+      console.error(`  [${tmcp.registered ? 'ok' : 'note'}] Memorix MCP(TRAE):${tmcp.note}`);
+    } else console.error('  [note] Memorix MCP(TRAE):本次 --hooks 未含 trae,跳过(per-host 修复语义)');
   }
 }
 }
@@ -1145,7 +1416,7 @@ export function toGitignorePath(repoRoot, target) {
   return rel.endsWith('/') ? rel : rel + '/';
 }
 
-const EDITOR_IGNORE = ['/.zcode/', '/.cursor/', '/.qoder/'];
+const EDITOR_IGNORE = ['/.zcode/', '/.cursor/', '/.qoder/', '/.trae/'];
 
 /** 本地复制部署:忽略整个模块目录和平行 data。npm 安装只忽略 data。.cursor/.zcode 始终忽略。 */
 export function gitignoreEntries({ packed, repoRoot, moduleDir, dataDir }) {
@@ -1182,16 +1453,16 @@ function ensureGitignore(root, entries) {
 export function isCodeIndexHookRef(value) {
   const s = String(value || '').replace(/\\/g, '/');
   // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
-  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close)\.mjs(?:\s+\S+)?$/.test(s)) return true;
+  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close)\.mjs(?:\s+.*)?$/.test(s)) return true;
   // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
   // 位置后 herePosix 兜底失效,旧条目(含 relay exe 形)清不掉,与新条目并存成 13 条。
-  if (/(?:^|\/)session-start\.mjs(?:\s+\S+)?$/.test(s)) return true;
+  if (/(?:^|\/)session-start\.mjs(?:\s+.*)?$/.test(s)) return true;
   // hook-relay exe 补册(20261126):relay 已退役,历史 relay 形条目(command=bin/hook-relay.exe,
   // 脚本进 args)在 rewrite 清理时须整体识别——exe 不带 .mjs 后缀,此前名单全漏。
   // 收窄:必须处于 code-index/tokensaver 目录链下(与下方 names.mjs 同一目录约束),防误伤他人同名 exe。
   if (/(?:^|\/)(?:code-index|tokensaver)\/bin\/hook-relay(?:-\w+)?\.exe(?:\s+\S+)?$/.test(s)) return true;
   // 路A(2026-11-25):Memorix 记忆钩子。ZCode 直挂 memorix-hook.mjs;Qoder 每事件 memorix-hook-<event>.mjs;Cursor 单文件 memorix-hook-cursor.mjs(可带 --event=)
-  if (/(?:^|\/)memorix-hook(?:-[A-Za-z]+)?\.mjs(?:\s+\S+)?$/.test(s)) return true;
+  if (/(?:^|\/)memorix-hook(?:-[A-Za-z]+)?\.mjs(?:\s+.*)?$/.test(s)) return true;
   // settings.json 里存的是整条命令(`node .qoder/hooks/...`),.qoder 前是空格而非 /,故前缀要含空白和引号
   if (/(?:^|[\s/"'])\.qoder(?:-cn)?\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard|read-nudge|turn-close)\.mjs(?:\s+\S+)?$/.test(s)) return true;
   if (/(?:^|[\s/"'])\.zcode\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard)\.mjs$/.test(s)) return true;
@@ -1633,7 +1904,7 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
 }
 
 // 虚拟供应商清单逻辑已抽到 virtualProvider.mjs(与 snapshot-refresh 的自动同步共用同一实现)
-import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry } from './virtualProvider.mjs';
+import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry, normalizeAutoProtocol } from './virtualProvider.mjs';
 export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry };
 
 /** 用户级转发器文件名单一来源(2026-11-10 纪律段第 10 条):uninit 的清理清单与 deploySync 的
@@ -1779,6 +2050,65 @@ export function rewriteQoderUserHooks({ home = os.homedir() } = {}) {
   ok(`[user] Qoder 用户级钩子已写入 ${settingsPath}`);
 }
 
+/**
+ * TRAE 用户级 hooks 写入计划(单一真源):hooksStatus 的灯色判定与 deploySync 的一致性门禁都消费此表。
+ * 顺序即线上顺序;matcher 用字面工具名分条,避开企业版 invalid_matcher 编译失败拒载整份配置的风险。
+ */
+export function traeHookPlan({ moduleDir = here } = {}) {
+  const win = (p) => p.split(path.sep).join('/');
+  const cmd = (script, ...args) => `node "${win(path.join(moduleDir, script))}"${args.length ? ' ' + args.join(' ') : ''}`;
+  const group = (event, matcher, command, timeout) => ({ event, matcher, hooks: [{ type: 'command', command, timeout }] });
+  const mx = (ev) => cmd('memorix-hook.mjs', '--agent', 'claude', '--event', ev, '--host', 'trae');
+  return [
+    group('SessionStart', 'startup|resume', mx('SessionStart'), 15),
+    group('SessionStart', 'startup|resume', cmd('session-start.mjs', '--host', 'trae'), 420),
+    group('UserPromptSubmit', '', mx('UserPromptSubmit'), 15),
+    group('UserPromptSubmit', '', cmd('prompt-guard.mjs', '--host', 'trae'), 10),
+    group('UserPromptSubmit', '', cmd('snapshot-refresh.mjs'), 10),
+    group('PreToolUse', 'Shell', cmd('read-guard.mjs', '--host', 'trae'), 10),
+    group('PreToolUse', 'Grep', cmd('read-guard.mjs', '--host', 'trae'), 10),
+    group('PreToolUse', 'Read', cmd('read-guard.mjs', '--host', 'trae'), 10),
+    group('PostToolUse', '', mx('PostToolUse'), 8),
+    group('PostToolUse', 'Shell', cmd('read-nudge.mjs', '--host', 'trae'), 10),
+    group('PostToolUse', 'Read', cmd('read-nudge.mjs', '--host', 'trae'), 10),
+    group('PostToolUse', 'Shell', cmd('commit-refresh.mjs'), 10),
+    group('PostToolUseFailure', 'Shell', cmd('read-nudge.mjs', '--host', 'trae'), 10),
+    group('PostToolUseFailure', 'Read', cmd('read-nudge.mjs', '--host', 'trae'), 10),
+    group('Stop', '', mx('Stop'), 8),
+    group('Stop', '', cmd('turn-close.mjs', '--host', 'trae'), 15),
+    group('PreCompact', '', mx('PreCompact'), 8),
+    group('PostCompact', '', mx('PostCompact'), 8),
+  ];
+}
+
+/** TRAE 用户级接线:~/.trae-cn/hooks.json(Claude 原生格式);node 直启,不经转发器/hook-relay(2026-11-27 用户裁定)。
+ *  幂等:先摘除本模块旧条目,再把 traeHookPlan 原序置前;重跑不变、他牌条目保留。 */
+export function rewriteTraeUserHooks({ home = os.homedir() } = {}) {
+  const cfgPath = path.join(home, '.trae-cn', 'hooks.json');
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  let cfg = { version: 1, hooks: {} };
+  if (fs.existsSync(cfgPath)) {
+    try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); }
+    catch (e) { console.error(`[warn] ${cfgPath} 解析失败,未改(${e.message})`); return; }
+  }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = { version: 1, hooks: {} };
+  if (cfg.version == null) cfg.version = 1;
+  if (!cfg.hooks || typeof cfg.hooks !== 'object' || Array.isArray(cfg.hooks)) cfg.hooks = {};
+  for (const key of Object.keys(cfg.hooks)) {
+    if (Array.isArray(cfg.hooks[key])) {
+      cfg.hooks[key] = dropHookGroups(cfg.hooks[key], (h) => isCodeIndexHookRef(h?.command));
+      if (!cfg.hooks[key].length) delete cfg.hooks[key];
+    }
+  }
+  const plan = traeHookPlan();
+  for (const event of new Set(plan.map((g) => g.event))) {
+    const ours = plan.filter((g) => g.event === event).map(({ event: _event, ...g }) => g);
+    cfg.hooks[event] = [...ours, ...(Array.isArray(cfg.hooks[event]) ? cfg.hooks[event] : [])];
+  }
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+  ok(`[user] TRAE 用户级钩子已写入 ${cfgPath}`);
+}
+
 /** AGENTS.md 检索纪律条目(纪律段的事实来源;init 与 deploySync 共用)。
  *  rel=本模块相对目标仓的路径;dataRel=data 相对路径;packed=npx 安装模式。 */
 export function disciplineItems({ rel, dataRel, packed = false }) {
@@ -1814,6 +2144,7 @@ export function disciplineItems({ rel, dataRel, packed = false }) {
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
     P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
+    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方仅 ZCode 与 Qoder;Cursor 与 TRAE 不支持,只保留输入端节约/记账与 memorix 跨会话记忆'),
   ];
   return items;
 }
@@ -1830,16 +2161,19 @@ export function disciplineBlock({ rel, dataRel, packed = false }) {
 if (directRun) {
 let currentStep = 'parse-args';
 try {
-const hookArg = parseInitArgs(args).hooks;
+// 20261128 修:interactive 收集的 hooks 必须汇入本段——旧代码重新 parseInitArgs(args) 取 hooks,
+// 交互问答结果被丢弃(用户答 all 只接了当前宿主)。parsedArgs 已提升为模块级(第一段收集后),
+// CLI 显式 --hooks 优先,无显式时用交互收集值;纯参数运行两者同值,行为不变。
+const hookArg = parsedArgs.interactive ? (parseInitArgs(args).hooks || parsedArgs.hooks) : parseInitArgs(args).hooks;
 const hookTools = resolveHookTargets(hookArg);
 {
   const detected = detectAgent();
   if (hookArg === 'detected') {
     if (hookTools.length) ok(`hooks = ${hookTools.join(',')} (检测到已安装的 agent,只接这些;未装的后续用面板修复按钮补接)`);
-    else ok('未检测到任何已安装的 agent(~/.zcode、~/.cursor、~/.qoder 均不存在),本次不接钩子;装了后用面板修复按钮接线');
+    else ok('未检测到任何已安装的 agent(~/.zcode、~/.cursor、~/.qoder、~/.trae-cn 均不存在),本次不接钩子;装了后用面板修复按钮接线');
   } else if (hookArg) ok(`hooks = ${hookTools.join(',')} (--hooks)`);
   else if (detected) ok(`检测到当前为 ${detected},只接线该工具 hooks(其余可用 --hooks all 或 --hooks <名>)`);
-  else ok('未识别当前 agent,接线 Cursor/ZCode/Qoder(可用 --hooks 指定)');
+  else ok('未识别当前 agent,接线 Cursor/ZCode/Qoder/TRAE(可用 --hooks 指定)');
 }
 log(`\n[4/5]+[5/5] 对每个 git 仓库 root 接线会话 hook + AGENTS.md 检索纪律`);
 
@@ -1924,13 +2258,21 @@ wireRootsList(wireRoots, repoRoot);
 // 钩子本体统一装在用户级:所有工作区共享一份,绝对路径直指本模块,不依赖各仓的 workspace 信任审批
 currentStep = 'user-hooks(用户级钩子接线)';
 log(`\n[user] 用户级钩子接线(${hookTools.join(', ')})`);
+// auto 档入站协议(2026-11-29):播种/刷新两端虚拟条目统一按「--auto-protocol 显式值 > config 已有值 > 默认 anthropic」
+// 取协议;条目协议标签即客户端发报文的协议(auto 档同协议锁的入站侧来源)。
+// 作用域说明:本段在第二个 if(directRun) 块内,「[1/5] 生成配置」段的 configPath/autoProtocolArg 互不可见,
+// 故直接以 DATA_DIR 拼路径读 config(parsedArgs 在模块顶层,两块都可见)。
+const readConfigAutoProtocol = () => {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8')).autoProtocol; } catch { return null; }
+};
+const resolvedAutoProtocol = normalizeAutoProtocol(parsedArgs.autoProtocol) || normalizeAutoProtocol(readConfigAutoProtocol()) || 'anthropic';
 if (hookTools.includes('zcode')) {
   currentStep = 'zcode-virtual-entry(ZCode auto 档播种)';
   // relay 已退役(2026-11-26):默认 relayExe=null 走 node 直启,不传 rebuildRelay——
   // 传了也不会编(rebuildRelay 只在 relayExe==='auto' 分支被消费),留着会误导读者以为还在用中继。
   rewriteZcodeUserHooks({});
   // autoName 不传(2026-11-07 定影语义):现有 auto 系名原样保持,改名权只在会话开启钩子
-  const vp = ensureVirtualProviderEntry();
+  const vp = ensureVirtualProviderEntry({ autoProtocol: resolvedAutoProtocol });
   // 播种/同步时函数内已打过日志,这里只补"无事发生"的说明,避免重复两行
   if (!vp.seeded && !vp.refreshed) console.log(`  [note] 虚拟供应商 tokenSaverModel:${vp.note}`);
 }
@@ -1940,11 +2282,12 @@ if (hookTools.includes('qoder')) {
   // 虚拟条目(单 auto 档,同 ZCode 策略);快照/清单同步由 snapshot-refresh 双端共用。
   // 双端隔离(2026-11-04 用户定档):Qoder 走宿主专属前缀 /apps/qoder——代理按前缀判宿主,
   // 各宿主只在快照中带自己 host 标签的供应商里路由,auto 不再混入另一端配置的模型。
-  const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder' });
+  const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder', autoProtocol: resolvedAutoProtocol });
   if (!vq.seeded && !vq.refreshed) console.log(`  [note] Qoder 虚拟供应商 tokensaver-auto:${vq.note}`);
 }
 if (hookTools.includes('cursor')) rewriteCursorUserHooks();
 if (hookTools.includes('qoder')) rewriteQoderUserHooks();
+if (hookTools.includes('trae')) rewriteTraeUserHooks();
 
 currentStep = 'code-map(CODE_MAP 模板)';
 log(`\n============ 初始化完成 ============`);// CODE_MAP 模板(项目资产,位于 data/;已存在则不动)

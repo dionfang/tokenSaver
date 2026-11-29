@@ -1,6 +1,6 @@
 {
   "name": "tokensaver-tray",
-  "version": "0.2.27",
+  "version": "1.0.4",
   "private": true,
   "type": "module",
   "main": "src/main.mjs",

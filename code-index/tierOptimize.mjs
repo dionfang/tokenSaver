@@ -486,7 +486,7 @@ export function renderReport({ cost, rows, legacy, cv, mined, learned, profilePa
   if (rows.length - evN === 0 && evN > 0) L.push('> ⚠ 降级:golden-missing——黄金集缺失/为空,本轮仅凭区间证据学习,点值召回/混淆与词挖矿均无黄金语义,结果仅作参考');
   if (grow) L.push(`> 本轮扩样:${JSON.stringify(grow)}`);
   L.push('');
-  L.push('## 0. 成本画像(单位 M = 100 万 R1 等效 token / 每请求)');
+  L.push('## 0. 成本画像(单位 M = 100 万 R3 等效 token / 每请求;S6-F12 20261127:基准已从 R1 换 R3=1x,costProfile 同口径)');
   L.push('');
   L.push('| 档 | 倍率 | 热轮 | 冷轮(含切换税) |');
   L.push('|---|---|---|---|');
@@ -760,7 +760,7 @@ export async function maybePromoteTier({ dataDir = DATA_DIR, lastRun = null, opt
   } catch (e) { return { state: 'failed', reason: String(e && e.message ? e.message : e) }; }
 }
 
-/** 账本行 → 每请求归一成本(M R1 等效,按上下文规模归一防尺寸混杂):等价输入价 × 档位倍率。
+/** 账本行 → 每请求归一成本(M R3 等效,按上下文规模归一防尺寸混杂):等价输入价 × 档位倍率。
  *  输入段经 inputSplit 拆分(B1,2026-11-24):OpenAI/Responses 方言行 inTok 已含缓存命中,不再与 cacheRead 重复相加。 */
 function normalizedRowCost(r, profile, tierOf) {
   if (![r.inTok, r.cacheRead, r.cacheWrite].every((v) => Number.isFinite(Number(v)))) return null;

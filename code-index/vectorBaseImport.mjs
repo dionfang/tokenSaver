@@ -68,11 +68,14 @@ export function importServerPack({ packPath, dataDir = DATA_DIR } = {}) {
   // 直读 .vectors 抛 TypeError 致导入崩溃;空本地层按空库处理(近重复检测自然跳过)。
   const localLayer = loadVectors(dataDir) || { vectors: {}, dim: 0, layers: { local: false } };
   const dim = Number(parsed.dim) || (localLayer.dim || 0);
-  const accept = {}, reject = { fingerprint: 0, label: 0, dim: 0, pkey: 0 };
+  const accept = {}, reject = { fingerprint: 0, label: 0, dim: 0, pkey: 0, nonFinite: 0 }; // S17-F01:新增 nonFinite 桶
   for (const [pkey, e] of Object.entries(parsed.vectors || {})) {
     if (!pkey || !e || !Array.isArray(e.v)) { reject.pkey += 1; continue; }
     if (!LABEL_RE.test(String(e.label || ''))) { reject.label += 1; continue; }
     if (dim && e.v.length !== dim) { reject.dim += 1; continue; }
+    // S17-F01(20261127):服务端已拒 non-finite,但客户端不能只依赖它——旧实现只验数组形状,
+    // NaN/Infinity 会落进 base 层并在检索时静默产出垃圾相似度(cosine 变 NaN)。
+    if (!e.v.every((x) => Number.isFinite(x))) { reject.nonFinite += 1; continue; }
     accept[String(pkey)] = { v: e.v, label: String(e.label).toLowerCase(), rule: e.rule || null, domain: e.domain || 'server', src: 'server-pack' };
   }
   // 结构级验收:近重复检测(pack 条目 vs 本地层 cosine≥0.98)

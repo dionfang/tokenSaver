@@ -4,7 +4,7 @@
  * **v4 本地化收口(2026-11-09 用户裁定)**:远程 systemone 整链已删(judgeBatchRemote/供应商收集/
  *   endpointCandidates/buildBody/enabled 总闸)——判定**恒走本地**(judgeLocal):modelIn=ollama 打
  *   Ollama models.decision(tev1:0.8b,/v1/systemone),modelIn=local 打常驻进程 models.localDecision
- *   (Strands-Decider-2B ONNX q8 指针头)。零远程调用、零 key 依赖;config 的 decisionModel.{model,
+ *   (Strands-Decider-2B ONNX q4f16 当前指针;q8 仅历史备档)。零远程调用、零 key 依赖;config 的 decisionModel.{model,
  *   providers,chunkSize,rRef} 旧键不再被读取(rRef 参数与代签门槛改走模型判定档案)。
  * **2026-11-03 用户定档:三投票+一加权;2026-11-09 v3 口径正式化为四票合议**——L1(词法)/L2(向量)/
  *   决策(本模型,常驻合议方:本机实测 49% 成票依赖其凑 quorum)/行为形态;起投与 2 票权重门槛按模型判定
@@ -13,7 +13,7 @@
  * **断路器**:本地判定失败即跳闸(data/routing/decision-model-breaker.json),决策票整体弃权
  *   (定档退词法、代签退三票,fail-open);恢复=人工 `--probe` 探活成功,或下次会话启动自动探活成功。
  * **模型判定档案(v3 方案 §2)**:resolveDecisionProfile——门槛跟随被选模型(tev1 0.4 / strands 0.4,两后端同值;
- *   未建档模型回退 FALLBACK(旧硬编码默认,行为零漂移)。
+ *   未建档模型回退 FALLBACK(signing 沿用旧门槛;arm1 恒影子 live:false,并非全行为零漂移)。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +22,7 @@ import { DATA_DIR, decisionActive, loadConfig } from './config.mjs';
 import { vectorsLayerPaths } from './vectorLayers.mjs'; // base 包内嵌档案的定位(轻量模块,无环)
 import { promptKey } from './buildExemplars.mjs'; // 决策台账的 pkey 与黄金集/影子账同键口径
 import { judgeLocal, extractJson, shapeAnswers } from './localDecision.mjs';
-import { atomicWriteFileSync } from './proc.mjs';
+import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 
 /** 单请求最多 16 道题(实测:questions 超过 16 直接 ValidationError)。超过就分片。 */
 export const MAX_QUESTIONS = 16;
@@ -46,12 +46,12 @@ export const TIER_CRITERIA = {
 
 // ---------- 模型判定档案(2026-11-09 v3 方案 §2):门槛跟随被选模型,不跟全局数字 ----------
 // 键=判定后端名(与 decision-ledger 的 backend 前缀同源):'ollama:<models.decision>' / 'local:<models.localDecision>'。
-// '*' 结尾=品牌前缀匹配;未命中(未建档模型)回退 FALLBACK(=2026-11-08 硬编码默认,行为零漂移)。
+// '*' 结尾=品牌前缀匹配;未命中(未建档模型)回退 FALLBACK(signing 沿用 2026-11-08 硬编码门槛,arm1 恒影子)。
 // 客户端 config 覆盖通道已移除(2026-11-14 用户裁定):data JSON 的 decisionModel.profiles 不再被读取——
 // arm1/arm2/signing 最终参数权威=代码档案表 → 服务器档案层(base 包下发);客户端不得以 config 打乱最终参数。
 // window:'ambiguous'=仅词法置信≤0.5 的 R1 轮咨询(旧窄缝);'all-r1'=全部 R1 轮咨询(本地零成本下的标定窗)。
-// 默认表按 2026-11-09 标定回放(240 条黄金集评测行,code-index/profileCalibrate.mjs --backend tev1|strands 可复跑,
-// 报告 data/routing/profile-calibration-<后端>.md)取值:
+// 默认表按 2026-11-09 标定回放(固定 240 行评测集 decision-model-eval.jsonl,黄金证据按 id 关联;
+// code-index/profileCalibrate.mjs --backend tev1|strands 可复跑,报告 data/routing/profile-calibration-<后端>.md)取值:
 //   tev1(GPU ollama,~150ms/题):arm1.minConf=0.6——实测 0.4 精准率仅 0.625(3 条误救=白付 R2 溢价),
 //     0.6 处精准 1.0 零误救(较 0.4 仅损失 1 条真 R2 召回);window=all-r1(GPU 延迟预算内,0.6 闸下救 4 条 vs 窄缝 1 条);
 //     signing.min=0.4(可签 63→100 条、真 R2 召回 0.265→0.306,质量下限由 quorum 保证);
@@ -345,7 +345,7 @@ export function appendDecisionLedger({ model, criteria, items, answers, latencyM
     }).filter((r) => r.choice);
     if (!rows.length) return;
     fs.mkdirSync(path.join(dataDir, 'routing'), { recursive: true });
-    fs.appendFileSync(path.join(dataDir, 'routing', 'decision-ledger.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    appendJsonlCrashSafe(path.join(dataDir, 'routing', 'decision-ledger.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); // S12-N3(20261127):crash-tail 安全
   } catch { /* 台账写失败不影响判定(磁盘满/占用) */ }
 }
 
@@ -382,12 +382,23 @@ export async function judgeTier(prompt, { context = null, config = null, dataDir
 /** 断路器状态文件:data/routing/decision-model-breaker.json。open=true 期间所有入口跳过网关。 */
 export function breakerPath(dataDir = DATA_DIR) { return path.join(dataDir, 'routing', 'decision-model-breaker.json'); }
 
-/** 断路器开着(返回 {open,at,reason})/没开(返回 null)。 */
+/** 断路器开着(返回 {open,at,reason})/没开(返回 null)。
+ *  S12-N2(20261127 修):损坏/不可读不再 fail-open 当"未跳闸"——返回 {open:true,corrupted:true},
+ *  消费方(truthy 门)一律按开着处理,保留显式 --probe 恢复;仅 ENOENT 与合法 open:false 返回 null。 */
 export function breakerOpen(dataDir = DATA_DIR) {
+  let raw;
+  try { raw = fs.readFileSync(breakerPath(dataDir), 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return null; // 无状态文件=未跳闸
+    return { open: true, corrupted: true, at: Date.now(), reason: `断路器文件不可读(${e && e.code || 'ERR'})——按跳闸处理,--probe 探活恢复` };
+  }
   try {
-    const j = JSON.parse(fs.readFileSync(breakerPath(dataDir), 'utf8'));
-    return j && j.open === true ? j : null;
-  } catch { return null; }
+    const j = JSON.parse(raw);
+    if (j && typeof j === 'object' && typeof j.open === 'boolean') return j.open === true ? j : null;
+    return { open: true, corrupted: true, at: Date.now(), reason: '断路器文件结构非法(缺 open 布尔)——按跳闸处理,--probe 探活恢复' };
+  } catch {
+    return { open: true, corrupted: true, at: Date.now(), reason: '断路器文件损坏(半截/垃圾 JSON)——按跳闸处理,--probe 探活恢复' };
+  }
 }
 
 /** 跳闸:复核失败即写,之后零网关尝试;reason 留痕供人判断。

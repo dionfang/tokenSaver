@@ -43,7 +43,8 @@ function evalFreshness() {
   const cfg = loadConfig();
   const { backend: wantBackend, model: wantModel } = wantEmbedModel(cfg);
   const meta = readVectorMeta(wantBackend);
-  const builtAt = Date.parse(meta?.builtAt || idx.builtAt) || 0;
+  // S11-F1(20261127 修):保鲜判定读 checkedAt(最后确认时间,短路刷新写它)优先,builtAt(构建时间)兜底旧 meta。
+  const builtAt = Date.parse(meta?.checkedAt || meta?.builtAt || idx.builtAt) || 0;
   const staleNonGit = cfg.staleNonGitMs ?? 24 * 60 * 60 * 1000;
   const now = Date.now();
   const reasons = [];
@@ -167,7 +168,7 @@ if (f.need) {
       fs.writeFileSync(path.join(DATA_DIR, 'last-status.txt'), `${assessed.relay}\n`);
     } catch { /* 写失败不影响会话 */ }
     process.stdout.write(JSON.stringify({
-      additionalContext: `[code-index] 请以每轮 UserPromptSubmit 注入的"[code-index] 状态(本轮实时值…)"里的 ⚙ 整句为准,原样附在回复末尾;本句仅作首轮兜底:"${assessed.relay}"`,
+      additionalContext: `[code-index] 首轮状态兜底(每轮 UserPromptSubmit 会刷新最新值):${assessed.relay}`,
     }));
   } finally {
     releaseJsonLock(lockPath);

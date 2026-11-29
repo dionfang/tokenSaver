@@ -405,9 +405,33 @@ export function loadModelPrices({ dataDir = null, file = null } = {}) {
     const hit = _pricesCache.get(p);
     if (hit && hit.mtimeMs === st.mtimeMs) return hit.data;
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-    _pricesCache.set(p, { mtimeMs: st.mtimeMs, data });
-    return data;
+    // S1-N4(20261127):只 JSON.parse 不校验字段可产生负费用/NaN——rowCost 直接算术,负价格得负 actualCost,
+    // 缺 cacheRead 且命中缓存时 NaN 序列化成 null。这里做字段级归一(内存副本,不改用户文件)。
+    const norm = normalizePriceTable(data);
+    _pricesCache.set(p, { mtimeMs: st.mtimeMs, data: norm });
+    return norm;
   } catch { return null; }
+}
+
+/** 价格表字段级归一(S1-N4):tiers[tier].{input,output,cacheRead,cacheWrite} 必须有限非负,
+ *  否则置 0 并在 `__repaired` 留痕供白天核对。结构与 tiers 异常时原样返回(上层按旧行为处理)。 */
+export function normalizePriceTable(data) {
+  if (!data || typeof data !== 'object' || !data.tiers || typeof data.tiers !== 'object') return data;
+  const repaired = [];
+  const tiers = {};
+  for (const [tier, price] of Object.entries(data.tiers)) {
+    if (!price || typeof price !== 'object') { tiers[tier] = price; continue; }
+    const out = { ...price };
+    for (const f of ['input', 'output', 'cacheRead', 'cacheWrite']) {
+      const has = f in out;
+      const v = has ? Number(out[f]) : NaN;
+      if (!has || !Number.isFinite(v) || v < 0) { repaired.push(`${tier}.${f}:${has ? JSON.stringify(out[f]) : '缺省'}→0`); out[f] = 0; continue; }
+      out[f] = v;
+    }
+    tiers[tier] = out;
+  }
+  if (!repaired.length) return data;
+  return { ...data, tiers, __repaired: repaired };
 }
 
 /**

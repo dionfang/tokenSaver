@@ -97,8 +97,9 @@ function trimToBudget(text, budget = EMBED_TOKEN_BUDGET) {
 const effModel = wantEmbedModel().model;
 if (!FORCE && meta.signature === curSig && fs.existsSync(EMB_PATH) && meta.model === effModel) {
   if (!fs.existsSync(PAIRED_PATH)) fs.copyFileSync(CHUNKS_PATH, PAIRED_PATH); // 首次建立配对快照
-  // 刷新保鲜时间戳:签名一致=向量对当前代码有效,不刷新会让 auto 对非 git 目录误判过期
-  writeVectorMeta(backend, { ...meta, builtAt: new Date().toISOString() });
+  // 刷新保鲜时间戳(20261127 修 P1 S11-F1):写独立 checkedAt,**不动 builtAt**——builtAt 本义=向量构建时间,
+  // 旧实现每次短路都刷它,上层据 builtAt 判"新鲜"而语料可能陈旧=假新鲜信号(auto.mjs 非 git 24h 判定改读 checkedAt)。
+  writeVectorMeta(backend, { ...meta, checkedAt: new Date().toISOString() });
   console.log('[ok] 向量索引已是最新,无需嵌入(已刷新保鲜时间戳)');
   process.exit(0);
 }

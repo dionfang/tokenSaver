@@ -50,3 +50,33 @@ tray/release-offline/
 
 # B1(2026-11-25):Memorix 裁剪 staging 产物(stage-memorix.mjs 生成,~179MB,不入库)
 tray/build/memorix-staged/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/.trae/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-mfGrUY/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-OUw1M3/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-6Aeo0b/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-k3LZ4N/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-1PQTx8/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/auto-proto-0arxTM/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/ap4-Pj1LCh/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/ap5-OWFO2b/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/Temp/ap6-FXxwo6/data/
