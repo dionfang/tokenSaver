@@ -277,22 +277,30 @@ if (canVector) {
       if (hosted) {
         q = hosted[0];
       } else {
-        const { env, pipeline } = await (await import('./transformersLoader.mjs')).loadTransformers();
-        env.cacheDir = HF_CACHE_DIR;
-        env.allowLocalModels = true; // S4-F2(20261120 夜):与 2026-11-19 embed 修同口径统一——本地 cacheDir 命中优先,离线/受限网络不强制远端解析
-        let pipe;
-        try {
-          pipe = await pipeline('feature-extraction', vmeta.model, { dtype: 'q8' });
-        } catch (e) {
-          console.error(`[warn] HuggingFace 下载失败(${e.message}),切换 hf-mirror.com 重试...`);
-          env.remoteHost = 'https://hf-mirror.com';
-          pipe = await pipeline('feature-extraction', vmeta.model, { dtype: 'q8' });
-        }
-        // 常驻进程不在时才在本进程加载。jina 不需要输入前缀,也不访问 Ollama
-        q = (await pipe([query], { pooling: 'mean', normalize: true })).tolist()[0];
+    // 常驻不在时本进程回退:探针判定(2026-11-29,与 embed.mjs/常驻同口径)——wasm 机上原生
+    // pipeline 必崩,嵌入回退走 wasmEmbed 后路,不再直接 loadTransformers。
+    const { shouldUseWasm } = await import('./residentProbe.mjs');
+    const verdict = await shouldUseWasm({ modelId: vmeta.model, cacheDir: HF_CACHE_DIR });
+    if (verdict.useWasm) {
+      const we = await (await import('./wasmEmbed.mjs')).createWasmEmbedder({ modelId: vmeta.model, cacheDir: HF_CACHE_DIR, threads: 2 });
+      q = (await we.embed([query]))[0];
+    } else {
+      const { env, pipeline } = await (await import('./transformersLoader.mjs')).loadTransformers();
+      env.cacheDir = HF_CACHE_DIR;
+      env.allowLocalModels = true; // S4-F2(20261120 夜):与 2026-11-19 embed 修同口径统一——本地 cacheDir 命中优先,离线/受限网络不强制远端解析
+      let pipe;
+      try {
+        pipe = await pipeline('feature-extraction', vmeta.model, { dtype: 'q8' });
+      } catch (e) {
+        console.error(`[warn] HuggingFace 下载失败(${e.message}),切换 hf-mirror.com 重试...`);
+        env.remoteHost = 'https://hf-mirror.com';
+        pipe = await pipeline('feature-extraction', vmeta.model, { dtype: 'q8' });
       }
-    } else if (be === 'ollama') {
-      // qwen3-embedding 检索场景官方格式:查询侧加 Instruct 前缀,文档侧为原文
+      // 常驻进程不在时才在本进程加载。jina 不需要输入前缀,也不访问 Ollama
+      q = (await pipe([query], { pooling: 'mean', normalize: true })).tolist()[0];
+    }
+      }
+    } else if (be === 'ollama') {      // qwen3-embedding 检索场景官方格式:查询侧加 Instruct 前缀,文档侧为原文
       const base = resolveBase();
       const resp = await fetch(`${base}/api/embed`, {
         method: 'POST',

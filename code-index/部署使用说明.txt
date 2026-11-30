@@ -5,22 +5,27 @@ TokenSaver 部署使用说明
 ======================================================================
 
 1. Node.js ≥ 18 与 git。
-2. 嵌入/精排/决策模型二选一(决策判定跟嵌入同路径;默认 local):
-   - local(推荐,无需外部服务):模型权重缓存在 code-index/hf-cache(嵌入+精排+决策
-     约 1.5GB(q4f16 决策 1.0GB+嵌入+精排;q8 权重已删,切回需重新获取——指标备档在 data/routing/profile-calibration-strands-q8.md),复制部署需整目录带走),
-     缺失时首次使用自动下载;
-   - ollama:本机自行安装并启动 Ollama,再手工 pull(本工具不代拉、不自动启动):
-     版本推荐:**钉 Ollama 0.40.15**(实测嵌入批量 ~0.83s/块;0.40.16 退化至 1.17-1.42s/块约慢 1.5 倍,0.40.7 居中且波动大;三版本 /v1/systemone 决策端点均兼容)。升级前按同口径复测嵌入吞吐(batch 32、腾显存、90s 双采样)。
+2. 模型二选一(默认 local,推荐):
+   - local(推荐,无需外部服务):模型约 1.5GB 缓存在 code-index/hf-cache,
+     缺失时首次使用自动下载;复制部署需整目录带走;
+   - ollama:本机自行安装并启动 Ollama,再手工 pull(本工具不代拉、不自动启动)。
+     版本推荐:Ollama 0.40.15(其他版本嵌入可能明显变慢,升级前先复测):
        ollama pull qwen3-embedding:0.6b
        ollama pull sam860/qwen3-reranker:0.6b-F16
        ollama pull tev1:0.8b(决策判定)
 3. 动态模型路由(可选功能)仅 ZCode 与 Qoder 两个客户端支持;模型须以**自定义模型**
-   接入(2026-11-24 起**不限接入协议**:Anthropic Messages / OpenAI Chat Completions /
-   OpenAI Responses 三种均可;auto 激活段只同协议透传,跨协议桥接仅对显式模型保留,见三、配置说明)。
-   **准入判据(2026-11-28 用户定档)**:auto 档虚拟模型须能写入工具内的自定义模型清单,
-   再由本地代理透传做难度定档与换模型;工具的模型清单本地取不到(在服务端)或无法透传 ⇒
-   不做 auto 档虚拟模型的自动配置导入,其 auto 状态灯恒灰(不支持)。Cursor 与 TRAE 属此列,
-   只保留输入端节约/记账与 memorix 跨会话记忆。
+   接入(接入协议不限:Anthropic Messages / OpenAI Chat Completions / OpenAI
+   Responses 三种均可)。Cursor 与 TRAE 的模型清单在服务端/无自定义模型清单,
+   不满足此条件:其 auto 状态灯恒灰(不支持),只保留省耗记账与 memorix 跨会话记忆。
+
+TRAE 运行环境要求:TRAE 的 hooks 默认禁用,装完功能不生效。开启:TRAE 设置 →
+   Hooks → 启用「用户级 Hooks」;要用项目级钩子,再在对应项目设置里启用
+   「项目级 Hooks」。开启后无需重装,下一次会话起生效。排查:node hooksStatus.mjs
+   或托盘工具接入灯;「已注册但没生效」多半是 hooks 没开。
+
+ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-index.config.json
+   配根级字段 v2Dir,填迁移后的路径(示例 "v2Dir": "D:/hello/.zcode/v2"),
+   保存后重启 ZCode,再点托盘「修复」或重跑 node init.mjs。
 
 ======================================================================
 二、安装介绍
@@ -87,14 +92,10 @@ TokenSaver 部署使用说明
   exts                收录的扩展名
   jsonWhitelist       允许收录的 json 文件名
   maxFileBytes        单文件上限(默认 819200)
-  readMaxLines        整文件 Read 行数上限(默认 300,设很大等于关闭拦截);
-                    护栏面与索引面统一:只对 exts 白名单内类型拦截记账,
-                    白名单外(图片/二进制/未收录)直接放行不计入节约口径
-  contextCapTokens    超上下文大文件单次拦截节约上限(默认 1000000;只向前生效)
-  embedCpuThreads     本地嵌入 CPU 线程上限(默认 min(4,max(2,物理核数/4));0=全核)
-  warmMinIntervalMs   模型缺位后两次自愈补拉的最小间隔(默认 60000 毫秒)
+  readMaxLines        整文件 Read 行数上限(默认 300,设很大等于关闭拦截)
+  contextCapTokens    超上下文大文件单次拦截节约上限(默认 1000000)
   chunk               分块参数(targetLines/maxLines/overlapLines/minTail)
-  staleNonGitMs       非 git 目录重建间隔(默认 86400000 毫秒)
+  staleNonGitMs       非 git 目录重建间隔(默认 24 小时)
   knownAnnotations    "项目名/相对路径" → 一句职责说明
 
 动态模型路由(可选;init 已自动生成 modelRouting 段,已有显式值原样保留,缺失可选键只补默认骨架):
@@ -102,130 +103,44 @@ TokenSaver 部署使用说明
   启用三步:
     ① init 已自动在 ZCode/Qoder 客户端播种 auto 虚拟模型;
     ② 会话里把模型切换到 auto,即对该会话启用;
-    ③ modelRouting.enabled 新装默认已开(2026-11-20 裁定A;控制定档建议行/L1 分类/
-       routing-log 三件事,不影响 auto 路由本身;人工改 false 原样保留)。
+    ③ modelRouting.enabled 新装默认已开。
 
-  接入要求与协议口径(2026-11-24):
-    唯一硬要求 = 以**自定义模型**接入;供应商清单允许混合协议。自定义条目的 API 格式字段
-    = 协议标签真源——
-      ZCode:api.type(anthropic-messages / openai-chat-completions / openai-responses);
-      Qoder:条目 protocol(anthropic / openai)。
-    代理支持三种报文形态:Anthropic Messages / OpenAI Chat Completions / OpenAI Responses。
-    **auto 连续激活段只允许同协议透传**(2026-11-24 用户定):只收协议标签明确包含
-    入站协议的供应商,按品牌/档位正常排序;不转信封,上下文原样转发。首个干净成功的
-    auto 请求以入站 adapter.name 正式建锁,auto 续接/工具轮/失败重试/证据升档均留在
-    锁协议内;首轮选中模型不是锁真源。首次失败不建锁;显式模型请求立即结束当前 auto
-    段并清锁,之后重新启用 auto 按当时入站协议建锁(不是整个会话终身锁),且首轮重新难度
-    定档,不继承显式段留下的模型钉。
-    同段内入口协议变化 → 本地 409(auto_protocol_locked),不打上游。锁仅在代理重启、
-    显式模型请求或连续 24h 无活动时回收,进程内最多 1000 条,超量淘汰最旧。
-    标签未声明/未知 → **不进 auto 池**。会话 ID 优先取请求体 session_id/metadata 或会话头
-    (ZCode 用 x-session-id、Qoder 用无前缀 session-id);无稳定会话 ID 时才按 host+首条用户
-    文本+系统提示归一回退,首轮材料完全相同的并发会话可能共用段锁。
-    **显式模型保留跨协议桥接**:无损请求可转信封(路径/鉴权头/字段名/事件名按上游
-    声明协议),系统提示/每轮消息/工具定义与参数/工具结果/模型输出不改一字。含 thinking
-    块 / is_error 工具结果 / cache_control / 多模态块的请求不跨协议选型(退回同协议),
-    绝不静默丢;跨协议+客户端流式时上游强制非流式,整包转换后合成 SSE。
-
-  路由链粒度(2026-11-24):四档链的条目是 `模型@供应商`(钉死供应商)——
-    同一模型挂多家时各家各自入链,次序按 providerPriority → 宿主 UI 拖动序(providerOrder);
-    冷却/配额尽会自然滑到下一家的同名模型。
+  接入要求:唯一硬要求 = 以**自定义模型**接入(接入协议不限:Anthropic Messages /
+    OpenAI Chat Completions / OpenAI Responses 均可)。auto 激活段内保持同协议,
+    显式模型请求可跨协议。
 
   modelRouting 可配置字段(data/code-index.config.json):
-    enabled                    总开关(默认 true,2026-11-20 裁定A;控制定档建议行/L1
-                               分类/routing-log 三件事,不影响 auto 路由本身)
+    enabled                    总开关(默认 true)
+    primaryModels              四档主力模型 {r1..r4:'模型 或 品牌名'}:每档可配一个
+                               先调的主力,主力不可用(冷却/不在快照)自动走默认
+                               优先级链;写品牌名=本档该品牌整组先调;留空=不设。
+                               日常配置也可用托盘「参数配置 → 主力模型配置」页
     brandPriority              同档品牌的调用优先序
-    modelTiers                 品牌三档默认表(2026-11-06 v4,v4.1 调档):normal=[deepseek,
-                               glm,qwen,minimax]→R2 / mid=[kimi,grok,gemini]→R3 /
-                               high=[claude,gpt]→R4;未识别品牌按 normal 兜底;pro/max 不特殊
-    lightSuffixes              轻量版本后缀表(默认 flash,preview,coding,code,
-                               coder,turbo,mini,air,nano,event,haiku,luna,lite,
-                               base,sol,sonnet):命中即在品牌
-                               默认档上降一档(R1 封底;flash 恒 R1)
     providerPriority           同名模型挂多供应商时的取序
-    providerOrder              宿主 UI 供应商拖动序(快照自动采集):同名供应商未进
-                               providerPriority 时按它取序,冷却/配额尽按 UI 序逐个滑动
-                               (Qoder 端无拖动序,按设置文件键序采集)
     retryOnRateLimit/maxRetries  上游失败时同轮换模型重试(默认 true/2)
-    maxPhaseTurns              升档阶段最多持续的人类轮数(默认 4)
-    switchGuard                上下文过厚时不升档(默认开,阈值 20 万 tokens;
-                               同会话连拦 3 次自动放行,拦截时客户端会收到压缩建议)
-    l2                        **已回收(2026-11-14 用户裁定)**:L2 影子/实弹融合票恒开(代码常量,
-                               shadow/live.enabled 配置键不再读取);阈值(minSim 0.55/minConf
-                               0.6/live 0.3)属标定域走代码默认,旧阈值键(l2.minSim/minConf、
-                               l2Live.minConf)标定域内一个版本窗口仍可读,不属用户配置面
-    r3Lexical                 **已回收**:R3 词法通道与 P2 提前一拍恒开(代码常量,enabled/
-                               eagerEscalate 不可配);词表本体在 tierClassify.mjs
-    decisionModel              四票合议代签的判定模型(2026-11-09 v4 本地化收口:判定
-                               恒本地、零远程调用——ollama=models.decision
-                               (tev1:0.8b) / local=models.localDecision(Strands
-                               ONNX q4f16),跟 modelIn 同路径;旧键 enabled/model/
-                               providers/chunkSize/rRef 已废弃不读)。定档双臂与
-                               代签门槛全部走模型判定档案 profiles(默认表:
-                               tev1→arm1 0.6/all-r1、strands→0.5/ambiguous,
-                               代签均 0.4/0.85,arm2 r3MinConf 0.85;未建档模型
-                               回退 FALLBACK(0.75/ambiguous/0.6/0.9;arm1 恒影子 live=false)):臂1 按档案窗口
-                               咨询词法 R1 轮(tev1=全部 R1、strands=置信≤0.5),
-                               法官投到 R1 以上只按 R2 救回(一步一档,R3 留给臂2、
-                               R4 恒不救);臂2 词法定档 R2 时现查,法官投 R3 过
-                               r3MinConf 才救回 R3;判定失败维持原档(fail-open),
-                               影子留痕 data/usage/r-ref-shadow.jsonl;判定模型
-                               拉不起=决策票弃权)
-    tierOptimize               自进化:自动学习定档参数(enabled 默认 false)
-    blendNotice                auto 综合费率行注入开关(enabled 默认 true;关=只停
-                               注入行,记账照常;仅路由宿主生效)
+    switchGuard                上下文过厚时不升档(默认开,阈值 20 万 tokens)
+    其余键                      (品牌三档表/轻量后缀/判定模型档案等)有默认值,
+                               一般不用改
 
-  综合费率(自动;modelRouting.blendNotice.enabled 默认 true):会话选 auto 后,每轮注入
-  一行"[model-routing] auto 综合费率 ×N.NNN"——最近会话的实际花费 ÷ 同样 tokens 全走 R3 的花费(R3=1x 基准)
-  (×1.0=纯 R1;每用一个高档轮倍率抬升;关开关只停注入,记账照常)。
-  价格按四个难度档位计价(不按真实模型),来自 data/routing/model-prices.json 的
-  tiers 段(每档 input/cacheRead/output 单价,元/M tokens;cacheWrite 可选,缺省按
-  input 计;轮的档位由代理定档决定)。改价格直接编辑该 JSON,即时生效。
+  综合费率(自动,默认开):会话选 auto 后每轮注入一行「auto 综合费率 ×N.NNN」
+  ——最近会话实际花费 ÷ 同样 tokens 全走 R3 的花费。价格按四个难度档位计价,
+  来自 data/routing/model-prices.json,改价格直接编辑该 JSON,即时生效。
 
 跨工具会话记忆(Memorix,默认开;要点):
-  内置 Memorix 记忆层(替代 OpenViking),init 自动安装到 code-index/vendor/memorix/
-  (vendor 隔离区本地安装,不占全局 npm,主项目 npm install 不会剪掉;Node ≥22.18,
-  旧 Node 跳过不阻主流程)并注册四端 MCP
-  (ZCode/Qoder/Cursor/TRAE),编辑器内即用记忆工具。
-  会话开始默认 full 档:整份记忆简报直接注入上下文(所有项目生效,2026-11-26 用户
-  拍板;播种模板即 full,存量机的 minimal 播种值由 init 自动升档,用户显式改过的
-  silent/自定义不动);续接/压缩恢复时用户输入再注前情。换档:改 ~/.memorix/config.toml
-  的 [memory] inject(full/minimal/silent),或项目根 memorix.toml 覆盖(仅该项目)。
-  工具调用/会话结束自动捕获沉淀(只读/检索类噪声在转发器前置过滤,不落库)——跨会话、
-  跨工具共享。钩子输出按宿主分形状(Cursor 顶层 additionalContext,ZCode/Qoder
-  hookSpecificOutput 包)。SessionStart 与提交提示钩子预算 15s(full 简报与续接简报
-  都走检索路径),其余 8s。
+  内置 Memorix 记忆层,init 自动安装并注册四端 MCP(ZCode/Qoder/Cursor/TRAE),
+  编辑器内即用记忆工具。
+  会话开始默认 full 档:整份记忆简报直接注入上下文(所有项目生效);续接/压缩
+  恢复时用户输入再注前情。换档:改 ~/.memorix/config.toml 的 [memory] inject
+  (full/minimal/silent),或项目根 memorix.toml 覆盖(仅该项目)。
+  工具调用/会话结束自动捕获沉淀(只读/检索类噪声不落库)——跨会话、跨工具共享。
+  嵌入复用本仓模型,零新增下载;切换运行模式自动同步,无需手动重启。
+  端点暂不可达时写入照常、检索降级词法,恢复后自动回血。
 
   Cursor 端要点(2026-11-26):
-  - 挂 6 个事件:sessionStart / beforeSubmitPrompt(注入,15s)与
-    afterFileEdit / beforeShellExecution / afterMCPExecution / afterAgentResponse
-    (捕获,8s)。不挂 stop、preCompact——Cursor 的 stop 载荷只有状态/循环计数,
-    preCompact 只有计数没有摘要且无压缩后事件,上游都产不出记录,挂上只白等一次
-    CLI 启动。
   - 只有含续接词(继续/恢复/延续/接手/交接/上次会话/continue/resume/handoff…)的
     提示才注入续接简报;普通问句输出空属设计如此。
-  - 验证注入是否真到达模型:node tools/checkCursorMemorix.mjs(读 Cursor 钩子日志,
-    分接线/执行/产出三层判定;退出码 0 通过 / 1 有失败 / 2 样本不全)。不要靠询问
-    模型判断——模型说"没有"可能只是问法问题。
-
-  嵌入复用本仓模型,零新增下载:
-  - local(CPU):指本地常驻 8118 的 OpenAI 方言端点(jina 768d,与代码索引同管线);
-  - ollama(GPU):指 Ollama OpenAI 兼容层 http://127.0.0.1:11434/v1
-    (qwen3-embedding 1024d)。
-  配置落 ~/.memorix/config.toml [embedding] 段;切换运行模式时预热(warm.mjs)
-  自动同步该段到当前模式——仅重写工具生成的受管段,用户自定义不覆盖。
-  Memorix 无配置热重载(上游 provider 缓存无失效入口),故同步真改写时一并结束
-  「持有旧配置」的常驻记忆 MCP 进程(memorix serve);宿主随即按注册条目重拉,
-  无需手动重启会话。只动指向旧安装路径/旧配置的进程,用户自装实例不碰。
-  记忆数据本体存 SQLite(~/.memorix/data/),与嵌入模型无关,切换不丢数据;
-  维度不同的向量索引分表共存,切回即恢复。端点暂不可达时写入照常、检索降级
-  词法,恢复后自动回血;托盘记忆灯对端点真探活,连不上判红(维度缓存假绿防线)。
-  数据后端 unknown/unavailable,或 no-project/非 git 环境判黄(初始态,不是存储故障);
-  只有确证的存储损坏/degraded 才判红。图谱 freshness 只显示文字,不参与健康灯;
-  语义解析失败(parserErrors>0)仍作为真故障判红。维护灯按失败新鲜度分级:24h 内有失败
-  判红,更早的历史失败判黄(上游对非 vector-backfill 的失败无重跑入口、记录留 30 天)。
-  Memorix 探测项目优先级:--project > CODE_INDEX_MEMORIX_PROJECT > 配置 roots 首个
-  在盘 git 目录 > cwd;避免托盘固定安装目录导致 no-project 与记忆量恒 0。
+  - 验证注入是否真到达模型:node tools/checkCursorMemorix.mjs(读 Cursor 钩子日志
+    分三层判定)。不要靠询问模型判断——模型说"没有"可能只是问法问题。
 
   数据归用户:卸载(uninit)只摘钩子/MCP/删 config.toml,~/.memorix/ 数据保留
   (手动可删)。历史知识一次性导入:node tools/memorix-import-docs.mjs
@@ -235,26 +150,14 @@ TokenSaver 部署使用说明
 四、本地模型清理策略
 ======================================================================
 
-本工具会拉起三类本地模型:嵌入、精排、决策判定(ollama 路径走 Ollama,local 路径走
-transformers.js 常驻进程)。清理有两条触发线:
+本工具会拉起三类本地模型(嵌入、精排、决策判定),用完自动清理,用户自己 pull 的
+聊天模型不碰:
 
-1) 切换模型后发起会话 → 卸掉"切换前拉起"的那几个
-   会话开始时(auto.mjs)先算一次:当前配置不再需要的驻留模型一律卸掉(ollama 走
-   keep_alive:0;local 路径则停掉装着旧模型的常驻进程,由预热按新配置重拉)。
-   认的是"本工具拉起过的"——登记表 data/.warmed-registry.json(只增不减),用户自己
-   pull 的聊天模型不碰。
+1) 切换模型后发起会话 → 自动卸掉不再需要的驻留模型。
+2) 宿主客户端全部关闭后 → 自动统一清理,不留驻留占用。
 
-2) 宿主关闭后 → 全部及时清理
-   ZCode 的钩子只有七个事件、没有 SessionEnd,拿不到"宿主要走"的信号,因此会话开始
-   时会拉一个脱离父进程的看护(cleanupWatch.mjs):祖先链上的进程全死、且本会话所属的
-   宿主应用(ZCode/Cursor/Qoder)一个都不在了,就卸掉全部驻留模型并停常驻进程。
-   多开窗口时模型是共享的:还有别的会话在用就不卸,等最后一个会话结束才统一清。
-
-   看护日志:data/cleanup-watch.log;手动全清:node cleanup.mjs --all;
-   只清"切换前拉起的":node cleanup.mjs --stale;查现状:node cleanup.mjs --status。
-
-   看护按**进程表**去重(同一宿主只留一个还在值班的看护,失效的当场清退),不靠状态文件——
-   状态文件在并发写时会丢条目,丢了就会每个会话再拉一个,实测堆积过 63 个看护/2.8GB 内存。
+手动:node cleanup.mjs --all(全清)/ --stale(只清切换前拉起的)/ --status(查现状)。
+看护日志:data/cleanup-watch.log。
 
 English
 
@@ -265,30 +168,35 @@ TokenSaver deployment guide
 ======================================================================
 
 1. Node.js >= 18 and git.
-2. Embedding/reranker/decision models, pick one (decision judges on the same path;
-   local by default):
-   - local (recommended, no external service): weights cached in code-index/hf-cache
-     (decision ONNX ≈1.0GB with q4f16 + embedding + reranker ≈1.5GB total; q8 weights removed — re-fetch if switching back, metrics archived in data/routing/profile-calibration-strands-q8.md — copy the whole directory when
-     copy-deploying). Missing models
-     download automatically on first use.
-   - ollama: install and start Ollama yourself, then pull by hand (this tool never
-     starts Ollama or pulls for you).
-     Version pin: **Ollama 0.40.15** (measured bulk embedding ~0.83s/chunk; 0.40.16 regressed to 1.17-1.42s/chunk, ~1.5x slower; 0.40.7 in between with high variance; /v1/systemone decision endpoint compatible on all three). Re-benchmark with the same protocol (batch 32, free VRAM, 90s double-sampling) before upgrading.
+2. Models, pick one (local by default):
+   - local (recommended, no external service): ~1.5GB of weights cached in
+     code-index/hf-cache, auto-downloaded on first use; take the whole
+     directory when copy-deploying.
+   - ollama: install and start Ollama yourself, then pull by hand (this tool
+     never starts Ollama or pulls for you).
+     Version pin: Ollama 0.40.15 (other versions may regress embedding
+     throughput markedly; re-benchmark before upgrading):
        ollama pull qwen3-embedding:0.6b
        ollama pull sam860/qwen3-reranker:0.6b-F16
        ollama pull tev1:0.8b (decision judge)
 3. Dynamic model routing (optional) supports ZCode and Qoder only; models must be
-   wired in as **custom models** (since 2026-11-24 the wiring protocol is unrestricted:
-   Anthropic Messages / OpenAI Chat Completions / OpenAI Responses all work;
-   cross-protocol envelope bridging is retained for explicit-model requests, while a
-   continuous auto segment is same-protocol pass-through only — see 3. Configuration).
-   **Admission rule (user decision, 2026-11-28)**: the auto virtual model must be
-   writable into the tool's own custom-model list, and the local proxy then does
-   difficulty grading and model switching for it. A tool whose model list cannot be
-   read/written locally (it lives on the server) or that cannot pass traffic through
-   the local proxy gets **no automatic auto virtual-model import**, and its auto
-   status lamp stays grey (unsupported). Cursor and TRAE fall in that group: they
-   keep input-side savings/accounting and Memorix cross-session memory only.
+   wired in as **custom models** (any of the three protocols works: Anthropic
+   Messages / OpenAI Chat Completions / OpenAI Responses). Cursor and TRAE do
+   not meet this condition (server-side model list / no custom-model list):
+   their auto status lamp stays grey (unsupported); they keep the token ledger
+   and Memorix cross-session memory.
+
+TRAE runtime requirement: TRAE ships with hooks disabled by default — nothing
+   works until you enable them: Settings -> Hooks -> enable user-level Hooks;
+   for project-level hooks, also enable "project Hooks" in that project's
+   settings. No reinstall needed; hooks fire from the next session. To check:
+   node hooksStatus.mjs or the tray's tool-access lamp; "registered but not
+   working" usually means hooks are still off.
+
+ZCode data-storage relocation: if you changed ZCode's data-storage path, set the
+   root-level v2Dir field in data/code-index.config.json to the relocated path
+   (e.g. "v2Dir": "D:/hello/.zcode/v2"), restart ZCode, then run the tray's
+   "repair" or re-run node init.mjs.
 
 ======================================================================
 2. Installation
@@ -367,16 +275,10 @@ Project-level fields (data/code-index.config.json):
   exts                file extensions to index
   jsonWhitelist       json filenames allowed into the index
   maxFileBytes        per-file size cap (default 819200)
-  readMaxLines        full-file Read line cap (default 300; a huge value disables it);
-                    guard scope equals index scope: only exts-whitelisted types
-                    are intercepted/accounted, others pass through untallied
-  contextCapTokens    per-event savings cap for over-context files (default 1000000;
-                    forward-only, never rewrites historical accounting)
-  embedCpuThreads     local embedding CPU thread cap (default min(4,max(2,cores/4));
-                    0 = all cores)
-  warmMinIntervalMs   minimum interval between self-healing re-pulls (default 60000 ms)
+  readMaxLines        full-file Read line cap (default 300; a huge value disables it)
+  contextCapTokens    per-event savings cap for over-context files (default 1000000)
   chunk               chunking parameters (targetLines/maxLines/overlapLines/minTail)
-  staleNonGitMs       non-git rebuild interval (default 86400000 ms)
+  staleNonGitMs       non-git rebuild interval (default 24 hours)
   knownAnnotations    "project/relative-path" → one-line description
 
 Dynamic model routing (optional; init generates the modelRouting section; existing
@@ -385,182 +287,56 @@ explicit values are preserved and only missing optional keys get default scaffol
   Three steps to enable:
     (1) init already seeded the auto virtual model in ZCode/Qoder;
     (2) switch the session model to auto — routing is on for that session;
-    (3) modelRouting.enabled is already on by default for fresh installs (ruling A,
-        2026-11-20; it gates the tier line, L1 classification and routing-log — auto
-        routing itself is unaffected; a manual false is preserved).
+    (3) modelRouting.enabled is already on by default.
 
-  Wiring requirement and protocol semantics (2026-11-24):
-    The only hard requirement is wiring in as a **custom model**; the provider inventory may
-    mix protocols. The custom entry's API-format field is the protocol label source of truth —
-      ZCode: api.type (anthropic-messages / openai-chat-completions / openai-responses);
-      Qoder: entry protocol (anthropic / openai).
-    The proxy supports three wire formats: Anthropic Messages, OpenAI Chat Completions and
-    OpenAI Responses. **A continuous auto activation segment is same-protocol and
-    pass-through only** (2026-11-24 ruling): only providers explicitly tagged with the inbound
-    protocol enter its tier chain, ordered by brand/tier as usual; no envelope is rewritten and
-    context is forwarded verbatim. The first clean auto success formally locks the segment to
-    the inbound adapter.name; auto continuations, tool turns, failure retries and evidence
-    upgrades stay inside that protocol. The first selected model is not the lock's source of
-    truth. A first failure does not establish a lock. An explicit-model request immediately
-    ends the current auto segment and clears its lock; re-enabling auto can establish a new
-    lock from the then-current inbound protocol (not a lifetime session lock), and its first
-    turn re-grades from scratch rather than inheriting the explicit segment's pinned model.
-    An inbound-protocol change within the segment returns a local 409
-    (auto_protocol_locked) without contacting an upstream. Locks are reclaimed on proxy restart,
-    an explicit-model request, or 24h without activity; the in-process map holds at most 1,000
-    entries and evicts the oldest on overflow.
-    An undeclared/unknown label is **excluded from the auto pool**. The session ID is taken
-    first from the body session_id/metadata or a session header (ZCode uses x-session-id,
-    Qoder the unprefixed session-id); only without a stable session ID do host + first user
-    text + system prompt provide a normalization fallback; concurrent sessions with identical
-    first-turn material may share a segment lock.
-    **Explicit-model requests retain cross-protocol envelope bridging**: lossless requests may
-    be converted (path / auth headers / field names / event names follow the upstream's
-    declared protocol), while system prompt, every message, tool definitions and arguments,
-    tool results and model output remain verbatim. Requests with thinking blocks / is_error
-    tool results / cache_control / multimodal blocks cannot select across protocols (the pool
-    falls back to the same protocol); nothing is silently dropped. Cross-protocol + a streaming
-    client forces a non-streaming upstream, converts the body and synthesizes SSE.
-
-  Chain granularity (2026-11-24): tier-chain entries are `model@provider` (provider
-    pinned) — when one model spans several providers, every one of them enters the
-    chain, ordered by providerPriority then the host UI drag order (providerOrder);
-    cooling / quota exhaustion slides to the next provider's same model.
+  Wiring requirement: the only hard requirement is wiring in as a **custom model**
+    (any of the three protocols works: Anthropic Messages / OpenAI Chat
+    Completions / OpenAI Responses). A continuous auto activation segment stays
+    same-protocol; explicit-model requests may cross protocols.
 
   modelRouting fields (data/code-index.config.json):
-    enabled                    master switch (default true since ruling A 2026-11-20;
-                               gates the tier line / L1 classification / routing-log,
-                               not auto routing itself)
+    enabled                    master switch (default true)
+    primaryModels              per-tier primary models {r1..r4:'model or brand'}:
+                               one tried first per tier, falling back to the
+                               default priority chain when unavailable; a brand
+                               name moves that brand's models of the tier to the
+                               head as a group; empty = none. Day-to-day
+                               configuration also via the tray's Settings ->
+                               primary models page
     brandPriority              brand call order within a tier
-    modelTiers                 brand three-grade default table (2026-11-06 v4,
-                               adjusted in v4.1): normal=[deepseek,glm,qwen,minimax]→R2 /
-                               mid=[kimi,grok,gemini]→R3 / high=[claude,gpt]→R4;
-                               unrecognized brands fall back to normal; pro/max is not special
-    lightSuffixes              lightweight-version suffixes (default flash,preview,
-                               coding,code,coder,turbo,mini,air,nano,event,haiku,
-                               luna,lite,base,sol,sonnet): a hit demotes one tier
-                               from the brand default (floor R1; flash is always R1)
     providerPriority           ordering when one model spans several providers
-    providerOrder              host UI provider drag order (auto-captured into the
-                               snapshot): same-name providers not listed in
-                               providerPriority follow it, and cooling/quota
-                               exhaustion slides through them in UI order
-                               (Qoder: settings-file key order)
     retryOnRateLimit/maxRetries  same-turn model retry on upstream failures (true/2)
-    maxPhaseTurns              max human turns an upgrade phase lasts (default 4)
     switchGuard                no upgrades on very thick context (on by default,
-                               threshold 200k tokens; auto-released after 3 consecutive
-                               blocks; the client receives a compression suggestion)
-    l2                         **retired (2026-11-14 user ruling)**: the L2 shadow
-                               / live fusion votes are always on (code constants,
-                               their on/off config keys — l2.shadow, l2.live.enabled,
-                               legacy top-level l2Shadow/l2Live — are no longer
-                               read); thresholds (minSim 0.55 / minConf 0.6 /
-                               live 0.3) belong to the calibration domain and
-                               follow code defaults; legacy threshold keys stay
-                               readable for one version window
-    r3Lexical                  **retired**: the R3 lexical channel and the P2
-                               one-strike speedup are always on (code constants;
-                               enabled/eagerEscalate are not configurable); the
-                               word lists live in tierClassify.mjs
-    decisionModel              judge model for the four-vote consensus (localized v4,
-                               2026-11-09: judging is always local, zero remote
-                               calls — ollama = models.decision (tev1:0.8b) / local =
-                               models.localDecision (resident Strands ONNX q4f16),
-                               same path as modelIn; legacy keys enabled/model/
-                               providers/chunkSize/rRef are no longer read). Both
-                               routing arms and signing thresholds follow the
-                               per-model decision profiles (defaults: tev1 arm1
-                               0.6/all-r1, strands 0.5/ambiguous, signing 0.4/0.85,
-                               arm2 r3MinConf 0.85; unmatched models fall back to
-                               0.75/ambiguous/0.6/0.9; arm1 shadow-only live=false): arm 1 consults lexical-R1
-                               turns per the profile window (tev1 = all R1, strands
-                               = confidence ≤0.5) — any judge vote above R1 is
-                               capped at an R2 rescue (one step; R3 belongs to
-                               arm 2, R4 never); arm 2 consults on lexical R2 and
-                               rescues to R3 when the judge votes R3 above
-                               r3MinConf; judge failure keeps the original tier
-                               (fail-open), shadow-logged to
-                               data/usage/r-ref-shadow.jsonl; a judge that cannot
-                               start means decision votes abstain)
-    tierOptimize               self-evolution: learns tiering parameters automatically
-                               (enabled default false)
-    blendNotice                switch for the auto blended-rate line (enabled default
-                               true; off = no line, accounting continues; routing
-                               hosts only)
+                               threshold 200k tokens)
+    remaining keys             (tier tables / lightweight suffixes / judge-model
+                               profiles) have defaults, rarely touched
 
-  Blended rate (automatic; modelRouting.blendNotice.enabled defaults to true): once a
-  session selects auto, every turn carries a line "[model-routing] auto 综合费率 ×N.NNN" — the latest
-  session's actual spend ÷ what the same tokens would cost entirely on R3 (R3 = 1x base,
-  the 2026-11-06 rebase; each high-tier turn bumps it up; the switch only stops the
-  line, accounting continues). Prices are per difficulty tier (not per real model),
-  from the tiers section of data/routing/model-prices.json (input/cacheRead/output per
-  tier, CNY per M tokens;cacheWrite optional, defaults to input; a turn's tier comes
-  from the
-  proxy's tiering decision). Edit the JSON to change prices — effective immediately.
+  Blended rate (automatic, on by default): once a session selects auto, every turn
+  carries a line "[model-routing] auto 综合费率 ×N.NNN" — the latest session's
+  actual spend ÷ what the same tokens would cost entirely on R3. Prices are per
+  difficulty tier, from data/routing/model-prices.json; edit the JSON to change
+  prices — effective immediately.
 
 Cross-tool session memory (Memorix, on by default; key points):
-  Built-in Memorix memory layer (replacing OpenViking). init installs it locally into
-  code-index/vendor/memorix/ (an isolated vendor directory — no global npm footprint,
-  and the main project's npm install never prunes it; Node >=22.18; older Node
-  skips without blocking the main flow) and registers MCP
-  on all four hosts (ZCode/Qoder/Cursor/TRAE) — memory tools right inside the editor.
-  Session start defaults to the full tier: a complete memory brief is injected into
-  context for every project (user decision 2026-11-26; seeding templates ship full,
-  and init upgrades legacy minimal seed values on existing machines — explicit
-  user choices like silent are left untouched); continuation / post-compaction
-  prompts inject prior-work context on demand. Switch tiers via [memory] inject
+  Built-in Memorix memory layer. init installs it and registers MCP on all four
+  hosts (ZCode/Qoder/Cursor/TRAE) — memory tools right inside the editor.
+  Session start defaults to the full tier: a complete memory brief is injected
+  into context for every project; continuation / post-compaction prompts inject
+  prior-work context on demand. Switch tiers via [memory] inject
   (full/minimal/silent) in ~/.memorix/config.toml, or a project-root memorix.toml
-  override (that project only). Tool calls / session end auto-capture new memories
-  (read-only / search noise pre-filtered in the forwarder, never stored) — shared
-  across sessions and across tools. Hook output is shaped per host (Cursor
-  top-level additionalContext; ZCode/Qoder hookSpecificOutput envelope).
-  SessionStart and prompt-submit hooks have a 15s budget (the full brief and the
-  continuation brief both take the retrieval path); others 8s.
+  override (that project only). Tool calls / session end auto-capture new
+  memories (read-only / search noise never stored) — shared across sessions and
+  tools. Embedding reuses this repo's models, zero extra downloads; switching
+  run modes syncs automatically. While the endpoint is temporarily unreachable,
+  writes continue and retrieval degrades to lexical search, recovering by itself.
 
   Cursor specifics (2026-11-26):
-  - Six events are wired: sessionStart / beforeSubmitPrompt (injection, 15s) and
-    afterFileEdit / beforeShellExecution / afterMCPExecution / afterAgentResponse
-    (capture, 8s). stop and preCompact are deliberately NOT wired — Cursor's stop
-    payload carries only status/loop_count, and preCompact carries counts but no
-    summary and has no post-compact event, so upstream can never produce a record
-    for either; wiring them only wastes one CLI startup per turn.
   - Only prompts containing a continuation keyword (继续/恢复/延续/接手/交接/
     上次会话/continue/resume/handoff…) trigger the continuation brief; a plain
     question returning nothing is by design.
   - To verify an injection really reaches the model: `node tools/checkCursorMemorix.mjs`
-    (reads Cursor's hook log and judges wiring / execution / payload; exit codes
-    0 = pass, 1 = failures, 2 = insufficient samples). Do not judge by asking the
-    model — a "no" may just be a badly phrased question.
-
-  Embedding reuses this repo's models, zero extra downloads:
-  - local (CPU): the local resident OpenAI-dialect endpoint on 8118 (jina 768d,
-    same pipeline as the code index);
-  - ollama (GPU): the Ollama OpenAI-compatible layer http://127.0.0.1:11434/v1
-    (qwen3-embedding 1024d).
-  Config lives in ~/.memorix/config.toml [embedding]; warm-up (warm.mjs) syncs that
-  section to the current mode on every switch — only tool-generated managed sections
-  are rewritten, user customizations are never overwritten. Memorix has no config hot
-  reload (upstream provider cache has no invalidation hook), so a real rewrite also
-  ends resident memory-MCP processes (`memorix serve`) that still hold the old config;
-  the host then re-pulls them from their registered entry, so no manual session
-  restart is needed. Only processes pointing at the old install path or the old config
-  are touched; user-installed instances are left alone. Memory records live in
-  SQLite (~/.memorix/data/) independently of the embedding model, so switching loses
-  no data; vector indexes of different dimensions coexist in separate tables and
-  resume on switch-back. While the endpoint is down, writes continue and retrieval
-  degrades to lexical search, recovering automatically once it is back; the tray
-  memory lamp genuinely probes the endpoint and turns red when unreachable (guard
-  against dims-cache false green).
-  An unknown/unavailable data backend, or a no-project/non-git environment, is yellow
-  (initial state, not storage failure); only confirmed storage damage/degradation is
-  red. Graph freshness is text-only and excluded from health lamps, while semantic
-  parser errors (parserErrors>0) still turn the lamp red. The maintenance lamp grades
-  by failure freshness: a failure within 24h is red, older ones are yellow (upstream
-  has no re-run entry for non vector-backfill failures and keeps the record for 30 days).
-  Memorix probe-project priority: --project > CODE_INDEX_MEMORIX_PROJECT > the first
-  existing git directory in configured roots > cwd. This avoids a tray fixed install
-  directory causing no-project and a permanent memory count of zero.
+    (reads Cursor's hook log and judges it in three layers). Do not judge by
+    asking the model — a "no" may just be a badly phrased question.
 
   Data belongs to the user: uninit only removes hooks/MCP and deletes config.toml;
   ~/.memorix/ data is kept (delete manually if desired). One-off historical import:
@@ -571,31 +347,14 @@ Cross-tool session memory (Memorix, on by default; key points):
 4. Local model cleanup
 ======================================================================
 
-This tool pulls up three kinds of local models: embedding, reranker, and the decision
-judge (the ollama path runs them in Ollama; the local path runs them in a transformers.js
-resident process). Cleanup has two triggers:
+This tool pulls up three kinds of local models (embedding, reranker, decision
+judge) and cleans them up automatically; chat models you pulled yourself are
+never touched:
 
-1) Starting a session after switching models — unload what the previous models pulled up
-   At session start (auto.mjs) the tool recomputes what should stay resident and unloads
-   the rest (ollama: keep_alive:0; local path: stop the resident process that still holds
-   the old models, then warm again with the new config). Only models this tool pulled up
-   are considered — tracked in data/.warmed-registry.json (append-only); your own chat
-   models are never touched.
+1) Starting a session after switching models — models no longer needed are
+   unloaded automatically.
+2) After the host clients all close — everything is released promptly, with
+   no resident tail.
 
-2) After the host closes — everything is released promptly
-   ZCode's hooks expose seven events and no SessionEnd, so no callback can announce "the
-   host is going away". Instead, a detached watcher (cleanupWatch.mjs) is started with
-   the session: once every process on the ancestor chain is gone and the session's own
-   host application (ZCode/Cursor/Qoder) is no longer running, it unloads every resident
-   model and stops the resident process. With several windows open the models are
-   shared, so nothing is unloaded while another session still needs them; the last
-   session to end clears them all.
-
-   Watcher log: data/cleanup-watch.log. Manual full cleanup: node cleanup.mjs --all;
-   only the pre-switch leftovers: node cleanup.mjs --stale; current state:
-   node cleanup.mjs --status.
-
-   Watchers are deduplicated against the **process table** (one on-duty watcher per host;
-   stale ones are cleared on sight) rather than against a state file — concurrent writes can
-   drop state-file entries, and a dropped entry means one more watcher per session (63
-   watchers / 2.8 GB were observed in practice).
+Manual: node cleanup.mjs --all (full) / --stale (pre-switch leftovers) /
+--status (current state). Watcher log: data/cleanup-watch.log.

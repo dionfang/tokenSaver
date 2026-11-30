@@ -73,14 +73,14 @@ export function memorixEmbeddingEndpoint({ home = os.homedir() } = {}) {
   } catch { return null; }
 }
 
-/** 读 ~/.memorix/config.toml [agent] 段(蒸馏 LLM,2026-11-28 面板回显用):provider/model/base_url
+/** 读 ~/.memorix/config.toml [memory.llm] 段(蒸馏 LLM,2026-11-30 起单源;面板回显用):provider/model/base_url
  *  平铺键极简解析(与 memorixEmbeddingEndpoint 同口径);api_key 不回显(只回 configured: true/false,
  *  面板只需知道配没配 key,不把密钥读进渲染层)。读不到/无段 → null。 */
-export function memorixAgentConfig({ home = os.homedir() } = {}) {
+export function memorixMemoryLlmConfig({ home = os.homedir() } = {}) {
   try {
     const text = fs.readFileSync(path.join(home, '.memorix', 'config.toml'), 'utf8');
     const lines = text.split('\n');
-    const s = lines.findIndex((l) => l.trim() === '[agent]');
+    const s = lines.findIndex((l) => l.trim() === '[memory.llm]');
     if (s < 0) return null;
     const out = { provider: null, model: null, baseUrl: null, apiKey: false };
     for (let i = s + 1; i < lines.length; i++) {
@@ -384,11 +384,11 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
   const mcpPerHost = memorixMcpPerHost({ home });
   const autoPerHost = autoRoutePerHost({ dataDir });
-  // [agent] 蒸馏 LLM 配置回显(2026-11-28:托盘面板回显用,平铺只读无 key)
-  const agent = memorixAgentConfig({ home });
+  // [memory.llm] 蒸馏 LLM 配置回显(2026-11-30 起单源;托盘面板回显用,平铺只读无 key)
+  const memoryLlm = memorixMemoryLlmConfig({ home });
   // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
   const endpointUp = await probeMemorixEndpoint({ home });
-  const extra = { mcpPerHost, autoPerHost, ...(agent ? { agent } : {}) };
+  const extra = { mcpPerHost, autoPerHost, ...(memoryLlm ? { memoryLlm } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
   const run = (sub) => {
     try {

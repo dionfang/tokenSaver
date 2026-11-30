@@ -82,7 +82,8 @@ export function settleTurn({ dataDir = DATA_DIR, sid, host = 'unknown', at = Dat
       host,
       session: sid || null,
       model,
-      settled: Math.max(0, Number(settled?.total) || 0),
+      settled: Math.max(0, Number(settled?.total) || 0), // 全局增量(所有会话并发的合计,口径不变)
+      settledSession: sid ? Math.max(0, Number(settled?.bySession?.[sid]) || 0) : 0, // 本会话本轮净增量(2026-11-30,按会话归属)
       refund: Math.max(0, Number(settled?.refund) || 0),
       today: deps.todaySavings(),
       total: deps.totalSavings(),
@@ -98,6 +99,19 @@ export function totalSavingsOf(dataDir = DATA_DIR) {
     const doc = JSON.parse(fs.readFileSync(path.join(dataDir, 'session-savings.json'), 'utf8'));
     return Object.values(doc?.days || {}).reduce((s, d) => s + Math.max(0, Math.round(Number(d?.savedTokens) || 0)), 0);
   } catch { return 0; }
+}
+
+/**
+ * Cursor stop 钩子同进程入口(2026-11-30,P1):stdin 为 Cursor stop 载荷,会话 id 取公共字段 conversation_id。
+ * 回合结算并以 host=cursor 落 turns.jsonl。不返回 followup_message(不续写对话)。缺会话 id → null。
+ */
+export function runCursorTurnClose({ stdinText = '', dataDir = DATA_DIR, deps } = {}) {
+  let payload = {};
+  try { payload = JSON.parse(String(stdinText || '{}')); } catch { payload = {}; }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) payload = {};
+  const sid = String(payload.conversation_id || payload.conversationId || payload.session_id || '').trim();
+  if (!sid) return null;
+  return settleTurn({ dataDir, sid, host: 'cursor', deps });
 }
 
 /** 默认依赖=真实实现;测试注入替身保持密闭。 */

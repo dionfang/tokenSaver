@@ -9,7 +9,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted } from './config.mjs';
-import { loadLocalReranker, scorePair } from './localRerank.mjs';
+import { loadLocalReranker, scorePair } from './localRerank.mjs'; // loadLocalRerankerSafe 内部也用(动态 import 防 wasm 机提前触原生)
 import { pidAlive, spawnLogged } from './proc.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -84,7 +84,31 @@ function send(res, status, body) {
   res.end(json);
 }
 
+/** local 精排(bge-reranker):native 会话。wasm 后路暂无精排实现(2026-11-29),调用方按
+ *  shouldUseWasm 优雅降级跳过,不在本函数内二次判定。 */
+export async function loadLocalRerankerSafe(modelId, onWarn = console.error) {
+  const { shouldUseWasm } = await import('./residentProbe.mjs');
+  const verdict = await shouldUseWasm({ modelId, cacheDir: HF_CACHE_DIR });
+  if (verdict.useWasm) {
+    onWarn(`[warn] onnx 探针判定 wasm(${verdict.reason})→ 本机原生不可用,精排降级跳过(检索无精排,不阻断)`);
+    return null;
+  }
+  const { loadLocalReranker } = await import('./localRerank.mjs');
+  return loadLocalReranker(modelId, onWarn);
+}
+
 async function loadEmbedder(modelId) {
+  // 探针判定单源(2026-11-29 接线缺口修复):action=wasm ⇒ 本进程绝不触碰 onnxruntime-node
+  // 原生 .node(embed.mjs 早已消费该缓存,常驻此前没读——原生必崩机上常驻进程静默死亡)。
+  const { shouldUseWasm } = await import('./residentProbe.mjs');
+  const verdict = await shouldUseWasm({ modelId, cacheDir: HF_CACHE_DIR });
+  if (verdict.useWasm) {
+    console.error(`[info] onnx 探针判定 wasm(${verdict.reason})→ 嵌入走纯 wasm 后路(wasmEmbed)`);
+    const we = await (await import('./wasmEmbed.mjs')).createWasmEmbedder({ modelId, cacheDir: HF_CACHE_DIR, threads: Math.max(1, Number(loadConfig().embedCpuThreads) || 2) });
+    return async (texts, opts) => ({ tolist: async () => we.embed(texts) }); // 与 pipeline 返回物同形(pipe(texts,{pooling})→.tolist())
+  }
+  // 探针判定单源(2026-11-29 接线缺口修复):action=wasm ⇒ 本进程绝不触碰 onnxruntime-node
+  // 原生 .node(embed.mjs 早已消费该缓存,常驻此前没读——原生必崩机上常驻进程静默死亡)。
   const { env, pipeline } = await (await import('./transformersLoader.mjs')).loadTransformers();
   env.cacheDir = HF_CACHE_DIR;
   env.allowLocalModels = true; // S4-F2(20261120 夜):与 2026-11-19 embed 修同口径统一——本地 cacheDir 命中优先,离线/受限网络不强制远端解析
@@ -109,6 +133,16 @@ async function loadEmbedder(modelId) {
  *  modelSpec = 'strands:<hf-cache 目录名>[:档位]'(档位缺省 q4f16,可选 q8);旧 Decision-2.0-Eos 已删(零兼容)。
  *  档位对照(同批 60 条):q4f16 73.3%/1.77s/1.04GB vs q8 70.0%/3.76s/1.72GB——q4f16 全面胜出。 */
 export async function loadLocalDecision(modelSpec) {
+  // 探针判定(2026-11-29):wasm 机上 onnxruntime-node 必崩 ⇒ 决策优雅降级(决策票弃权,fail-open),
+  // 而非进程静默死亡。native 机零变化。
+  const { shouldUseWasm } = await import('./residentProbe.mjs');
+  const verdict = await shouldUseWasm({});
+  if (verdict.useWasm) {
+    throw new Error(`onnx 探针判定 wasm(${verdict.reason})→ 本机原生不可用,本地决策模型降级跳过(决策票弃权 fail-open)`);
+  }
+  // 探针判定(2026-11-29):wasm 机上 onnxruntime-node 必崩 ⇒ 决策优雅降级(决策票弃权,fail-open),
+  // 而非进程静默死亡。native 机零变化。
+
   const m = /^strands:([^:]+)(?::(q4f16|q8|quantized))?$/.exec(String(modelSpec || ''));
   if (!m) throw new Error(`localDecision 暂只支持 strands:<目录>[:档位](收到 ${modelSpec})`);
   const dir = path.join(HF_CACHE_DIR, m[1]);
@@ -412,10 +446,15 @@ if (directRun) {
       console.error(`[fail] local 嵌入模型拉起失败(${e.message})`);
     }
     try {
-      reranker = await loadLocalReranker(rerankerId);
-      await scorePair(reranker.tokenizer, reranker.model, 'warm', 'warm');
-      rerankOk = true;
-      console.error(`[ok] ${rerankerId} 已加载`);
+      // 精排走探针判定版(2026-11-29):wasm 机返回 null=优雅降级(检索无精排),不进 catch 判死
+      reranker = await loadLocalRerankerSafe(rerankerId);
+      if (reranker) {
+        await scorePair(reranker.tokenizer, reranker.model, 'warm', 'warm');
+        rerankOk = true;
+        console.error(`[ok] ${rerankerId} 已加载`);
+      } else {
+        rerankOk = false; // 降级跳过:不算加载失败,但 /rerank 503
+      }
     } catch (e) {
       console.error(`[fail] local 精排模型拉起失败(${e.message})`);
     }

@@ -19,6 +19,7 @@ import { activeBackend, vectorPaths, readVectorMeta, vectorSignatureStale, paire
 import { residentHealth } from './localResident.mjs';
 import { pidAlive, LOCK_TTL_MS, atomicWriteFileSync, takeJsonLock, releaseJsonLock } from './proc.mjs';
 import { isAutoModelName } from './virtualProvider.mjs';
+import { readCompactionMap } from './agent-usage.mjs';
 import { loadTokenizer, lookupModel } from 'tokenizer-core';
 
 const CHUNKS_PATH = path.join(DATA_DIR, 'chunks.jsonl');
@@ -159,8 +160,13 @@ export function readTurnsLastGood(turnsPath = path.join(DATA_DIR, 'usage', 'turn
   } catch { return null; } // 无流水/读不了 → 对不出账,不动
 }
 
-/** 对账自愈(纯函数):days 现值合计低于流水最后有效 total → 把缺的历史(total−当日)补进记录日的前一天桶;
- *  完好则原样返回同一对象。当日部分不补——由水位机制自愈,避免与重新入账双计。 */
+/** 对账自愈(纯函数):days 现值合计低于流水最后有效 total → 有历史缺口,把缺口补进记录日的前一天桶;
+ *  完好则原样返回同一对象。
+ *  缺口口径(2026-11-29 修):应有历史 = total − today(截至记录日前一天);账面已有 = 前一天及更早各桶之和;
+ *  只补两者差额,差额 ≤ 0 一律不动。旧实现把应有历史整段 max 进前一日桶——更早各桶完好时等于把历史再记一遍,
+ *  而触发条件仅仅是「Σ日桶 < total」:流水末行之后的一笔退款、一次锁忙丢笔(当日桶少 1 个 token)即可成立。
+ *  线上两次实证:2026-11-17 00:01 +261.57M、2026-11-26 16:30 +845.17M(data/backups/session-savings 日快照可逐位复核)。
+ *  当日桶不补——由水位机制自愈,避免与重新入账双计。 */
 export function healSavingsFromTurns(days, lastGood) {
   if (!lastGood) return days;
   const norm = (v) => Math.max(0, Math.round(Number(v) || 0));
@@ -172,10 +178,16 @@ export function healSavingsFromTurns(days, lastGood) {
   const key = dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1).getTime());
   const out = { ...(days || {}) };
   const old = out[key] || {};
+  // 账面已有的历史 = 前一天(含)及更早各桶;只补差额,不重记
+  let onBooks = norm(old.savedTokens);
+  for (const [k, b] of Object.entries(out)) if (k < key) onBooks += norm(b?.savedTokens);
+  const missing = hist - onBooks;
+  if (missing <= 0) return days;
+  const healedSaved = norm(old.savedTokens) + missing;
   out[key] = {
-    originalTokens: Math.max(norm(old.originalTokens), hist),
+    originalTokens: Math.max(norm(old.originalTokens), healedSaved),
     compressedTokens: norm(old.compressedTokens),
-    savedTokens: Math.max(norm(old.savedTokens), hist),
+    savedTokens: healedSaved,
     readInputTokens: norm(old.readInputTokens),
   };
   return out;
@@ -855,8 +867,8 @@ export function sessionSavings(sessionId, watermarks = readWatermarks()) {
 /** Qoder 压缩边界(scanQoderUsage 落盘):压缩后省下的上下文已不在场,累计到此为止。 */
 export function readCompactionTimes(agentUsagePath, session) {
   try {
-    const file = path.join(path.dirname(agentUsagePath), 'qoder-compaction.json');
-    const map = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // 2026-11-30:边界映射文件已改名 compaction-boundaries.json,读取「新 ∪ 旧 qoder-compaction.json」(单源在 agent-usage.mjs)
+    const map = readCompactionMap(path.dirname(agentUsagePath));
     const list = map?.[session];
     if (!Array.isArray(list)) return [];
     return list.map((b) => Number(b?.ts)).filter(Number.isFinite).sort((a, b) => a - b);
@@ -865,7 +877,7 @@ export function readCompactionTimes(agentUsagePath, session) {
 
 /**
  * ZCode 压缩边界(2026-11-26):db 的 query_source='compact' AND status='completed' 行。
- * 与 Qoder 的 qoder-compaction.json 同语义——压缩后基线重置(实测边界前均 input≈960K、
+ * 与 UUID 宿主的 compaction-boundaries.json 同语义——压缩后基线重置(实测边界前均 input≈960K、
  * 边界后 40-76K),事件之后只数到第一次压缩前的请求,否则同一笔节约被压缩前/后重复乘。
  * 单会话便捷版(内部委托批量版,时间列降级语义同 dbCompactionTimesBatch)。
  */
@@ -927,7 +939,7 @@ export function sessionIterationRows(session, sinceMs, { dbPath = ZCODE_DB_PATH,
 /** 单事件边界后的 iteration 数(内部用:一次拉取 + 各自边界计数)。
  *  压缩封顶(2026-11-26):事件之后只数到第一次压缩前——压缩把已省下的上下文一并清掉,
  *  之后的请求不再携带这段内容,继续乘就是重复计。两个数据源各自取边界:
- *  UUID 会话(Qoder/Cursor)→ agent-usage 旁的 qoder-compaction.json;
+ *  UUID 会话(Qoder/Cursor)→ agent-usage 旁的 compaction-boundaries.json(旧名 qoder-compaction.json 并入读);
  *  sess_ 会话(ZCode)→ db 的 compact 行。compactTimes 可由调用方预取(避免每事件查一遍库)。 */
 export function countIterationsFor(session, rows, sinceMs, sinceKey, agentUsagePath, compactTimes = null) {
   if (!rows) return null;
@@ -1009,7 +1021,7 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
     else for (const s of uuidSessions) rowsBySession.set(s, grouped.get(s) || []);
   }
   // 压缩边界预取(2026-11-26):ZCode 走 db 的 compact 行,一次性批量取(与行批量拉取同一次开库思路);
-  // Qoder/Cursor 走 qoder-compaction.json(逐会话读小文件,无成本)。事件之后只放大到第一次压缩前。
+  // Qoder/Cursor 走 compaction-boundaries.json(逐会话读小文件,无成本)。事件之后只放大到第一次压缩前。
   const dbCompaction = dbSessions.length ? dbCompactionTimesBatch(dbPath, dbSessions) : new Map();
   const compactionOf = (session) => (isUuidSession(session) && agentUsagePath
     ? readCompactionTimes(agentUsagePath, session)
@@ -1100,6 +1112,22 @@ export function addAccumulatedSavings(extra) {
  * 已入账部分永久留在账本里,rollout 轮换后数字不回落;新增 iteration 只补差额,不重复计。
  * 跨日连续:读全部事件(不限当日),会话累计不因午夜中断;增量计入"今天实际发生的节约"。
  */
+/**
+ * 本轮结算按会话归属的净增量(2026-11-30):放大增量 delta 计正,作废(voided)项的 refund 计负。
+ * 与 applySessionAccumulation 的 total/refund 同口径,只是拆到 session 维度,供 turnStatus 的 settledSession 使用。
+ * 纯函数,无 session 的 detail(unclaimed)跳过。返回 { [session]: net }。
+ */
+export function sessionNetDeltas(detail = []) {
+  const out = {};
+  for (const d of detail || []) {
+    if (!d || !d.session) continue;
+    const net = d.voided ? -(Number(d.refund) || 0) : (Number(d.delta) || 0);
+    if (!net) continue;
+    out[d.session] = (out[d.session] || 0) + net;
+  }
+  return out;
+}
+
 export function applySessionAccumulation() {
   const events = attributeSearchEvents(readReadEvents(READ_EVENTS_PATH, null));
   const watermarks = readWatermarks();
@@ -1128,8 +1156,9 @@ export function applySessionAccumulation() {
     }
     if (d.rolloutMissing) {
       // 数据源不可用:不放大,但入口一次仍要留痕(会话总计要含这一笔)。
-      // 口径声明(PU-004 选项 B,2026-11-18):Cursor 无 usage 喂入(agent-usage 仅 ZCode/qoder 行),
-      // 其会话恒走本分支=只计入口一次、不计会话放大;Qoder 有 qoder-usage 行覆盖放大。非缺陷,显式口径。
+      // rolloutMissing 仅在数据源整体不可用(agent-usage 不可读 / db 不可用)时出现:只计入口一次、不放大。
+      // Cursor 会话已有 agent-usage 行(afterAgentResponse 每轮一行,2026-11-30 实测 cursor 放大约 28.8M),
+      // 正常走 countIterationsFor 放大,不再恒落本分支。原 PU-004 口径注释(2026-11-18,当时 Cursor 无 usage 行)已作废。
       if (!watermarks[d.key]) {
         watermarks[d.key] = { at: d.at, session: d.session, kind: d.kind, file: d.file, tokens: d.tokens, counted: 0, lastAt: d.at || 0, lastKey: '', accumulated: 0, voided: false };
         changed = true;
@@ -1156,7 +1185,7 @@ export function applySessionAccumulation() {
   if (changed) writeWatermarks(watermarks);
   if (total) addAccumulatedSavings(total);
   if (refund) addAccumulatedSavings(-refund);
-  return { total, refund, detail };
+  return { total, refund, detail, bySession: sessionNetDeltas(detail) };
 }
 
 let encodePromise = null;

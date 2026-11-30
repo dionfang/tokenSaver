@@ -1285,7 +1285,7 @@ const baseProvKey = (p) => (p ? { baseProvider: p } : {});
 /** 虚拟档位名(2026-11-02 用户定档):客户端唯一可选的模型档,真实模型由决策层决定,不支持手动指定档位。 */
 export const AUTO_MODEL = 'auto';
 
-/** auto 档位的 sticky 基准解析:R1 档链头(便宜体现在档位归属;链头=品牌优先序排序,冷却自动滑链)。纯函数可测。 */
+/** auto 档位的 sticky 基准解析:最低有货档的链头(便宜体现在档位归属;链头=该档主力模型(配了的话),否则品牌优先序排序;冷却自动滑链)。纯函数可测。 */
 export function resolveAutoBase({ tierChains = {}, providerPriority = [], providerOrder = [], aliases = {}, inventory = [], health = {} } = {}) {
   // v3 价带(2026-11-06):R1=flash/无后缀普通,池内理论恒有货;仍保留级联兜底(R1 空→R2→R3→R4),
   // 取"最低有货档"链头——auto 的 sticky 基准永远是当前池里最便宜的可路由模型。
@@ -1302,7 +1302,7 @@ export function resolveAutoBase({ tierChains = {}, providerPriority = [], provid
 // memorix 跨会话记忆。此前实现的「镜像 ZCode 供应商成 host:trae 条目 / /apps/trae 前缀 / 进站
 // 模型名归一化 / 空报文测试连接短路」已全部撤销(详见 tools/bugfix-sop.md 20261128 其七)。
 
-export function decideTarget({ requestedModel, lastKind, diff = null, tierChains = null, providerPriority = [], providerOrder = [], aliases = {}, inventory, health, upstreams, phase = null, guard = null, contextBytes = 0, errStreak = 0, escalate = false, eagerR3 = false, loopStreak = 0, tierClassify = null, continuation = false, protocol = null, brandPriority = null } = {}) {
+export function decideTarget({ requestedModel, lastKind, diff = null, tierChains = null, providerPriority = [], providerOrder = [], aliases = {}, inventory, health, upstreams, phase = null, guard = null, contextBytes = 0, errStreak = 0, escalate = false, eagerR3 = false, loopStreak = 0, tierClassify = null, continuation = false, protocol = null, brandPriority = null, primaryModels = null } = {}) {
   const g = { ...DEFAULT_GUARD, ...(guard && typeof guard === 'object' ? guard : {}) };
   const inPhase = !!(phase && phase.model);
   // 档位分类配置(2026-11-06 v4):品牌三档表+轻量后缀(调用方注入,缺省=内置默认)
@@ -1319,6 +1319,8 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     lightSuffixes: tcls.lightSuffixes || null,
     providerPriority,
     providerOrder,
+    primaryModels,
+    aliases,
     protocols: protocol ? [protocol] : null,
   });
   // auto 基准供应商也要驻留并随决策带回(2026-11-05 修复):此前只回 model 不回 providerId,
@@ -1346,7 +1348,22 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   // 第 1 次报错即上 R3——R2 难度任务第 1 次报错就是"R2 可能不够"的真实行为证据,省一轮 8x 空转;R1→R2 仍 2 连败。
   // 返回 {decision} 上梯成功 | {mark:false} 已封顶/目标档不可达/门控抑制(落到普通工具续接,streak 保持)。
   const ESC_NEXT = thresholdsEscNext; // S1-F4:上梯表单源(thresholds.mjs)
-  const servingTier = tierOfModel(inPhase ? phase.model : baseModel, tcls.modelTiers ? tcls : undefined) || 'R1';
+  // 服务档按链档(2026-11-30 主力模型可跨档):档位语义=「经哪条档链服务」——阶段记的是链档(phase.tier),
+  // auto 基准取最低有货档链头所在档(autoBase.tier);模型名字档位(tierOfModel)只在链里查不到时回落。
+  // 默认优先级链下链档≡名字档位,零变化;主力被指派到别的档时,上梯阶梯/基准档/宽限降档仍按链档逐级走。
+  const nameTierOf = (m) => tierOfModel(m, tcls.modelTiers ? tcls : undefined) || null;
+  const phaseTier = inPhase ? (phase.tier || nameTierOf(phase.model)) : null;
+  const baseTier = isAuto && autoBase.modelId && autoBase.modelId === baseModel
+    ? (autoBase.tier || nameTierOf(baseModel))
+    : nameTierOf(baseModel);
+  const servingTier = (inPhase ? phaseTier : baseTier) || 'R1';
+  // 服务链档留痕(chainTier):只供代理侧同轮滑档取起点(decision.tier 优先 → chainTier → 名字档位)。
+  // 不借用 tier 字段——tier 是难度档,账本/费率/证据按既有语义消费;也不动 servedTier(计价轴=模型名字档位)。
+  const chainOf = (model) => {
+    if (!isAuto) return {};
+    const t = inPhase && model === phase.model ? phaseTier : (model === baseModel ? baseTier : null);
+    return t ? { chainTier: t } : {};
+  };
   const escTarget = ESC_NEXT[servingTier] || null;
   const tryEscalate = () => {
     if (!escTarget) return { mark: false, decision: null };
@@ -1354,10 +1371,23 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     if (loopStreak > 0 && phase?.loopEscalated === true) return { mark: false, decision: null };
     // 提前一拍仅限 R2→R3 且已有 1 连败(R1→R2 维持 2 连败;R3 已封顶 escTarget=null 更早拦截)
     if (eagerR3 && (servingTier !== 'R2' || Number(errStreak) < 1)) return { mark: false, decision: null };
-    const target = resolveTier(escTarget, { cfg: { modelRouting: { chains: tc, providerPriority, providerOrder, aliases } }, inventory, health, reachable: (r) => isProxyReachable({ ...r, upstreams }) });
-    const model = target?.modelId || null;
-    // 解析结果必须真落在目标档:目标档链空时 resolveTier 会级联降到低档模型,拿它冒充"升级"是纯浪费(白付一次冷读)
-    if (!model || target.tier !== escTarget || !isProxyReachable({ providerId: target.providerId, model, upstreams })) return { mark: false, decision: null };
+    // 跨档主力(2026-11-30):上梯目标档的链头若就是当前服务模型(主力跨档,或相邻两档共用一个主力),这一级不是真升级——
+    // 沿阶梯继续找第一个「换了模型」的档(封顶 R3);否则会空记一次上梯事件、白等两连败才真升级。
+    const curModelId = inPhase ? phase.model : baseModel;
+    const curProvId = inPhase ? phase.providerId : baseProvider;
+    const sameAsCurrent = (x) => x.modelId === curModelId && (x.providerId || null) === (curProvId || null);
+    let target = null;
+    let targetTier = escTarget;
+    for (let t = escTarget; t; t = ESC_NEXT[t]) {
+      const r = resolveTier(t, { cfg: { modelRouting: { chains: tc, providerPriority, providerOrder, aliases } }, inventory, health, reachable: (x) => isProxyReachable({ ...x, upstreams }) });
+      // 解析结果必须真落在目标档:目标档链空时 resolveTier 会级联降到低档模型,拿它冒充"升级"是纯浪费(白付一次冷读)
+      if (!r?.modelId || r.tier !== t) break;
+      target = r;
+      targetTier = t;
+      if (!sameAsCurrent(r)) break;
+    }
+    const model = target && !sameAsCurrent(target) ? target.modelId : null;
+    if (!model || !isProxyReachable({ providerId: target.providerId, model, upstreams })) return { mark: false, decision: null };
     const est = estimateContextTokens(contextBytes);
     // 切换税门控对死循环证据豁免(2026-11-06):门控假设"升档可能不必要",而死循环按定义不会自愈,
     // 拦住升档=R1 空烧到人来救;errStreak 类证据(可能自愈)仍受门控,提前一拍同属此类,受门控约束。
@@ -1365,7 +1395,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     // 也不认 releaseByFatigue,厚上下文长会话永远等不到疲劳放行(难度门 :981 两者都有,此处不对称)。
     // 现与难度门同口径:疲劳满则豁免放行;否则累进计数交由调用方写入 nextPhase。
     if (g.enabled && loopStreak === 0 && est > g.maxContextTokens && !releaseByFatigue) {
-      return { mark: false, decision: null, gateSuppressed: { suppressedCount: (Number(phase?.suppressedCount) || 0) + 1, suppressedEst: gateCompressed ? est : (Number(phase?.suppressedEst) || est), suppressedTier: escTarget, at: Date.now() } };
+      return { mark: false, decision: null, gateSuppressed: { suppressedCount: (Number(phase?.suppressedCount) || 0) + 1, suppressedEst: gateCompressed ? est : (Number(phase?.suppressedEst) || est), suppressedTier: targetTier, at: Date.now() } };
     }
     const nextPhase = {
       model, providerId: target.providerId,
@@ -1373,7 +1403,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       baseModel: phase?.baseModel || baseModel,
       ...baseProvKey(phase?.baseProvider || baseProvider),
       humanTurns: phase?.humanTurns || 0,
-      escalated: true, tier: escTarget,
+      escalated: true, tier: targetTier,
       ...(loopStreak > 0 ? { loopEscalated: true } : {}),
     };
     const why = loopStreak > 0
@@ -1381,7 +1411,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       : (eagerR3 && Number(errStreak) < 2
         ? `连续 1 轮修复失败 + 本轮任务为 R2 难度(提前一拍,不等第 2 连败)`
         : `连续 ${Math.max(errStreak, 2)} 轮修复失败`);
-    return { mark: true, decision: { model, providerId: target.providerId, switched: model !== baseModel, escalated: true, escalationFrom: servingTier, escalationTo: escTarget, reason: `证据升级(${why},${servingTier}→${escTarget} 逐级上梯)`, nextPhase } };
+    return { mark: true, decision: { model, providerId: target.providerId, switched: model !== baseModel, escalated: true, escalationFrom: servingTier, escalationTo: targetTier, chainTier: targetTier, reason: `证据升级(${why},${servingTier}→${targetTier} 逐级上梯${targetTier !== escTarget ? `;${escTarget} 档链头仍是当前服务模型(主力跨档/相邻档共用主力),直接上 ${targetTier}` : ''})`, nextPhase } };
   };
 
   if (lastKind !== 'human') {
@@ -1392,9 +1422,9 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       if (e.gateSuppressed) escGate = { ...(inPhase ? phase : {}), ...e.gateSuppressed };
       // 已封顶(R3/R4 服务档)/目标档不可达/门控抑制 → 普通工具续接(errStreak 保持;门控抑制轮上下文变薄后下轮重试)
     }
-    if (inPhase) return { model: phase.model, providerId: phase.providerId, switched: phase.model !== baseModel, reason: '阶段延续(工具续接沿用升级档)', nextPhase: escGate || phase };
+    if (inPhase) return { model: phase.model, providerId: phase.providerId, ...chainOf(phase.model), switched: phase.model !== baseModel, reason: '阶段延续(工具续接沿用升级档)', nextPhase: escGate || phase };
     // auto 且无阶段:sticky 基准=R1 解析(工具续接不重新解析,保持上一发的一致性)
-    if (isAuto && baseModel !== requestedModel) return { model: baseModel, ...provKey(baseProvider), switched: baseModel !== requestedModel, reason: 'auto→R1 档(工具续接 sticky)', nextPhase: escGate || gateTomb() };
+    if (isAuto && baseModel !== requestedModel) return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: 'auto→R1 档(工具续接 sticky)', nextPhase: escGate || gateTomb() };
     return { model: requestedModel, switched: false, reason: 'tool-continuation-sticky', nextPhase: escGate || gateTomb() };
   }
   if (inPhase && !isAuto && phase.baseRequested && requestedModel !== phase.baseRequested) {
@@ -1416,9 +1446,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   //   - R4 跨档不粘(修正#2:R4→R2 盈亏平衡 ≈0.5 轮 <1,步降当轮即回本;旧画像 0.3 轮);目标档高于阶段档不粘
   //     (修正#3:阶段里点名旗舰要立即升,不能被粘住吞掉);
   //   - R1 降档不受切换税门控(修正#5),门控只拦升档。
-  const baseTier = tierOfModel(baseModel, tcls.modelTiers ? tcls : undefined) || null;
-  const phaseTier = inPhase ? (phase.tier || tierOfModel(phase.model, tcls.modelTiers ? tcls : undefined) || null) : null;
-  const effTier = inPhase ? phaseTier : baseTier;
+  const effTier = inPhase ? phaseTier : baseTier; // baseTier/phaseTier 已按链档在 servingTier 处算好(2026-11-30)
   const r1Asks = diff?.tier === 'R1';
   // 歧义→便宜档(2026-11-04 用户定策,代码内置不可配——与健康冷却 TTL 同先例):
   // classifyDifficulty 的"无信号兜底/过短"R1 判定 confidence ≤0.5,属于"判不出"而非"明确日常轮";
@@ -1439,7 +1467,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   if (r1Asks && !ambiguousR1 && !continuationKeep && (!cacheCold || !inPhase) && !phaseAtCap && r1Streak < 1 && (effTier === 'R2' || effTier === 'R3' || effTier === 'R4')) {
     const keep = inPhase ? phase.model : baseModel;
     return {
-      model: keep, ...provKey(inPhase ? phase.providerId : baseProvider),
+      model: keep, ...provKey(inPhase ? phase.providerId : baseProvider), ...chainOf(keep),
       switched: keep !== requestedModel,
       reason: `R1 宽限(1/2):连续第 1 个 R1 轮留在 ${effTier} 档吃热缓存,下轮仍 R1 再降档`,
       nextPhase: inPhase ? { ...phase, r1Streak: 1 } : (gateTomb() ? { ...gateTomb(), r1Streak: 1 } : { r1Streak: 1 }),
@@ -1451,13 +1479,13 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     if (tr && tr.modelId && isProxyReachable({ providerId: tr.providerId, model: tr.modelId, upstreams })) {
       return { model: tr.modelId, providerId: tr.providerId, switched: true, reason: `难度 R1 降档(基准 ${baseTier} 档→R1,不建阶段${inPhase ? ',现有阶段收尾' : ''}${ambiguousR1 ? ';歧义轮(置信≤0.5)跳过宽限,有歧义即便宜档' : ''})`, nextPhase: gateTomb(), tier: 'R1' };
     }
-    return { model: baseModel, ...provKey(baseProvider), switched: baseModel !== requestedModel, reason: 'R1 档无可用模型,保持 sticky 基准', nextPhase: gateTomb() };
+    return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: 'R1 档无可用模型,保持 sticky 基准', nextPhase: gateTomb() };
   }
   if (phaseAtCap) {
-    return { model: baseModel, ...provKey(baseProvider), switched: baseModel !== requestedModel, reason: `阶段轮数到顶(${g.maxPhaseTurns}),回主循环`, nextPhase: gateTomb() };
+    return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: `阶段轮数到顶(${g.maxPhaseTurns}),回主循环`, nextPhase: gateTomb() };
   }
   if (inPhase && r1Asks && !continuationKeep) {
-    return { model: baseModel, ...provKey(baseProvider), switched: baseModel !== requestedModel, reason: '阶段结束(R1 问答/杂务:连续第 2 个 R1 轮或缓存已冷)', nextPhase: gateTomb() };
+    return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: '阶段结束(R1 问答/杂务:连续第 2 个 R1 轮或缓存已冷)', nextPhase: gateTomb() };
   }
   const wantTier = diff && diff.tier && diff.tier !== 'R1' ? diff.tier : null;
   const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
@@ -1494,7 +1522,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   }
 
   // auto 无阶段的新人类轮:sticky 基准=R1 解析(这是 auto 会话的"会话模型")
-  if (isAuto && baseModel !== requestedModel) return { model: baseModel, ...provKey(baseProvider), switched: true, reason: 'auto→R1 档(sticky 基准)', nextPhase: gateTomb() };
+  if (isAuto && baseModel !== requestedModel) return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: true, reason: 'auto→R1 档(sticky 基准)', nextPhase: gateTomb() };
   return { model: requestedModel, switched: false, reason: 'sticky', nextPhase: gateTomb() };
 }
 
@@ -2107,7 +2135,7 @@ export function createProxyServer({ port = 8117, upstreamsFile = UPSTREAMS_FILE,
         }
         roundErrStreak = errStreak;
         // 四档链(同一份快照按 tierOfModel 分桶,档内品牌优先序+档位序数排序;chainsOverride=测试注入的档位链)
-        const tierChains = chainsOverride || deriveTierChains(routeUpstreams, { brandPriority: ro.brandPriority, modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes, providerPriority: ro.providerPriority, providerOrder, protocols: poolProtocols });
+        const tierChains = chainsOverride || deriveTierChains(routeUpstreams, { brandPriority: ro.brandPriority, modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes, providerPriority: ro.providerPriority, providerOrder, primaryModels: ro.primaryModels, aliases: ro.aliases, protocols: poolProtocols });
         retryCtx = { ro, tierChains, providerOrder }; // 留给运行时 429 同轮重选:重跑 resolveTier 档内滑/降档
         // 健康/库存快照每轮读一次:实弹决策与难度裸解析审计共用(此前审计块各自重读一遍,同参数重复计算)
         const health0 = readHealth(healthDataDir);
@@ -2256,10 +2284,12 @@ export function createProxyServer({ port = 8117, upstreamsFile = UPSTREAMS_FILE,
       // 只在能重解析出新模型时才真的重发,否则等价旧的"单次透传"行为。
       // 滑档起点(2026-11-04 用户定档):难度定档轮(R2-R4 及 R1 降档轮,decision.tier 有值)从生效档起滑;
       // sticky 请求(具体模型名且未触发 R1 降档、工具续接沿用模型)从 sticky 模型自身所在档位(tierOfModel)起滑。
+      // 主力模型可跨档(2026-11-30):sticky/续接轮先取 decision.chainTier(经哪条档链服务),名字档位只作兜底——
+      // 否则跨档主力 429 后会从它「名字上的档」起滑,跳过本档默认优先级链直接换档。
       const rc = retryConfig(configPath);
       // ro 只在 adapter 分支作用域内;重试滑档用 retryCtx.ro(同一请求已捕获的配置),无则回落默认
       const roSlide = retryCtx?.ro || { modelTiers: DEFAULT_MODEL_TIERS, lightSuffixes: DEFAULT_LIGHT_SUFFIXES };
-      const slideTier = decision.tier || (targetModel ? tierOfModel(targetModel, { modelTiers: roSlide.modelTiers, lightSuffixes: roSlide.lightSuffixes }) : null);
+      const slideTier = decision.tier || decision.chainTier || (targetModel ? tierOfModel(targetModel, { modelTiers: roSlide.modelTiers, lightSuffixes: roSlide.lightSuffixes }) : null);
       const canRetryRoute = rc.enabled && !!retryCtx && !!slideTier;
       let curUpstream = pickUpstream({ providerId: decision.providerId, model: targetModel, upstreams: routeUpstreams, protocols: poolProtocols });
       let curModel = targetModel;
@@ -2455,6 +2485,8 @@ export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.co
     aliases: mr.aliases && typeof mr.aliases === 'object' && !Array.isArray(mr.aliases) ? mr.aliases : {},
     // 品牌优先序(2026-11-03):config.modelRouting.brandPriority 覆盖默认;只排四档链档内顺序,不改档位归属
     brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
+    // 主力模型(2026-11-30 用户需求):每档可配一个先调的主力({r1..r4:'模型[@供应商]'}),不可用再走默认优先级链;非对象=未配
+    primaryModels: mr.primaryModels && typeof mr.primaryModels === 'object' && !Array.isArray(mr.primaryModels) ? mr.primaryModels : {},
     // 档位分类配置(2026-11-06 v4):品牌三档表 + 轻量后缀,代理侧 tierOfModel/deriveTierChains 与 doctor/CLI 同口径
     modelTiers: mr.modelTiers && typeof mr.modelTiers === 'object' && !Array.isArray(mr.modelTiers) ? mr.modelTiers : DEFAULT_MODEL_TIERS,
     lightSuffixes: Array.isArray(mr.lightSuffixes) ? mr.lightSuffixes.map((s) => String(s).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES,

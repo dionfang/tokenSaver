@@ -62,7 +62,7 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -122,7 +122,7 @@ export function parseInitArgs(argv) {
       name = token.slice(0, eq);
       value = token.slice(eq + 1);
     }
-    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && !name.startsWith('--memorix-llm-')) {
+    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && name !== '--primary-model' && !name.startsWith('--memorix-llm-')) {
       unknown.push(name);
       continue;
     }
@@ -139,7 +139,7 @@ export function parseInitArgs(argv) {
         i++;
       }
     }
-    if (!String(value).trim() && name !== '--set-roots') return { error: `${name} 需要取值。${INIT_USAGE}` };
+    if (!String(value).trim() && name !== '--set-roots' && name !== '--primary-model') return { error: `${name} 需要取值。${INIT_USAGE}` };
     if (name === '--roots') {
       // 可重复(逗号分隔亦可);合并语义(并入现有)
       out.roots = [...(out.roots || []), ...splitRoots(value)];
@@ -152,6 +152,7 @@ export function parseInitArgs(argv) {
       out.setRoots = [...(out.setRoots || []), ...parts];
     } else if (name === '--model-in') out.modelIn = value;
     else if (name === '--auto-protocol') out.autoProtocol = value;
+    else if (name === '--primary-model') out.primaryModels = [...(out.primaryModels || []), String(value)];
     else if (name === '--memorix-llm-provider') out.memorixLlm = { ...(out.memorixLlm || {}), provider: value };
     else if (name === '--memorix-llm-model') out.memorixLlm = { ...(out.memorixLlm || {}), model: value };
     else if (name === '--memorix-llm-base-url') out.memorixLlm = { ...(out.memorixLlm || {}), baseUrl: value };
@@ -175,11 +176,15 @@ export function parseInitArgs(argv) {
     if (!p) return { error: `--auto-protocol 只能是 anthropic|openai|openai-responses,收到 ${out.autoProtocol}` };
     out.autoProtocol = p;
   }
+  // 四档主力模型(2026-11-30 用户需求):--primary-model 档位=值 可重复;这里只校验并归一成表(primaryModelsTable)
+  if (out.primaryModels) {
+    try { out.primaryModelsTable = parsePrimaryModelArgs(out.primaryModels); } catch (e) { return { error: `${e.message}。${INIT_USAGE}` }; }
+  }
   if (out.memorixLlm) {
     const llm = out.memorixLlm;
     const prov = String(llm.provider || '').trim().toLowerCase();
-    if (prov !== 'openai' && prov !== 'anthropic') {
-      return { error: `--memorix-llm-provider 只能是 openai 或 anthropic(独立 API),收到 ${llm.provider}` };
+    if (prov !== 'openai' && prov !== 'anthropic' && prov !== 'response') {
+      return { error: `--memorix-llm-provider 只能是 openai/anthropic/response(独立 API),收到 ${llm.provider}` };
     }
     if (!llm.model || !String(llm.model).trim() || !llm.baseUrl || !String(llm.baseUrl).trim() || !llm.apiKey || !String(llm.apiKey).trim()) {
       return { error: `--memorix-llm 四参成组:provider/model/base-url/api-key 缺一不可。${INIT_USAGE}` };
@@ -443,15 +448,16 @@ export function tomlEscape(s) {
   return String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '').replace(/\n/g, '\\n');
 }
 
-/** 只产 [agent] 段(蒸馏 LLM;2026-11-27 用户裁定:只支持独立 API,openai|anthropic)。
- *  [agent] 行后带受管标记 # tokensaver-managed——syncMemorixAgent 只凭该标记(或 model="unused")判定受管,
- *  不再用「是否含 base_url 键」的过宽启发式,杜绝覆盖用户手改段。 */
-export function memorixAgentSection(llm) {
+/** 只产 [memory.llm] 段(形成/压缩/去重管道的 memory scope LLM;2026-11-30 起蒸馏配置单源)。
+ *  vendor dist 的 getResolvedMemoryLane 只读 toml.memory.llm,不回退 [agent]——
+ *  故蒸馏必须靠本段启用。[agent] 仅供 agent scope(memorix ask),TokenSaver 全仓零引用,不再写入。
+ *  段首 # tokensaver-managed 是受管标记,sync 只凭它判定受管,杜绝覆盖用户手改段。 */
+export function memorixMemoryLlmSection(llm) {
   const provider = tomlEscape(llm?.provider);
   const model = tomlEscape(llm?.model);
   const baseUrl = tomlEscape(llm?.baseUrl);
   const apiKey = tomlEscape(llm?.apiKey);
-  return ['[agent]',
+  return ['[memory.llm]',
     '# tokensaver-managed',
     `provider = "${provider}"`,
     `model = "${model}"`,
@@ -460,43 +466,68 @@ export function memorixAgentSection(llm) {
     ''].join('\n');
 }
 
-/** 写 ~/.memorix/config.toml 的 [agent] 段(蒸馏 LLM;2026-11-27)。只碰 [agent] 段:
- *  无文件 → 委托 ensureMemorixConfig 播种后追加;有文件无 [agent] → 追加;
- *  有 [agent] 且是受管(含 # tokensaver-managed 标记,或 memorix 自播种 model="unused")→ 重写;
- *  用户手改过 → 不动(N11 口径)。provider 白名单在 parseInitArgs 已校验;此处 fail-open。 */
-export function syncMemorixAgent({ home = os.homedir(), llm = null } = {}) {
+/** 写 ~/.memorix/config.toml 的 [memory.llm] 段(蒸馏 LLM 单源;2026-11-30 起不再写 [agent])。
+ *  无文件 → ensureMemorixConfig 播种后写;有文件无 [memory.llm] → 插到 [memory] 段后;
+ *  有 [memory.llm] 且受管(含 # tokensaver-managed)→ 重写;用户手改 [memory.llm] → 不动(N11)。
+ *  迁移:旧版受管写入的 [agent] 段(含 # tokensaver-managed)会被清理——配置已迁到 [memory.llm];
+ *  用户手改的 [agent](无受管标记)保留不动。
+ *  provider 白名单在 parseInitArgs 已校验;此处 fail-open。 */
+export function syncMemorixMemoryLlm({ home = os.homedir(), llm = null } = {}) {
   if (!llm) return { synced: false, file: null, note: '未提供 memorix LLM 配置,跳过' };
   const file = path.join(home, '.memorix', 'config.toml');
   try {
     if (!fs.existsSync(file)) {
       const r = ensureMemorixConfig({ home, modelIn: 'local' });
-      // P2(2026-11-27):written:false 除"写失败"外,还可能是竞态下文件已被别处创建(含 [embedding]),
-      // 此时应继续往下追加 [agent],而非误报播种失败提前返回。
       if (!r.written && !fs.existsSync(file)) return { synced: false, file, note: `无 config.toml 且播种失败:${r.note}` };
     }
-    const prev = fs.readFileSync(file, 'utf8');
-    const lines = prev.split('\n');
-    const start = lines.findIndex((l) => l.trim() === '[agent]');
-    if (start < 0) {
-      fs.writeFileSync(file, prev.trimEnd() + '\n\n' + memorixAgentSection(llm));
-      return { synced: true, file, note: '已追加 [agent] 段(蒸馏 LLM)' };
+    let lines = fs.readFileSync(file, 'utf8').split('\n');
+    // 迁移清理:移除旧版受管写入的 [agent] 段(仅当含 # tokensaver-managed 标记;用户手改段不动)
+    let removedLegacyAgent = false;
+    {
+      const hi = lines.findIndex((l) => l.trim() === '[agent]');
+      if (hi >= 0) {
+        let end = lines.length;
+        for (let i = hi + 1; i < lines.length; i++) if (/^\s*\[/.test(lines[i])) { end = i; break; }
+        const cur = lines.slice(hi, end).map((l) => l.trim()).filter(Boolean).join('\n');
+        if (/^#\s*tokensaver-managed\s*$/m.test(cur)) {
+          lines = [...lines.slice(0, hi), ...lines.slice(end)];
+          removedLegacyAgent = true;
+        }
+      }
     }
-    let end = lines.length;
-    for (let i = start + 1; i < lines.length; i++) {
-      if (/^\s*\[/.test(lines[i])) { end = i; break; }
-    }
-    const norm = (ls) => ls.map((l) => l.trim()).filter(Boolean).join('\n');
-    const cur = norm(lines.slice(start, end));
-    // P1(2026-11-27):受管判定只认「本工具写入的 # tokensaver-managed 标记」或「memorix 自播种占位 model="unused"」。
-    // 旧实现用 hasBaseUrl(段内含 base_url 键)判受管——用户手改的 [agent] 几乎必含 base_url,会被误判覆盖,违反 N11。
-    const isManaged = /^#\s*tokensaver-managed\s*$/m.test(cur);
-    const isUnused = /^model\s*=\s*"unused"$/m.test(cur);
-    if (!isManaged && !isUnused) return { synced: false, file, note: '用户自定义 [agent] 段,不覆盖' };
-    const target = memorixAgentSection(llm).trim();
-    if (cur === target) return { synced: false, file, note: '已同步' };
-    const next = [...lines.slice(0, start), ...memorixAgentSection(llm).trim().split('\n'), ...lines.slice(end)].join('\n');
-    fs.writeFileSync(file, next.trimEnd() + '\n');
-    return { synced: true, file, note: '已更新 [agent] 段(蒸馏 LLM)', changedAt: Date.now() };
+    // 纯函数:定位 header 段,受管则替换为 block;缺则插到 afterHeader 段后(无则末尾追加)。
+    const syncBlock = (header, block, { afterHeader = null } = {}) => {
+      const blockLines = block.trim().split('\n');
+      const hi = lines.findIndex((l) => l.trim() === header);
+      if (hi < 0) {
+        let at = lines.length;
+        if (afterHeader) {
+          const ai = lines.findIndex((l) => l.trim() === afterHeader);
+          if (ai >= 0) {
+            let e = lines.length;
+            for (let i = ai + 1; i < lines.length; i++) if (/^\s*\[/.test(lines[i])) { e = i; break; }
+            at = e;
+          }
+        }
+        lines = [...lines.slice(0, at), '', ...blockLines, ...lines.slice(at)];
+        return { changed: true, managed: true };
+      }
+      let end = lines.length;
+      for (let i = hi + 1; i < lines.length; i++) if (/^\s*\[/.test(lines[i])) { end = i; break; }
+      const norm = (ls) => ls.map((l) => l.trim()).filter(Boolean).join('\n');
+      const cur = norm(lines.slice(hi, end));
+      const isManaged = /^#\s*tokensaver-managed\s*$/m.test(cur);
+      if (!isManaged) return { changed: false, managed: false };
+      const target = norm(blockLines);
+      if (cur === target) return { changed: false, managed: true };
+      lines = [...lines.slice(0, hi), ...blockLines, ...lines.slice(end)];
+      return { changed: true, managed: true };
+    };
+    const m = syncBlock('[memory.llm]', memorixMemoryLlmSection(llm), { afterHeader: '[memory]' });
+    if (!m.managed) return { synced: false, file, note: '用户自定义 [memory.llm] 段,不覆盖' };
+    if (!removedLegacyAgent && !m.changed) return { synced: false, file, note: '已同步' };
+    fs.writeFileSync(file, lines.join('\n').trimEnd() + '\n');
+    return { synced: true, file, note: removedLegacyAgent ? '已迁移:清理受管 [agent],写入 [memory.llm]' : '已同步 [memory.llm] 段(蒸馏 LLM)', changedAt: Date.now() };
   } catch (e) { return { synced: false, file, note: `同步失败:${e.message}` }; }
 }
 
@@ -566,6 +597,8 @@ export function killStaleMemorixServe({
  *  版本钉 MEMORIX_PINNED_VERSION 与 tray/build/memorix-staged 同源。失败一律不阻主流程(fail-open)。
  *  moduleDir 注入供单测(不真 npm)。 */
 import { patchMemorixCursorContinuation } from './memorixCursorPatch.mjs';
+import { patchMemorixAnthropicUrl } from './memorixAnthropicUrlPatch.mjs';
+import { patchMemorixResponseProtocol } from './memorixResponseProtocolPatch.mjs';
 import { CURSOR_MEMORIX_EVENTS, cursorMemorixTimeoutSec } from './memorix-cursor-hook.mjs';
 export const MEMORIX_PINNED_VERSION = '1.10.4';
 export function memorixVendorDir(moduleDir = here) { return path.join(moduleDir, 'vendor', 'memorix'); }
@@ -580,6 +613,12 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
     const patched = patchMemorixCursorContinuation(entry);
     if (!patched.ok) onInfo(`  [warn] memorix cursor 通道补丁未打上(${patched.reason})`);
     else if (patched.changed) onInfo('  [ok] memorix cursor 通道补丁已打上(续接简报+编辑正文+回复准入)');
+    const anth = patchMemorixAnthropicUrl(entry);
+    if (!anth.ok) onInfo(`  [warn] memorix anthropic 端点补丁未打上(${anth.reason})`);
+    else if (anth.changed) onInfo('  [ok] memorix anthropic 端点已归一为 /v1/messages(蒸馏兼容千帆/DeepSeek 等)');
+    const resp = patchMemorixResponseProtocol(entry);
+    if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
+    else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
     onInfo('  [ok] memorix 已本地安装(校验过)');
     return { installed: true, already: true, entry };
   }
@@ -594,6 +633,12 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
   if (r.status === 0 && fs.existsSync(entry)) {
     const patched = patchMemorixCursorContinuation(entry);
     if (!patched.ok) onInfo(`  [warn] memorix cursor 通道补丁未打上(${patched.reason})`);
+    const anth = patchMemorixAnthropicUrl(entry);
+    if (!anth.ok) onInfo(`  [warn] memorix anthropic 端点补丁未打上(${anth.reason})`);
+    else if (anth.changed) onInfo('  [ok] memorix anthropic 端点已归一为 /v1/messages(蒸馏兼容千帆/DeepSeek 等)');
+    const resp = patchMemorixResponseProtocol(entry);
+    if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
+    else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
     onInfo(`  [ok] memorix 已本地安装 v${MEMORIX_PINNED_VERSION}(vendor 隔离区,--omit=optional 裁剪,不占全局 npm)`);
     return { installed: true, entry };
   }
@@ -1024,6 +1069,11 @@ export function modelRoutingScaffold() {
     // **不影响档位归属**(tierOfModel/classifyDifficulty/resolveTier 级联照旧)= 不影响动态路由的调用档位。
     // 未列出的品牌排到所有已列品牌之后;改这里即可覆盖默认序。tier 模式(或四档影子)消费。
     brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'],
+    // 四档主力模型(2026-11-30 用户需求):每档可单独配一个先调的主力模型,主力不可用再按上面的品牌优先序走默认链。
+    // 写法 {r1:'模型', r2:'模型@供应商', r3:'品牌名', ...}:键=档位、值=模型名(可带 @供应商 钉死一家);留空/不写=该档不设主力。
+    // 值写品牌名(如 'glm')=把该档里这个品牌的模型整体提到链头(只重排本档,不从别的档拉模型)。
+    // 模型主力可跨档(模型名字上的档位不必等于这里指派的档);模型须在本宿主快照的可路由池里(有 key、已启用、协议相符)。
+    primaryModels: {},
     // 品牌三档默认表(2026-11-06 v4 用户定档;v4.1 grok/gemini 移入 mid):模型名 → 档位的品牌面。
     // normal=deepseek/glm/qwen/minimax(默认 R2),mid=kimi/grok/gemini(默认 R3),high=claude/gpt(默认 R4);未识别品牌按 normal 兜底。
     // 轻量后缀(lightSuffixes)把默认档降一档(flash 恒 R1)。pro/max 不特殊:档位语义与品牌等级一一对应。改这里即重排全链。
@@ -1079,6 +1129,54 @@ export function ensureModelRoutingSection(cfg) {
     return { cfg, seeded: false, patched: false };
   }
   return { cfg: { ...cfg, modelRouting: modelRoutingScaffold() }, seeded: true, patched: false };
+}
+
+const PRIMARY_MODEL_TIERS = ['r1', 'r2', 'r3', 'r4'];
+const primaryModelSummary = (table) => (Object.keys(table).length ? Object.entries(table).map(([k, v]) => `${k}=${v}`).join(' ') : '(全部不设)');
+
+/**
+ * --primary-model 参数归一(2026-11-30 用户需求:四档主力模型,托盘「主力模型配置」页与命令行共用):
+ *   每条写成 档位=值(r1..r4 大小写不敏感);值=模型名(可带 @供应商)或品牌名,去首尾空白;**传空=清掉该档**。
+ *   返回只含非空档的表 {r1..r4};写法不对抛 Error(由 parseInitArgs 转成 {error})。纯函数可测。
+ */
+export function parsePrimaryModelArgs(values) {
+  const table = {};
+  for (const raw of Array.isArray(values) ? values : []) {
+    const s = String(raw ?? '');
+    const eq = s.indexOf('=');
+    if (eq <= 0) throw new Error(`--primary-model 要写成 档位=模型或品牌,如 r2=glm-5.3、r1=deepseek、r3=(留空=不设),收到「${s}」`);
+    const tier = s.slice(0, eq).trim().toLowerCase();
+    const value = s.slice(eq + 1).trim();
+    if (!PRIMARY_MODEL_TIERS.includes(tier)) throw new Error(`--primary-model 档位只能是 r1|r2|r3|r4,收到「${s}」`);
+    if (/[\x00-\x1f]/.test(value) || value.length > 120) throw new Error(`--primary-model ${tier} 的取值不合法(不能有控制字符,最长 120 字符)`);
+    // 空值保留为 ''(显式「清该档」标记):applyPrimaryModels 只遍历表里存在的键,直接删掉会让清档语义丢失
+    table[tier] = value;
+  }
+  return table;
+}
+
+/**
+ * 把 --primary-model 的表并进 modelRouting:**按档合并**——传了非空值的档写入、传空的档清除、没传的档原样保留
+ *   (与 --set-roots 的整表替换不同:四档各自独立,改一档不该冲掉别的档)。
+ * 现表先归一(只认 r1..r4 的非空字符串;异形键/值在本次落盘时顺手收敛),归一后同值=未变更(不重写文件)。
+ * 返回 {modelRouting, changed, summary}。纯函数可测。
+ */
+export function applyPrimaryModels(modelRouting, table) {
+  const base = modelRouting && typeof modelRouting === 'object' && !Array.isArray(modelRouting) ? modelRouting : {};
+  const raw = base.primaryModels && typeof base.primaryModels === 'object' && !Array.isArray(base.primaryModels) ? base.primaryModels : {};
+  const prev = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const t = String(k).toLowerCase();
+    if (PRIMARY_MODEL_TIERS.includes(t) && typeof v === 'string' && v.trim()) prev[t] = v.trim();
+  }
+  const next = { ...prev };
+  for (const t of Object.keys(table || {})) {
+    if (table[t] && String(table[t]).trim()) next[t] = String(table[t]).trim();
+    else delete next[t]; // 空串=显式清该档(表里带空串来的;没出现的键不动)
+  }
+  const ordered = {};
+  for (const t of PRIMARY_MODEL_TIERS) if (next[t]) ordered[t] = next[t];
+  return { modelRouting: { ...base, primaryModels: ordered }, changed: JSON.stringify(prev) !== JSON.stringify(ordered), summary: primaryModelSummary(ordered) };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
@@ -1250,6 +1348,13 @@ if (configExisted) {
     dirty = true;
     ok('[user] data 配置 modelRouting 缺可选子键(decisionModel/tierOptimize/blendNotice/modelTiers/lightSuffixes/l2),已补默认骨架(其余键原样保留,不覆盖人工配置)');
   }
+  // 四档主力模型(2026-11-30 用户需求):--primary-model 显式传值才写/改(N11 口径);按档合并,没传的档保留、传空=清该档
+  if (parsedArgs.primaryModelsTable) {
+    const applied = applyPrimaryModels(cfgOld.modelRouting, parsedArgs.primaryModelsTable);
+    cfgOld.modelRouting = applied.modelRouting;
+    if (applied.changed) { dirty = true; ok(`[user] data 配置四档主力模型:${applied.summary}`); }
+    else ok(`四档主力模型已是:${applied.summary}`);
+  }
   // 20261120 裁定A:向导完成显式开路由记账(覆盖旧脚手架播种 enabled:false 的已装机;重跑向导即翻 true,幂等)。
   // 人工此后显式改回 false 的机器:仅再次重跑向导才会再翻——无向导动作不碰人工值。
   if (args.includes('--routing-on') && cfgOld.modelRouting && cfgOld.modelRouting.enabled !== true) {
@@ -1290,7 +1395,10 @@ if (configExisted) {
     autoProtocol: autoProtocolArg || 'anthropic',
     skipDirs,
     staleNonGitMs: DEFAULT_CONFIG.staleNonGitMs,
-    modelRouting: modelRoutingScaffold(),
+    // 首装播种同样吃 --primary-model(2026-11-30):首装带参时主力也落进骨架,不要求二跑;applyPrimaryModels 兼任归一
+    modelRouting: parsedArgs.primaryModelsTable
+      ? applyPrimaryModels(modelRoutingScaffold(), parsedArgs.primaryModelsTable).modelRouting
+      : modelRoutingScaffold(),
   }, null, 2));
   // 注解库独立文件(2026-11-07 拆出 config):首装建空表,已有则不动(增量沉淀)
   if (!fs.existsSync(KNOWN_ANNOTATIONS_PATH)) {
@@ -1381,9 +1489,9 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
     console.error(`  [ok] Memorix 嵌入配置(${chosen === 'local' ? 'CPU/8118 jina 768d' : 'GPU/11434 qwen 1024d'}):${cfg.note}(${cfg.file})`);
     const inj = syncMemorixInject({});
     if (inj.synced) console.error(`  [ok] Memorix 注入档:${inj.note}(${inj.file})`);
-    const agent = syncMemorixAgent({ llm: parsedArgs.memorixLlm });
-    if (agent.synced) console.error(`  [ok] Memorix 蒸馏 LLM:${agent.note}(${agent.file})`);
-    else if (parsedArgs.memorixLlm) console.error(`  [note] Memorix 蒸馏 LLM:${agent.note}`);
+    const mllm = syncMemorixMemoryLlm({ llm: parsedArgs.memorixLlm });
+    if (mllm.synced) console.error(`  [ok] Memorix 蒸馏 LLM:${mllm.note}(${mllm.file})`);
+    else if (parsedArgs.memorixLlm) console.error(`  [note] Memorix 蒸馏 LLM:${mllm.note}`);
     if (hookTools.includes('zcode')) {
       const mcp = ensureMemorixMcp({ cli: packedCli });
       console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(ZCode):${mcp.note}`);
@@ -1453,7 +1561,7 @@ function ensureGitignore(root, entries) {
 export function isCodeIndexHookRef(value) {
   const s = String(value || '').replace(/\\/g, '/');
   // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
-  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close)\.mjs(?:\s+.*)?$/.test(s)) return true;
+  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact)\.mjs(?:\s+.*)?$/.test(s)) return true;
   // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
   // 位置后 herePosix 兜底失效,旧条目(含 relay exe 形)清不掉,与新条目并存成 13 条。
   if (/(?:^|\/)session-start\.mjs(?:\s+.*)?$/.test(s)) return true;
@@ -1579,6 +1687,26 @@ function cursorAgentUsageSource(hooksDir) {
     ? `import { pathToFileURL } from 'node:url'\n`
     : `import path from 'node:path'\nimport { fileURLToPath, pathToFileURL } from 'node:url'\n\nconst here = path.dirname(fileURLToPath(import.meta.url))\n`;
   return `/** Cursor afterAgentResponse: 同进程调用 agent-usage.mjs 记账(input/output/cache tokens)。只落盘不注入;失败静默回 {}。 */\n${head}const entry = ${entryExpr}\nlet raw = ''\nprocess.stdin.setEncoding('utf8')\nprocess.stdin.on('data', (c) => { raw += c })\nprocess.stdin.on('end', async () => {\n  try {\n    const { runAgentUsage } = await import(pathToFileURL(entry).href)\n    await runAgentUsage({ stdinText: raw, tool: 'cursor' })\n  } catch { /* 记账失败不阻断 */ }\n  process.stdout.write('{}')\n})\n`;
+}
+
+// Cursor stop(2026-11-30,P1):同进程调用 turnStatus.mjs 的 runCursorTurnClose,回合结算并以 host=cursor 落 turns.jsonl。
+function cursorTurnCloseSource(hooksDir) {
+  const entryExpr = hookEntryExpr(hooksDir, 'turnStatus.mjs');
+  const rel = path.relative(hooksDir, path.join(here, 'turnStatus.mjs'));
+  const head = path.isAbsolute(rel)
+    ? `import { pathToFileURL } from 'node:url'\n`
+    : `import path from 'node:path'\nimport { fileURLToPath, pathToFileURL } from 'node:url'\n\nconst here = path.dirname(fileURLToPath(import.meta.url))\n`;
+  return `/** Cursor stop: 同进程调用 turnStatus.mjs 回合结算(host=cursor → turns.jsonl)。不返回 followup_message;失败静默回 {}。 */\n${head}const entry = ${entryExpr}\nlet raw = ''\nprocess.stdin.setEncoding('utf8')\nprocess.stdin.on('data', (c) => { raw += c })\nprocess.stdin.on('end', async () => {\n  try {\n    const { runCursorTurnClose } = await import(pathToFileURL(entry).href)\n    runCursorTurnClose({ stdinText: raw })\n  } catch { /* 结算失败不阻断 */ }\n  process.stdout.write('{}')\n})\n`;
+}
+
+// Cursor preCompact(2026-11-30,P2):同进程调用 agent-usage.mjs 的 runCursorCompact,把压缩边界写入放大截断映射。
+function cursorCompactSource(hooksDir) {
+  const entryExpr = hookEntryExpr(hooksDir, 'agent-usage.mjs');
+  const rel = path.relative(hooksDir, path.join(here, 'agent-usage.mjs'));
+  const head = path.isAbsolute(rel)
+    ? `import { pathToFileURL } from 'node:url'\n`
+    : `import path from 'node:path'\nimport { fileURLToPath, pathToFileURL } from 'node:url'\n\nconst here = path.dirname(fileURLToPath(import.meta.url))\n`;
+  return `/** Cursor preCompact: 同进程调用 agent-usage.mjs 记压缩边界(放大计数在边界前截断)。只落盘不注入;失败静默回 {}。 */\n${head}const entry = ${entryExpr}\nlet raw = ''\nprocess.stdin.setEncoding('utf8')\nprocess.stdin.on('data', (c) => { raw += c })\nprocess.stdin.on('end', async () => {\n  try {\n    const { runCursorCompact } = await import(pathToFileURL(entry).href)\n    runCursorCompact({ stdinText: raw })\n  } catch { /* 记边界失败不阻断 */ }\n  process.stdout.write('{}')\n})\n`;
 }
 
 function qoderReadGuardSource(hooksDir) {
@@ -1914,7 +2042,7 @@ export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntr
 export const USER_FORWARDER_FILES = {
   cursor: {
     current: ['warm-code-index.mjs', 'prompt-guard.mjs', 'read-guard.mjs', 'read-nudge.mjs', 'commit-refresh.mjs', 'agent-usage.mjs',
-      'memorix-hook-cursor.mjs'],
+      'memorix-hook-cursor.mjs', 'cursor-turn-close.mjs', 'cursor-compact.mjs'],
     legacy: ['output-savings.mjs', 'memorix-hook-sessionStart.mjs', 'memorix-hook-beforeSubmitPrompt.mjs', 'memorix-hook-afterFileEdit.mjs', 'memorix-hook-beforeShellExecution.mjs', 'memorix-hook-stop.mjs'],
   },
   qoder: {
@@ -1938,6 +2066,8 @@ export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
   fs.writeFileSync(path.join(hooksDir, 'commit-refresh.mjs'), cursorCommitRefreshSource(hooksDir));
   fs.writeFileSync(path.join(hooksDir, 'agent-usage.mjs'), cursorAgentUsageSource(hooksDir));
   fs.writeFileSync(path.join(hooksDir, 'memorix-hook-cursor.mjs'), cursorMemorixHookSource(hooksDir));
+  fs.writeFileSync(path.join(hooksDir, 'cursor-turn-close.mjs'), cursorTurnCloseSource(hooksDir));
+  fs.writeFileSync(path.join(hooksDir, 'cursor-compact.mjs'), cursorCompactSource(hooksDir));
   for (const old of USER_FORWARDER_FILES.cursor.legacy) {
     try { fs.rmSync(path.join(hooksDir, old), { force: true }); } catch { /* 旧转发器 */ }
   }
@@ -1984,6 +2114,9 @@ export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
   // 注入 15s / 捕获 8s,与 memorixHookTimeoutMs 单源;事件名单单源 CURSOR_MEMORIX_EVENTS(不挂 stop/preCompact,见 memorix-cursor-hook.mjs 文件头)。
   const mxCmd = (ev) => ({ command: `node ${win(path.join(hooksDir, 'memorix-hook-cursor.mjs'))} --event=${ev}`, timeout: cursorMemorixTimeoutSec(ev) });
   for (const ev of CURSOR_MEMORIX_EVENTS) cfg.hooks[ev] = [...(cfg.hooks[ev] || []), mxCmd(ev)];
+  // 回合结算(P1,stop)与压缩边界(P2,preCompact):各挂一个同进程转发器;stop 不返回 followup_message,不续写对话。
+  cfg.hooks.stop = [...(cfg.hooks.stop || []), { command: `node ${win(path.join(hooksDir, 'cursor-turn-close.mjs'))}`, timeout: 10 }];
+  cfg.hooks.preCompact = [...(cfg.hooks.preCompact || []), { command: `node ${win(path.join(hooksDir, 'cursor-compact.mjs'))}`, timeout: 10 }];
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
   ok(`[user] Cursor 用户级钩子已写入 ${cfgPath}`);
 }
@@ -2078,6 +2211,9 @@ export function traeHookPlan({ moduleDir = here } = {}) {
     group('Stop', '', cmd('turn-close.mjs', '--host', 'trae'), 15),
     group('PreCompact', '', mx('PreCompact'), 8),
     group('PostCompact', '', mx('PostCompact'), 8),
+    // TEMP 探针(2026-11-30):抓取 trae PreCompact/PostCompact 载荷,分析完即删
+    group('PreCompact', '', cmd('probe-compact.mjs'), 5),
+    group('PostCompact', '', cmd('probe-compact.mjs'), 5),
   ];
 }
 

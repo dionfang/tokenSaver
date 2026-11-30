@@ -7,6 +7,8 @@
  *   四档链派生 deriveTierChains(快照按 tierOfModel 分桶,档内品牌优先序+档位序数排序)
  *     + 级联解析 resolveTier(目标档起 R4→R3→R2→R1 逐档下滑;档内解析复用 resolveRole:
  *       裸名/家族匹配/@pin/"default"/providerPriority/健康冷却)
+ *     主力模型(2026-11-30 用户需求):modelRouting.primaryModels 每档可配一个先调的主力(可跨档),钉到该档链头;
+ *       写品牌名=把本档该品牌模型整体提到链头(不跨档);主力不可用(冷却/禁用/找不到)时 resolveRole 自然滑到下面的默认优先级链
  *   链条目粒度(2026-11-24 用户定):派生链条目 = `modelId@providerId`(钉死供应商),
  *     同名模型挂多家时**各家各自入链**并按 providerPriority→宿主UI拖动序→providerId 排序;
  *     协议感知(同日):快照带 protocols(客户端 API 格式字段归一),入站协议不符的上游不入链。
@@ -506,6 +508,179 @@ export function providerAllowsProtocol(provider, protocols) {
   return list.some((x) => allow.includes(x));
 }
 
+// ---------- 主力模型(2026-11-30 用户需求:每档一个先调的主力,不可用再走默认优先级链) ----------
+
+/** config.modelRouting.primaryModels 归一:键=档位(大小写不敏感),值=主力条目(`模型` / `模型@供应商`);未配/非法 → null。 */
+export function normalizePrimaryModels(primaryModels) {
+  const out = { R1: null, R2: null, R3: null, R4: null };
+  if (!primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return out;
+  for (const [k, v] of Object.entries(primaryModels)) {
+    const t = String(k).toUpperCase();
+    if (t in out && typeof v === 'string' && v.trim()) out[t] = v.trim();
+  }
+  return out;
+}
+
+function tierOptsOf(modelTiers, lightSuffixes) {
+  return {
+    modelTiers: modelTiers && typeof modelTiers === 'object' ? modelTiers : DEFAULT_MODEL_TIERS,
+    lightSuffixes: Array.isArray(lightSuffixes) ? lightSuffixes.map((s) => String(s).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES,
+  };
+}
+
+/**
+ * 可路由候选池(与代理转发条件同口径):enabled + 有 apiKey + 协议相符(protocols 为空=不筛)+ 非图像/语音/判定 API。
+ * 每条带名字档位(tier)与品牌供四档链分桶排序;主力模型的「找得到」也只认这份池(单源,不另立一套可用判据)。
+ */
+function routablePool(upstreams, allow, tierOpts) {
+  const pool = [];
+  const seen = new Set(); // 去重粒度 = providerId/modelId(同名模型挂多家各自入链)
+  for (const [pid, p] of Object.entries(upstreams?.providers || {})) {
+    if (p?.enabled === false || !p?.apiKey) continue;
+    if (allow && !providerAllowsProtocol(p, allow)) continue; // 协议不符的上游不入链
+    for (const m of p.models || []) {
+      const id = String(m || '');
+      if (!id || seen.has(`${pid}/${id}`) || NON_CHAT_RE.test(id)) continue;
+      seen.add(`${pid}/${id}`);
+      const tier = tierOfModel(id, tierOpts);
+      pool.push({ modelId: id, providerId: pid, tier, price: TIER_ORDER[tierOf(id)] ?? 1, brand: brandOf(id) }); // price=名字档位序数,非真实单价
+    }
+  }
+  return pool;
+}
+
+const toEntry = (c) => `${c.modelId}@${c.providerId}`;
+
+function brandPriorityOf(brandPriority) {
+  return Array.isArray(brandPriority) && brandPriority.length ? brandPriority.map((b) => String(b).toLowerCase()) : DEFAULT_BRAND_PRIORITY;
+}
+
+/**
+ * 默认优先级链的候选(不含主力):分桶 + 档内品牌优先序排序(品牌优先序主键 → 档位序数 → modelId → 同名跨家取序)。
+ * deriveTierChains 与主力解析报告共用——品牌主力「挑哪些条目」必须与真实链同一份、同一次序。
+ */
+function defaultBuckets(pool, priority, prioList, orderList) {
+  const rankOf = (list, id) => { const i = list.indexOf(id); return i === -1 ? list.length : i; };
+  const buckets = { R1: [], R2: [], R3: [], R4: [] };
+  for (const c of pool) buckets[c.tier].push(c);
+  for (const t of TIER_ORDER_DESC) {
+    buckets[t].sort((a, b) => brandRank(a.brand, priority) - brandRank(b.brand, priority)
+      || a.price - b.price || a.modelId.localeCompare(b.modelId)
+      || rankOf(prioList, a.providerId) - rankOf(prioList, b.providerId)
+      || rankOf(orderList, a.providerId) - rankOf(orderList, b.providerId)
+      || a.providerId.localeCompare(b.providerId));
+  }
+  return buckets;
+}
+
+/** 主力值若写的是品牌名(规范名或别名,大小写不敏感)→ 规范品牌;否则 null。前缀/家族名(glm-5、deepseek-v4-pro)不是品牌。 */
+function brandNameOf(name) {
+  const t = String(name || '').trim().toLowerCase();
+  if (BRAND_ALIAS[t]) return BRAND_ALIAS[t];
+  return DEFAULT_BRAND_PRIORITY.includes(t) ? t : null;
+}
+
+/**
+ * 主力条目解析(deriveTierChains 与 resolvePrimaryModels 共用):返回 {kind, entries},entries=要钉到链头的条目。
+ *   model = 精确模型名(可 `模型@供应商`),在全池找(可跨档:名字档位不必等于所指派档);无精确命中按家族(去日期后缀)找;
+ *          同名各供应商按 providerPriority→providerOrder→providerId 各自入列;别名同 resolveRole;
+ *   brand = 品牌名(2026-11-30 二次需求):把**所指派档**默认链里该品牌的条目整体提到链头,保持它们在默认链里的相对次序;
+ *          不跨档拉模型——品牌主力=「这一档先试这家的模型」,不是把别档的该品牌模型抬进来(r4:'glm' 不会拿 flash 当旗舰)。
+ * 落空 → entries=[](该档链原样)。冷却/disabled 不在这里判——留给 resolveRole 逐轮解析:冷却中的主力自然滑到默认链,冷却到期自动回主力。
+ */
+function resolvePrimary(want, pool, { prioList, orderList, aliases }, tierCands) {
+  let name = want;
+  let pin = null;
+  const at = want.indexOf('@');
+  if (at > 0) { name = want.slice(0, at); pin = want.slice(at + 1); }
+  const aliased = aliases && typeof aliases === 'object' ? aliases[name] : null;
+  if (aliased) name = String(aliased);
+  const lc = name.toLowerCase();
+  const inPool = pool.filter((c) => !pin || c.providerId === pin);
+  const rank = (list, id) => { const i = list.indexOf(id); return i === -1 ? list.length : i; };
+  const ordered = (hit) => hit
+    .sort((a, b) => rank(prioList, a.providerId) - rank(prioList, b.providerId)
+      || rank(orderList, a.providerId) - rank(orderList, b.providerId)
+      || a.providerId.localeCompare(b.providerId))
+    .map(toEntry);
+  const exact = inPool.filter((c) => c.modelId.toLowerCase() === lc);
+  if (exact.length) return { kind: 'model', entries: ordered(exact) };
+  const brand = brandNameOf(name);
+  if (brand) return { kind: 'brand', entries: tierCands.filter((c) => c.brand === brand && (!pin || c.providerId === pin)).map(toEntry) };
+  return { kind: 'model', entries: ordered(inPool.filter((c) => familyOf(c.modelId).toLowerCase() === lc)) };
+}
+
+/** 主力解析报告(doctor/CLI 用;候选池、默认链与取序同 deriveTierChains):{R1:{want,kind,entries,found},...},只列配置过的档。
+ *  kind=brand 表示该档写的是品牌名(entries=本档默认链里该品牌的条目);found=false 即该档链不变。 */
+export function resolvePrimaryModels(upstreams, { brandPriority = DEFAULT_BRAND_PRIORITY, modelTiers = null, lightSuffixes = null, protocols = null, providerPriority = [], providerOrder = [], aliases = null, primaryModels = null } = {}) {
+  const allow = Array.isArray(protocols) && protocols.length ? protocols.map(String) : null;
+  const pool = routablePool(upstreams, allow, tierOptsOf(modelTiers, lightSuffixes));
+  const lists = {
+    prioList: Array.isArray(providerPriority) ? providerPriority.map(String) : [],
+    orderList: Array.isArray(providerOrder) ? providerOrder.map(String) : [],
+    aliases,
+  };
+  const buckets = defaultBuckets(pool, brandPriorityOf(brandPriority), lists.prioList, lists.orderList);
+  const out = {};
+  for (const [t, want] of Object.entries(normalizePrimaryModels(primaryModels))) {
+    if (!want) continue;
+    const { kind, entries } = resolvePrimary(want, pool, lists, buckets[t]);
+    out[t] = { want, kind, entries, found: entries.length > 0 };
+  }
+  return out;
+}
+
+/**
+ * 主力模型配置页数据(托盘「参数配置 → 主力模型配置」经 CLI `--primary-options` 消费;2026-11-30):只读,不改任何文件。
+ *   primaries:{r1..r4}  config.modelRouting.primaryModels 归一后的现值(未配=null)
+ *   tiers.{r1..r4}      本档**默认链**条目(模型@供应商,不含主力钉头)与本档出现的品牌——下拉的「本档模型 / 品牌」两组
+ *   models              可路由候选池(全档,按 档位→modelId→供应商 排序)——下拉的「其他档的模型」(模型主力可跨档)
+ *   resolved            resolvePrimaryModels 报告(只含配置过的档;配了没生效在这里看得见)
+ *   chains              实际四档链(含主力钉头),展示「该档现在先调谁」
+ * host='all' 时合并各宿主的可路由池(配置文件是各宿主共用的一份,候选也按并集给)。
+ */
+export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode', upstreamsFile = null } = {}) {
+  const c = cfg || readJson(path.join(dataDir, 'code-index.config.json')) || {};
+  const mr = c.modelRouting || {};
+  const snap = readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json'));
+  const merged = { providers: {}, ingress: [] };
+  for (const h of host === 'all' ? ['zcode', 'qoder'] : [host]) Object.assign(merged.providers, upstreamsForHost(snap, h).providers);
+  const tco = tierClassifyOptions(c, dataDir);
+  const opts = {
+    brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
+    ...tco,
+    providerPriority: mr.providerPriority || [],
+    providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(snap?.providerOrder?.[host]) ? snap.providerOrder[host] : []),
+    aliases: mr.aliases,
+  };
+  const pool = routablePool(merged, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes));
+  const def = deriveTierChains(merged, { ...opts, primaryModels: null });
+  const tiers = {};
+  for (const t of TIER_ORDER_DESC) {
+    const brands = [];
+    for (const e of def[t.toLowerCase()]) {
+      const b = brandOf(e.slice(0, e.indexOf('@')));
+      if (b && !brands.includes(b)) brands.push(b);
+    }
+    tiers[t.toLowerCase()] = { models: def[t.toLowerCase()], brands };
+  }
+  const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
+  const models = pool
+    .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
+    .map((x) => ({ model: x.modelId, provider: x.providerId, tier: x.tier }));
+  const norm = normalizePrimaryModels(mr.primaryModels);
+  const resolved = resolvePrimaryModels(merged, { ...opts, primaryModels: mr.primaryModels });
+  const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
+  return {
+    host,
+    primaries: lower(norm), // 键统一小写 r1..r4(页面按下标取;norm 的 R1..R4 是解析端口径)
+    tiers,
+    models,
+    resolved: lower(resolved),
+    chains: deriveTierChains(merged, { ...opts, primaryModels: mr.primaryModels }),
+  };
+}
+
 /**
  * 四档链自动派生:从实时上游快照按 tierOfModel 分桶(v4:品牌三档表+轻量后缀可经 modelTiers/lightSuffixes 配置覆盖)。
  * 档内排序(2026-11-03 用户裁定):**品牌优先序为主键**(config.modelRouting.brandPriority,决定"同档谁先被调"),
@@ -515,42 +690,26 @@ export function providerAllowsProtocol(provider, protocols) {
  *   (去重粒度 providerId/modelId,不再按模型名去重);同名跨家次序 = providerPriority → 宿主UI拖动序(providerOrder)→ providerId。
  *   裸名条目在 resolveRole 里会一次性吃掉该模型的全部候选(命中即返回),故钉死是"按排序链入"生效的前提。
  * 协议感知:protocols 非空时,协议不符的上游不入链(上游 protocols 为空=未知→宽松放行)。
+ * 主力模型(2026-11-30):primaryModels={r1..r4:'模型[@供应商] | 品牌名'} 每档可配一个先调的主力,钉到该档链头(见 resolvePrimary);
+ *   写品牌名=把本档默认链里该品牌的条目整体提到链头(不跨档)。
+ *   主力不可用时 resolveRole 自然滑到下面的默认优先级链——默认链本身的组成与排序不变。
  * 返回 {r1,r2,r3,r4, derived:true};空档为 []。排除图像/语音/视频/判定 API(NON_CHAT_RE 同口径)。
  */
-export function deriveTierChains(upstreams, { brandPriority = DEFAULT_BRAND_PRIORITY, modelTiers = null, lightSuffixes = null, providerPriority = [], providerOrder = [], protocols = null } = {}) {
-  const priority = Array.isArray(brandPriority) && brandPriority.length
-    ? brandPriority.map((b) => String(b).toLowerCase())
-    : DEFAULT_BRAND_PRIORITY;
-  const tierOpts = {
-    modelTiers: modelTiers && typeof modelTiers === 'object' ? modelTiers : DEFAULT_MODEL_TIERS,
-    lightSuffixes: Array.isArray(lightSuffixes) ? lightSuffixes.map((s) => String(s).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES,
-  };
+export function deriveTierChains(upstreams, { brandPriority = DEFAULT_BRAND_PRIORITY, modelTiers = null, lightSuffixes = null, providerPriority = [], providerOrder = [], protocols = null, primaryModels = null, aliases = null } = {}) {
+  const priority = brandPriorityOf(brandPriority);
   const allow = Array.isArray(protocols) && protocols.length ? protocols.map(String) : null;
   const prioList = Array.isArray(providerPriority) ? providerPriority.map(String) : [];
   const orderList = Array.isArray(providerOrder) ? providerOrder.map(String) : [];
-  const rankOf = (list, id) => { const i = list.indexOf(id); return i === -1 ? list.length : i; };
-  const buckets = { R1: [], R2: [], R3: [], R4: [] };
-  const seen = new Set(); // 去重粒度 = providerId/modelId(同名模型挂多家各自入链)
-  for (const [pid, p] of Object.entries(upstreams?.providers || {})) {
-    if (p?.enabled === false || !p?.apiKey) continue;
-    if (allow && !providerAllowsProtocol(p, allow)) continue; // 协议不符的上游不入链
-    for (const m of p.models || []) {
-      const id = String(m || '');
-      const key = `${pid}/${id}`;
-      if (!id || seen.has(key) || NON_CHAT_RE.test(id)) continue;
-      seen.add(key);
-      buckets[tierOfModel(id, tierOpts)].push({ modelId: id, providerId: pid, price: TIER_ORDER[tierOf(id)] ?? 1, brand: brandOf(id) }); // price=名字档位序数,非真实单价
-    }
-  }
+  const pool = routablePool(upstreams, allow, tierOptsOf(modelTiers, lightSuffixes)); // 可路由候选(全档):分桶与主力查找共用
+  const buckets = defaultBuckets(pool, priority, prioList, orderList);
+  const primary = normalizePrimaryModels(primaryModels);
+  const lists = { prioList, orderList, aliases };
   const out = { derived: true };
   for (const t of TIER_ORDER_DESC) {
-    out[t.toLowerCase()] = buckets[t]
-      .sort((a, b) => brandRank(a.brand, priority) - brandRank(b.brand, priority)
-        || a.price - b.price || a.modelId.localeCompare(b.modelId)
-        || rankOf(prioList, a.providerId) - rankOf(prioList, b.providerId)
-        || rankOf(orderList, a.providerId) - rankOf(orderList, b.providerId)
-        || a.providerId.localeCompare(b.providerId))
-      .map((c) => `${c.modelId}@${c.providerId}`);
+    // 主力钉头(2026-11-30):精确/家族主力从全池找(可跨档),品牌主力只挑本档默认链里的该品牌条目;找不到 → 链原样
+    const head = primary[t] ? resolvePrimary(primary[t], pool, lists, buckets[t]).entries : [];
+    const headSet = new Set(head);
+    out[t.toLowerCase()] = [...head, ...buckets[t].map(toEntry).filter((e) => !headSet.has(e))];
   }
   return out;
 }
@@ -1115,7 +1274,9 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
   // (宿主 UI 拖动序;Qoder 端=设置文件键序)排;报告口径=--host(默认 zcode)。配置同键 providerOrder 可覆盖快照序。
   const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[host]) ? upstreams.providerOrder[host] : []);
   // 链条目钉死供应商(2026-11-24):同名模型挂多家时各家各自入链,次序=providerPriority→providerOrder→providerId
-  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder });
+  // 主力模型(2026-11-30)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
+  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels: mr.primaryModels || null, aliases: mr.aliases });
+  const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels: mr.primaryModels });
   const snapInventory = inventoryFromUpstreams(upstreams);
   // 每档解析一次(快照口径,与代理转发同一份 inventory):报告各档链头与代理可达性
   const resolved = TIER_ORDER_DESC.map((t) => {
@@ -1131,6 +1292,14 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
   // 但要点名让"用最强模型却拿到 R3"可解释;要接通 R4 须在客户端接入 claude/gpt 品牌模型并刷新快照。
   if (tierChains && Array.isArray(tierChains.r4) && tierChains.r4.length === 0) {
     proxyWarnings.push('R4 链为空:池内无高档品牌(claude/gpt)普通款模型,显式点名旗舰将静默降级到 R3 档(设计内;接入 claude/gpt 模型并刷新快照即可点亮)');
+  }
+  // 主力模型(2026-11-30):配了却没生效的点名——该档链不变,别让用户以为主力生效了。
+  // 品牌主力只在本档默认链里挑:本档没有该品牌的模型不算找到(不从别的档拉),提示语要把这层说清。
+  for (const [t, p] of Object.entries(primaryReport)) {
+    if (p.found) continue;
+    proxyWarnings.push(p.kind === 'brand'
+      ? `${t} 主力品牌 ${p.want} 在本档默认链里没有模型 ⇒ 该档链不变(品牌主力只把本档的该品牌模型提到链头,不从别的档拉模型;要用别档的模型请写模型全名)`
+      : `${t} 主力模型 ${p.want} 在可路由池里找不到(不在本宿主快照 / 无 key / 已禁用 / 非对话模型)⇒ 该档回落默认优先级链;核对 modelRouting.primaryModels.${t.toLowerCase()} 与快照里的模型名`);
   }
   // 同名多挂提示(2026-11-03 用户场景:多 Token Plan、同名模型不同额度):同名模型挂多个**可用**
   // 供应商(有 key、enabled)且未配 providerPriority 时,同名取序=快照键序——doctor 把它点名,
@@ -1157,6 +1326,7 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
   return {
     gate: { enabled: mr.enabled === true },
     tierChains,
+    primaryModels: primaryReport,
     inventoryCount: inventory.length,
     inventorySources: [...new Set(inventory.map((x) => x.source))],
     health: health.models || {},
@@ -1288,7 +1458,7 @@ async function cli(argv) {
     const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
     const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[val('--host', 'zcode')]) ? upstreams.providerOrder[val('--host', 'zcode')] : []);
     // 链条目钉死供应商(2026-11-24) + 同名跨家取序口径与代理端同源
-    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
+    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels: mr.primaryModels || null, aliases: mr.aliases }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
     console.log(JSON.stringify(r));
     return;
   }
@@ -1312,6 +1482,11 @@ async function cli(argv) {
   }
   if (has('--score-golden-dual')) {
     console.log(JSON.stringify(scoreGoldenDual({ dataDir, goldenFile: val('--golden', null) }), null, 1));
+    return;
+  }
+  if (has('--primary-options')) {
+    // 主力模型配置页数据(托盘「主力模型配置」消费,2026-11-30):单行 JSON、只读;--host all=合并各宿主的可路由池
+    console.log(JSON.stringify(primaryOptions({ dataDir, host: val('--host', 'zcode') })));
     return;
   }
   if (has('--doctor')) {
@@ -1357,7 +1532,7 @@ async function cli(argv) {
     }, null, 1));
     return;
   }
-  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--host zcode|qoder] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
+  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--host zcode|qoder] | --primary-options [--host zcode|qoder|all] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
   process.exit(1);
 }
 

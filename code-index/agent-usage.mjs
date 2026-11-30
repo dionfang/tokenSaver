@@ -24,7 +24,11 @@ export function runAgentUsage({ stdinText = '', tool = 'unknown', dataDir = DATA
   let evt = {};
   try { evt = JSON.parse(String(stdinText || '{}')); } catch { evt = {}; }
   if (typeof evt !== 'object' || evt === null || Array.isArray(evt)) evt = {};
-  const model = typeof evt.model === 'string' && evt.model ? evt.model : null;
+  // 2026-11-30:model_id 是宿主给的结构化模型 id(公共字段,可选);model 偶带 -thinking-high 等展示后缀。
+  // 只修明确错误的 'default'(Cursor Auto 占位名)回落到 model_id;其余 model 原样保留,价格查询(costProfile)按原名走。
+  const modelId = typeof evt.model_id === 'string' && evt.model_id ? evt.model_id : null;
+  const rawModel = typeof evt.model === 'string' && evt.model ? evt.model : null;
+  const model = rawModel === 'default' && modelId ? modelId : rawModel;
   const inputTokens = num(evt.input_tokens);
   const outputTokens = num(evt.output_tokens);
   const cacheReadTokens = num(evt.cache_read_tokens);
@@ -36,6 +40,7 @@ export function runAgentUsage({ stdinText = '', tool = 'unknown', dataDir = DATA
     tool,
     conversationId: typeof evt.conversation_id === 'string' ? evt.conversation_id : null,
     model,
+    modelId,
     inputTokens,
     outputTokens,
     cacheReadTokens,
@@ -111,14 +116,42 @@ export function readCompactionBoundaries(fp) {
   return out;
 }
 
-/** 合并写 data/usage/qoder-compaction.json:{<sessionId>:[{ts,preTokens,postTokens}]},按 ts 去重。返回新增条数。 */
+/**
+ * 压缩边界映射文件名(单一真源,2026-11-30 改名):所有 UUID 宿主(Qoder/Cursor/后续 agent)共用,键为会话 id。
+ * 旧名 qoder-compaction.json 只读并入(不删、不再写),避免丢历史边界。
+ */
+export const COMPACTION_FILE = 'compaction-boundaries.json';
+export const LEGACY_COMPACTION_FILE = 'qoder-compaction.json';
+
+/** 读取压缩边界映射 = 新文件 ∪ 旧文件:按会话合并、按 ts 去重升序。缺失/坏文件忽略。usageDir = data/usage。 */
+export function readCompactionMap(usageDir) {
+  const out = {};
+  for (const name of [LEGACY_COMPACTION_FILE, COMPACTION_FILE]) {
+    let j;
+    try { j = JSON.parse(fs.readFileSync(path.join(usageDir, name), 'utf8')); } catch { continue; }
+    if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+    for (const [sid, list] of Object.entries(j)) {
+      if (!Array.isArray(list)) continue;
+      const merged = Array.isArray(out[sid]) ? [...out[sid]] : [];
+      const seen = new Set(merged.map((b) => Number(b?.ts)));
+      for (const b of list) {
+        const t = Number(b?.ts);
+        if (!Number.isFinite(t) || seen.has(t)) continue;
+        seen.add(t);
+        merged.push(b);
+      }
+      out[sid] = merged.sort((a, b) => Number(a?.ts) - Number(b?.ts));
+    }
+  }
+  return out;
+}
+
+/** 合并写 data/usage/compaction-boundaries.json:{<sessionId>:[{ts,preTokens,postTokens}]},按 ts 去重。返回新增条数。 */
 function writeCompactionMap(dataDir, foundBySession) {
-  const file = path.join(dataDir, 'usage', 'qoder-compaction.json');
-  let map = {};
-  try {
-    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (j && typeof j === 'object' && !Array.isArray(j)) map = j;
-  } catch { /* 无旧文件 */ }
+  const usageDir = path.join(dataDir, 'usage');
+  const file = path.join(usageDir, COMPACTION_FILE);
+  // 以「新 ∪ 旧」为基底:首次写入时旧文件的边界被种进新文件;旧文件本身不改
+  const map = readCompactionMap(usageDir);
   let added = 0;
   for (const [sid, list] of Object.entries(foundBySession)) {
     const prev = Array.isArray(map[sid]) ? map[sid] : [];
@@ -287,6 +320,28 @@ export function scanQoderUsage({ home = os.homedir(), dataDir = DATA_DIR, stateF
   } catch { /* state 写不进下次会重扫,靠幂等语义兜底 */ }
   const boundaries = writeCompactionMap(dataDir, foundBySession);
   return { scanned: files.length + transcripts.length, written, boundaries };
+}
+
+/**
+ * Cursor 压缩边界(2026-11-30,P2):宿主 preCompact 载荷给 conversation_id 与 context_tokens。
+ * 边界写入 compaction-boundaries.json(UUID 会话共用的边界映射,与 readCompactionTimes 同源读取),
+ * 放大计数在边界前截断——压缩清掉已省下的上下文,之后的请求不再携带这段内容。
+ * 边界时刻取钩子触发时刻(压缩发生在它之后),与 Qoder 的边界语义一致。返回是否新写入。
+ */
+export function recordCursorCompaction({ conversationId, ts = Date.now(), preTokens = null, postTokens = null, dataDir = DATA_DIR } = {}) {
+  if (typeof conversationId !== 'string' || !conversationId) return false;
+  const bound = { ts: Number(ts), preTokens: num(preTokens), postTokens: num(postTokens) };
+  if (!Number.isFinite(bound.ts)) return false;
+  try { return writeCompactionMap(dataDir, { [conversationId]: [bound] }) > 0; } catch { return false; }
+}
+
+/** 同进程入口:stdin = Cursor preCompact 载荷。坏载荷/无会话 id → false,不阻断宿主。 */
+export function runCursorCompact({ stdinText = '', dataDir = DATA_DIR, now = Date.now() } = {}) {
+  let evt = {};
+  try { evt = JSON.parse(String(stdinText || '{}')); } catch { evt = {}; }
+  if (typeof evt !== 'object' || evt === null || Array.isArray(evt)) return false;
+  const conversationId = typeof evt.conversation_id === 'string' && evt.conversation_id ? evt.conversation_id : null;
+  return recordCursorCompaction({ conversationId, ts: now, preTokens: evt.context_tokens, dataDir });
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(self);

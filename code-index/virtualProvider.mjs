@@ -97,9 +97,29 @@ function listDrives() {
  * dataDir 用于读 data/code-index.config.json(v2Dir 的来源);缺省用内置 DATA_DIR。
  * **zcode-home.json 缓存机制已废弃**(2026-11-07 用户拍板):"目录存活"无法区分陈旧复制,缓存只会
  * 把错误路径钉死;显式 v2Dir 配置 + 兜底搜索取代它。
- */
-export function resolveZcodeV2Dir({ dataDir = DATA_DIR, force = false, env = process.env } = {}) {
-  const fallback = path.join(os.homedir(), '.zcode', 'v2');
+ * **沙盒 home 不外泄(2026-11-29)**:USERPROFILE/HOME 被改写成临时目录(测试/工具的沙盒)时,③④ 都落空,
+ * 旧实现的全盘搜索(含系统盘)会命中**真实用户**的 v2 目录,随后的播种/刷新直接改写真实 provider_config.json
+ * (实弹事故:initSetRoots 子进程 init 按临时 data 的配置把线上 auto 条目协议刷回 anthropic ⇒ auto 请求 502)。
+ * 现以进程令牌口径的真实用户目录(os.userInfo,不读环境变量)为准:有效 home ≠ 真实目录、或真实目录取不到 ⇒
+ * 只在有效 home 内搜索,不跨盘(显式 v2Dir / ZCODE_V2_DIR 不受影响)。
+ * home / profileDir / searchRoots 仅供单测注入;生产走默认值。 */
+function realProfileDir() {
+  try {
+    const h = os.userInfo().homedir;
+    return typeof h === 'string' && h ? path.resolve(h) : null;
+  } catch { return null; }
+}
+
+/** 目录同一性:各自规范到真实路径(展开 8.3 短名;不存在则 resolve),Windows 不分大小写。 */
+function sameDir(a, b) {
+  const canon = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const x = canon(a);
+  const y = canon(b);
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+export function resolveZcodeV2Dir({ dataDir = DATA_DIR, force = false, env = process.env, home = os.homedir(), profileDir, searchRoots = null } = {}) {
+  const fallback = path.join(home, '.zcode', 'v2');
   const looksAlive = (dir) => ['provider_config.json', 'credentials.json', 'onboarding-record.json'].some((f) => fs.existsSync(path.join(dir, f)));
   // ① data 配置 v2Dir(用户手工填的正确路径,最高优先)
   let cfgV2 = null;
@@ -122,12 +142,16 @@ export function resolveZcodeV2Dir({ dataDir = DATA_DIR, force = false, env = pro
   // ③ 默认快验
   if (looksAlive(fallback)) return { dir: fallback, source: 'default' };
   // ④ 全盘特征搜(慢;home 树最后一搏:~/.zcode 下除 v2 外是否有 v2 形态目录)
-  const homeAlt = path.join(os.homedir(), '.zcode');
+  const homeAlt = path.join(home, '.zcode');
   try {
     const alt = fs.readdirSync(homeAlt, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(homeAlt, e.name)).find((d) => d !== fallback && zcodeV2LooksLike(d));
     if (alt) return { dir: alt, source: 'home-alt' };
   } catch { /* 不可读跳过 */ }
-  const hits = searchV2Dirs(listDrives());
+  // 沙盒判定:有效 home(看环境变量)≠ 真实用户目录(进程令牌口径),或真实目录取不到 ⇒ 搜索只在有效 home 内,
+  // 不跨盘(listDrives 实际从 C 盘起,系统盘上有真实用户的 ~/.zcode)。
+  const real = profileDir === undefined ? realProfileDir() : (profileDir ? path.resolve(profileDir) : null);
+  const escaped = !real || !sameDir(home, real);
+  const hits = searchV2Dirs(escaped ? [home] : (searchRoots || listDrives()));
   if (hits.length) return { dir: hits[0].dir, source: 'search' };
   // ⑤ 回落默认(消费方按目录缺失自行跳过)
   return { dir: fallback, source: 'default' };

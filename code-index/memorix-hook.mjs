@@ -133,6 +133,27 @@ export function shouldCaptureEvent(event, payload) {
   return true;
 }
 
+/** 各宿主工具名→上游认知名映射(2026-11-30 起,多宿主可扩展):
+ *  上游 normalizeClaude(dist/cli/index.js)只在 tool_name==="bash" 时才提取 command,
+ *  classifyTool 只认精确等于 bash/shell/terminal/command/run 的工具名归为 command 类别
+ *  (白名单全表与沉淀分支见 tools/agent-memorix-integration.md)。
+ *  宿主的个性化工具名不在白名单 → category="unknown" → assessHookAdmission 走短命/丢弃分支。
+ *  透传上游前在此映射为上游认知名。新增 agent 接入只在 HOST_TOOL_NAME_MAP 加一行,不改逻辑:
+ *    '<host>': { '<宿主工具名>': '<上游认知名>' }
+ *  纯函数,不 mutate 原对象;未知 host / 无映射 / 非法形状 fail-open 原样返回。单测覆盖。 */
+const HOST_TOOL_NAME_MAP = Object.freeze({
+  trae: Object.freeze({ RunCommand: 'bash' }),
+});
+export function adaptPayloadForUpstream(payload, host) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const map = host ? HOST_TOOL_NAME_MAP[host] : null;
+  if (!map) return payload;
+  const toolName = String(payload.tool_name ?? payload.llm_tool_name ?? payload.toolName ?? '');
+  const mapped = map[toolName];
+  if (!mapped) return payload;
+  return { ...payload, tool_name: mapped }; // 上游 normalizeClaude 只读 payload.tool_name
+}
+
 /** 能否转后台(2026-11-26):detached 后台进程须活过本钩子。
  *  非 Windows:无 Job Object/taskkill 树杀,detached 天然安全。
  *  Windows:ZCode executionPort 在根进程退出后调 terminateProcessTree(taskkill /T /F),
@@ -168,6 +189,10 @@ export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', s
   // 捕获前置过滤(2026-11-26):只读/检索/状态类噪声不转发,省 CLI 启动;解析失败放行(fail-open)
   let payload = null;
   try { payload = JSON.parse(stdinJson); } catch { /* 非法 JSON → 放行,交上游处理 */ }
+  // TRAE 工具名适配(2026-11-30):透传上游前把 RunCommand 等上游不认的工具名映射为 bash,
+  // 否则被判 category=unknown → "unverified automatic activity" 短命追踪(详见 adaptPayloadForUpstream)。
+  const adapted = payload ? adaptPayloadForUpstream(payload, host) : payload;
+  if (adapted && adapted !== payload) { payload = adapted; stdinJson = JSON.stringify(adapted); }
   if (!shouldCaptureEvent(event, payload)) return {};
   const hookArgs = ['hook', '--agent', agent, '--event', event];
   let detached = false;

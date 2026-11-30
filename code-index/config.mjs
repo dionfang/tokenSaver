@@ -198,6 +198,9 @@ export const DEFAULT_CONFIG = {
   // brandPriority(2026-11-03 用户需求):自定义品牌调用顺序,只决定"同一档位内谁先被调"(四档链档内排序主键),
   //   **不影响档位归属**(tierOfModel/classifyDifficulty/resolveTier 级联照旧)——即"不影响动态模型路由的调用档位"。
   //   未在列表里的品牌排到所有已列品牌之后;可改 data/code-index.config.json 的 modelRouting.brandPriority 覆盖。
+  // primaryModels(2026-11-30 用户需求):四档各可配一个「主力模型」{r1..r4:'模型[@供应商] | 品牌名'}——先调主力,主力不可用
+  //   (冷却/禁用/不在快照/协议不符)再走默认优先级链(brandPriority+providerPriority 排出的链);模型主力可跨档
+  //   (名字档位≠所指派档也认);写品牌名(如 'glm')=把本档默认链里该品牌的模型整体提到链头,只重排本档、不跨档拉模型。
   // modelTiers/lightSuffixes(2026-11-06 v4 用户定档;v4.1 grok/gemini 移入 mid、后缀表补 sol/sonnet):模型名→档位的品牌面,全部可改 data JSON。
   //   modelTiers=品牌三档默认表(normal=deepseek/glm/qwen/minimax→R2 / mid=kimi/grok/gemini→R3 / high=claude/gpt→R4,
   //   未识别品牌按 normal 兜底);lightSuffixes=轻量版本后缀(命中即默认档降一档,R1 封底,flash 恒 R1)。
@@ -227,7 +230,7 @@ export const DEFAULT_CONFIG = {
   //   grow=false 只评不扩样;fitCost=true 从 proxy-usage.jsonl 反标定冷热轮实测值(默认用人工画像);
   //   dry=true 只出报告不落档案;allowBoost=false 学到的高纯度信号也只降不升(升档代价 8 倍,升权是加杠杆)。
   modelRouting: { enabled: true, // 20261120 裁定A:路由记账/样本生长闭环全新安装默认开(注入行仅多一行提示);人工改 false 原样保留
- retryOnRateLimit: true, maxRetries: 2, providerPriority: [], blendNotice: { enabled: true }, brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'], modelTiers: { normal: ['deepseek', 'glm', 'qwen', 'minimax'], mid: ['kimi', 'grok', 'gemini'], high: ['claude', 'gpt'] }, lightSuffixes: ['flash', 'preview', 'coding', 'code', 'coder', 'turbo', 'mini', 'air', 'nano', 'event', 'haiku', 'luna', 'lite', 'base', 'sol', 'sonnet'], maxPhaseTurns: MAX_PHASE_TURNS, switchGuard: { enabled: true, maxContextTokens: SWITCH_GUARD_MAX_CONTEXT_TOKENS }, tierOptimize: { enabled: false, minIntervalMs: 6 * 60 * 60 * 1000, folds: 5, minN: 6, priorN: 8, grow: true, fitCost: false, dry: false, allowBoost: false } },
+ retryOnRateLimit: true, maxRetries: 2, providerPriority: [], blendNotice: { enabled: true }, brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'], primaryModels: {}, modelTiers: { normal: ['deepseek', 'glm', 'qwen', 'minimax'], mid: ['kimi', 'grok', 'gemini'], high: ['claude', 'gpt'] }, lightSuffixes: ['flash', 'preview', 'coding', 'code', 'coder', 'turbo', 'mini', 'air', 'nano', 'event', 'haiku', 'luna', 'lite', 'base', 'sol', 'sonnet'], maxPhaseTurns: MAX_PHASE_TURNS, switchGuard: { enabled: true, maxContextTokens: SWITCH_GUARD_MAX_CONTEXT_TOKENS }, tierOptimize: { enabled: false, minIntervalMs: 6 * 60 * 60 * 1000, folds: 5, minN: 6, priorN: 8, grow: true, fitCost: false, dry: false, allowBoost: false } },
 };
 
 export function loadConfig({ soft = false } = {}) {
