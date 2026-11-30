@@ -1561,7 +1561,7 @@ function ensureGitignore(root, entries) {
 export function isCodeIndexHookRef(value) {
   const s = String(value || '').replace(/\\/g, '/');
   // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
-  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact)\.mjs(?:\s+.*)?$/.test(s)) return true;
+  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact|probe-compact)\.mjs(?:\s+.*)?$/.test(s)) return true; // probe-compact=已下线 TEMP 探针(20261130),仍匹配以便 rewrite/uninit 摘掉旧部署条目
   // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
   // 位置后 herePosix 兜底失效,旧条目(含 relay exe 形)清不掉,与新条目并存成 13 条。
   if (/(?:^|\/)session-start\.mjs(?:\s+.*)?$/.test(s)) return true;
@@ -2211,9 +2211,6 @@ export function traeHookPlan({ moduleDir = here } = {}) {
     group('Stop', '', cmd('turn-close.mjs', '--host', 'trae'), 15),
     group('PreCompact', '', mx('PreCompact'), 8),
     group('PostCompact', '', mx('PostCompact'), 8),
-    // TEMP 探针(2026-11-30):抓取 trae PreCompact/PostCompact 载荷,分析完即删
-    group('PreCompact', '', cmd('probe-compact.mjs'), 5),
-    group('PostCompact', '', cmd('probe-compact.mjs'), 5),
   ];
 }
 
