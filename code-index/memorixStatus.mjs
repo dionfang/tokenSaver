@@ -145,8 +145,12 @@ export function memorixCliPackageVersion(cli, { readFile = (p) => JSON.parse(fs.
 
 /** 归一 memorix status+doctor JSON → 面板灯契约(纯函数,单测注入假 JSON)。
  *  status/doctor 任一缺失按可得字段降级;全缺=installed:false。
- *  endpointUp(可选,true/false/null):端点真探活结果;false 时嵌入灯强制 red(维度缓存假绿防线)。 */
-export function normalizeMemorixStatus({ status = null, doctor = null, cli = null, mcpRegistered = false, endpointUp = null } = {}) {
+ *  endpointUp(可选,true/false/null):端点真探活结果;false 时嵌入灯强制 red(维度缓存假绿防线)。
+ *  storeReady(可选,true/false/null,2026-12-03 用户裁定):全局记忆库 ~/.memorix/data/memorix.db
+ *  在盘且非空的真实探测结果。Memorix 全项目共用一个全局库,git 项目身份只是归属分区;
+ *  非 git 目录绑不定项目时 doctor 报 backend=unknown,但只要全局库在且无确证损坏,
+ *  记忆沉淀通道就是活的 ⇒ data 灯按「存储通道」判绿,不再恒黄(黄仅留给真没建过库的初始态)。 */
+export function normalizeMemorixStatus({ status = null, doctor = null, cli = null, mcpRegistered = false, endpointUp = null, storeReady = null } = {}) {
   const installed = !!(cli && (status || doctor));
   if (!installed) {
     return { installed: false, cliPath: cli ? `${cli.command} ${cli.args.join(' ')}`.trim() : null, mcp: { registered: mcpRegistered }, state: 'absent' };
@@ -179,11 +183,18 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   const dataIssues = issues.filter((i) => !noProject(i));
   const dataBackend = String(doctor?.data?.backend || 'unknown');
   const dataHealthy = !dataIssues.some((i) => /data|sqlite|store|backend/i.test(JSON.stringify(i)));
+  // 数据后端灯(2026-12-03 用户裁定:不强制 git 仓,记忆沉淀通道活着就该绿):
+  //  确证损坏 ⇒ red;backend 为具体值(sqlite 等)且健康 ⇒ green;
+  //  backend unknown/unavailable 但「全局库在盘且非空」(storeReady=true ⇒ 沉淀通道活)⇒ green
+  //  ——Memorix 全项目共用 ~/.memorix/data/memorix.db,非 git 目录只是绑不定项目归属,
+  //  写入照样落全局库;真没建过库(storeReady=false/null)才黄(初始态)。degraded 只读仍走黄。
   const data = {
     backend: dataBackend,
     healthy: dataHealthy,
     state: dataHealthy
-      ? (['unknown', 'unavailable'].includes(dataBackend) ? 'yellow' : 'green')
+      ? (['unknown', 'unavailable'].includes(dataBackend)
+        ? (storeReady === true ? 'green' : (dataBackend === 'degraded' ? 'yellow' : 'yellow'))
+        : 'green')
       : 'red',
   };
   // 代码记忆图谱(2026-11-26 用户裁定:取消该状态灯,改为文字信息)
@@ -378,6 +389,18 @@ function isGitRoot(dir) {
   try { return fs.existsSync(path.join(dir, '.git')); } catch { return false; }
 }
 
+/** 全局记忆库真实探测(2026-12-03 用户裁定:存储灯按「沉淀通道活着」判,不强制 git 仓):
+ *  ~/.memorix/data/memorix.db 在盘且非空(>0 字节)⇒ true;不在/空 ⇒ false。
+ *  Memoriix 全项目共用这一个库,doctor 的 no-project/backend=unknown 只代表「项目归属绑不定」,
+ *  不代表通道死——写入照样落全局库。fail-open:探测异常按 null(退回 doctor 口径)。 */
+function probeMemorixStore({ home = os.homedir() } = {}) {
+  try {
+    const db = path.join(home, '.memorix', 'data', 'memorix.db');
+    const st = fs.statSync(db);
+    return st.isFile() && st.size > 0;
+  } catch { return null; }
+}
+
 export async function collectMemorixStatus({ home = os.homedir(), resourcesPath = null, project = null, timeoutMs = 30_000, dataDir = null } = {}) {
   // project 解析单源(20261127):显式参数 > env > 配置 roots 首个 git 目录 > cwd。
   const proj = resolveMemorixProject({ project });
@@ -390,6 +413,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   const memoryLlm = memorixMemoryLlmConfig({ home });
   // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
   const endpointUp = await probeMemorixEndpoint({ home });
+  const storeReady = probeMemorixStore({ home });
   const extra = { mcpPerHost, autoPerHost, ...(memoryLlm ? { memoryLlm } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
   const run = (sub) => {
@@ -402,7 +426,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   };
   const status = run('status');
   const doctor = run('doctor');
-  return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp }), ...extra };
+  return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady }), ...extra };
 }
 
 // ---------- CLI 入口 ----------

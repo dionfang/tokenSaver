@@ -1,6 +1,6 @@
 # TokenSaver
 客户端下载 
-[TokenSaver-Setup-1.0.7.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v3.0.0/TokenSaver-Setup-1.0.7.exe)
+[TokenSaver-Setup-1.0.8.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v3.0.1/TokenSaver-Setup-1.0.8.exe)
 
 ![6fef6c29bd276909955f0554c53376b.png](https://raw.gitcode.com/user-images/assets/11189521/a7a5a091-4e8e-41dc-aa34-1b01e1c23e52/6fef6c29bd276909955f0554c53376b.png '6fef6c29bd276909955f0554c53376b.png')
 ## 中文项目简介
