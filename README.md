@@ -22,47 +22,19 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。�
 - **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
   - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor 与 TRAE 不满足:TRAE 的模型清单在服务端(本地取不到,无法按难度换模型),Cursor 不提供自定义模型清单。内置模型一律不参与路由。
 
-**TRAE 运行环境要求**:TRAE 的 hooks 默认禁用,装完功能不生效。开启:TRAE 设置 → Hooks → 启用「用户级 Hooks」;要用项目级钩子,再在对应项目设置里启用「项目级 Hooks」。开启后无需重装,下一次会话起生效。排查:`node hooksStatus.mjs` 或托盘工具接入灯;「已注册但没生效」多半是 hooks 没开。
-
-**ZCode 数据存储路径迁移**:改过 ZCode 数据存储路径的,要在 `data/code-index.config.json` 配根级字段 `v2Dir` 填迁移后的路径(示例:`"v2Dir": "D:/hello/.zcode/v2"`),保存后重启 ZCode,再点托盘「修复」或重跑 `node init.mjs`。
-
-**模块一:省耗记账(Token Ledger)**——为代码库建语义检索索引,Agent 定位代码只读需要的区间;过长的整文件读取会被守卫改写为语义最相关区间,选不出才拒绝;每轮节约按 token 精确入账,会话状态句实时展示今日与累计。
-
-**模块二:动态模型路由(AutoTier)**——本地代理即自定义模型端点,客户端多出一个虚拟模型档位 `auto`;选中它的会话由代理按 prompt 难度四档定档(R1-R4,以 R3=1x 为基准),贵模型只在必要时使用;自进化闭环持续降本。**仅 ZCode 与 Qoder 支持,且只对以自定义模型接入的供应商生效——供应商清单允许混合协议(Anthropic Messages / OpenAI Chat Completions / OpenAI Responses),但连续 `auto` 激活段只同协议透传;显式模型请求保留跨协议桥接能力**。
-
-**模块三:跨会话记忆(Memorix)**——内置记忆层让 Agent 跨会话、跨工具记住项目知识:会话开始默认 full 档直接注入整份记忆简报(所有项目生效,确保跨会话记忆到场),续接/压缩恢复时用户输入再注前情;工具调用/会话结束自动捕获沉淀(只读/检索类噪声前置过滤不落库);嵌入复用本仓模型零新增下载,切换运行模式自动同步记忆嵌入配置;记忆数据存本机 SQLite 归用户所有,卸载不删。**ZCode / Qoder / Cursor / TRAE 四端 MCP 接入**。注入是否真到达模型可用 `node tools/checkCursorMemorix.mjs` 读 Cursor 钩子日志分三层(接线/执行/产出)判定,不靠询问模型。
-
-适合在本地代码库上用 Agent 开发。默认推荐**桌面客户端(托盘守护程序)**安装,无需命令行;纯命令行只是不装守护程序时的备选。一个 TokenSaver 可以用 `--roots` 索引多个目录。代码、分块和向量写在本机 `data/`,不进入 git。
-
-配置分两层:模型部署参数改 `code-index/config.mjs`;项目配置在 `data/code-index.config.json`(init 自动生成,含 `modelRouting` 路由段)。字段说明见下文「配置」与 [`部署使用说明.txt`](code-index/部署使用说明.txt)。
-![微信图片_20261105220119.png](https://raw.gitcode.com/user-images/assets/11189521/7fabff6c-6f9b-44a9-943b-fbc69d24b447/微信图片_20261105220119.png '微信图片_20261105220119.png')
-### 工作方式
-
-#### 省耗记账(要点)
-
-- 混合检索:词法 + 向量;需要更准再加 `--rerank`;嵌入拉起失败自动降为纯词法。嵌入默认 local,可选 `--model-in ollama`。
-- 读取守卫:过长的整文件 Read 自动改写为语义区间,选不出才拒绝并给出替代方案;同一目标 5 分钟内重试一次放行。只对文本类型文件拦截与记账,图片/二进制直接放行。
-- 索引保鲜:git 仓库按提交判断过期;非 git 目录默认 24 小时重建。
-- 入账:节约量精确计数,状态句实时展示今日/累计。
-- 模型清理:切换模型后开会话自动卸掉本工具拉起的驻留模型(自己 pull 的不碰);宿主关闭后统一卸载。手动清:`node cleanup.mjs --all`。
-
-#### 动态模型路由(要点)
-
-- 会话选 `auto` 虚拟模型即启用;每轮按难度定档 R1-R4,贵模型只在必要时用;续接轮沿用当前档不反复换档。
-- 费率以 R3=1x 为基准(R1≈0.05x / R2≈0.5x / R4≈3.6x),长期实测综合费率 ≈0.15x。
-- 上游限流/配额尽自动换下一家模型;auto 激活段内协议保持一致。
-- 生效条件与配置字段见「配置」的 modelRouting 段。
-
-#### 跨工具会话记忆(要点)
-
-- 内置 Memorix 记忆层:四端 MCP 接入,编辑器内即用记忆工具;会话开始默认注入整份记忆简报(所有项目;改 `~/.memorix/config.toml` 的 inject 或项目根 memorix.toml 可换档位),续接/压缩恢复时再注前情;工具调用/会话结束自动沉淀新记忆,跨会话、跨工具共享。
-- 嵌入复用本仓模型,零新增下载;切换运行模式自动同步,无需手动重启。
-- 数据归用户:`~/.memorix/`(SQLite);卸载工具只摘钩子/MCP/配置,数据保留可手动删。历史知识可用 `node tools/memorix-import-docs.mjs` 一次性导入(幂等可重跑)。
-
 ### 环境
 
 - Node.js ≥ 18,以及 git。
-- local(推荐):模型约 1.5GB 缓存在 `code-index/hf-cache`,缺失时首次使用自动下载;复制部署时请整目录带走。纯 CPU 运行无显卡要求,三模型常驻内存约 2-3GB,慢机也不占满核。
+- local(推荐):模型约 1.5GB 缓存在 `code-index/hf-cache`,缺失时首次使用自动下载。纯 CPU 运行无显卡要求,三模型常驻内存约 2-3GB,慢机也不占满核。
+  注意事项:需安装 **VC++ 2015-2022 Redistributable(x64)**(≥14.44),运行库过旧会导致 onnxruntime-node 原生初始化静默崩溃。
+  local 模式三模型(Transformers.js 按标识自动下载,无需手动拉取):
+
+```text
+Xenova/jina-embeddings-v2-base-zh      (嵌入)
+Xenova/bge-reranker-base               (精排)
+strands-decider-2B-hobson-v19:q4f16    (决策)
+```
+
 - ollama:本机先安装并自行启动 Ollama,再手工 pull。Ollama 模型不随目录复制。
   显存需求:总显存 ≥6GB 走 GPU(三模型常驻约 4.5GB);不足或无独立显卡自动改用 CPU——功能不变,嵌入明显变慢。
   版本推荐:**Ollama 0.40.15**(其他版本嵌入吞吐可能明显退化,升级前先复测)。
@@ -75,6 +47,40 @@ ollama pull tev1:0.8b
 ```
 
 模型名若在 `code-index/config.mjs` 里改过,pull 改为改后的名字。
+
+**TRAE 运行环境要求**:TRAE 的 hooks 默认禁用,需在 设置 → Hooks 里手动开启后才生效。
+
+**ZCode 数据存储路径迁移**:改过 ZCode 数据存储路径的,在 `data/code-index.config.json` 配根级字段 `v2Dir` 指向新路径即可。
+
+适合在本地代码库上用 Agent 开发。默认推荐**桌面客户端(托盘守护程序)**安装,无需命令行;纯命令行只是不装守护程序时的备选。一个 TokenSaver 可以用 `--roots` 索引多个目录。代码、分块和向量写在本机 `data/`,不进入 git。
+
+配置分两层:模型部署参数改 `code-index/config.mjs`;项目配置在 `data/code-index.config.json`(init 自动生成,含 `modelRouting` 路由段)。字段说明见下文「配置」与 [`部署使用说明.txt`](code-index/部署使用说明.txt)。
+![微信图片_20261105220119.png](https://raw.gitcode.com/user-images/assets/11189521/7fabff6c-6f9b-44a9-943b-fbc69d24b447/微信图片_20261105220119.png '微信图片_20261105220119.png')
+### 工作方式
+
+#### 省耗记账(要点)
+
+- 为代码库建语义检索索引,Agent 定位代码只读需要的区间;过长的整文件读取会被守卫改写为语义最相关区间,选不出才拒绝。
+- 混合检索:词法 + 向量;需要更准再加 `--rerank`;嵌入拉起失败自动降为纯词法。嵌入默认 local,可选 `--model-in ollama`。
+- 读取守卫:同一目标 5 分钟内重试一次放行。只对文本类型文件拦截与记账,图片/二进制直接放行。
+- 索引保鲜:git 仓库按提交判断过期;非 git 目录默认 24 小时重建。
+- 入账:节约量精确计数,状态句实时展示今日/累计。
+- 模型清理:切换模型后开会话自动卸掉本工具拉起的驻留模型(自己 pull 的不碰);宿主关闭后统一卸载。手动清:`node cleanup.mjs --all`。
+
+#### 动态模型路由(要点)
+
+- 会话选 `auto` 虚拟模型即启用;本地代理按 prompt 难度每轮定档 R1-R4,贵模型只在必要时用;续接轮沿用当前档不反复换档。
+- 仅 ZCode 与 Qoder 支持,且只对以自定义模型接入的供应商生效;内置模型不参与路由。
+- 费率以 R3=1x 为基准(R1≈0.05x / R2≈0.5x / R4≈3.6x),长期实测综合费率 ≈0.15x。
+- 上游限流/配额尽自动换下一家模型;auto 激活段内协议保持一致。
+- 生效条件与配置字段见「配置」的 modelRouting 段。
+
+#### 跨工具会话记忆(要点)
+
+- 内置 Memorix 记忆层让 Agent 跨会话、跨工具记住项目知识:四端 MCP 接入,编辑器内即用记忆工具。
+- 会话开始默认注入整份记忆简报(所有项目),续接/压缩恢复时再注前情;工具调用/会话结束自动沉淀新记忆。
+- 嵌入复用本仓模型,零新增下载;切换运行模式自动同步,无需手动重启。
+- 记忆数据存本机 SQLite 归用户所有,卸载不删。
 
 ### 使用
 
@@ -89,8 +95,6 @@ ollama pull tev1:0.8b
 之后由托盘守护程序负责日常运行:四组状态灯 + 面板反映索引与三个本地模型状态;「更新」按钮下载最新公共决策包并上传本地决策包(本地不存在时静默跳过);工具接入状态的「修复」按宿主独立执行,只修该端钩子与 Memorix MCP,并主动同步上游快照让 auto 灯及时点亮;应用升级走托盘菜单「检查应用更新」(差量下载 + sha512 完整性门)。全程无需命令行。
 
 两类数据落点:①向量索引数据(分块/向量/配置/记账账本)在 `%LOCALAPPDATA%\TokenSaver\data`;②模型文件在 `%USERPROFILE%\.tokensaver\hf-cache`(cpu 模式的三权重,由安装器/向导下载),gpu 模式的模型由 Ollama 自管(默认 `%USERPROFILE%\.ollama\models`)。
-
-![default.jpg](https://raw.gitcode.com/user-images/assets/11189521/99072fb5-0580-4656-a221-c58602df62ec/default.jpg 'default.jpg')
 
 #### 纯命令行工具(不安装托管守护程序)
 
@@ -108,26 +112,10 @@ node search.mjs 关键词 --k 5
 
 以后在 `data/code-index.config.json` 的 `roots` 里改路径,再跑一次不带参数的 `node init.mjs`,即可把新目录编进索引,并给那些 git 仓挂钩子。
 
-#### 复制到目标项目
-
-复制 `code-index/` 这一个目录到项目任意位置,建议 `scripts/code-index`。必须带上 `hf-cache`;不要带 `node_modules` 与 `data/`。
-
-数据写在与该目录平级的 `data/`(若 `code-index` 本身是 git 根则写在其下的 `data/`)。
-
-> **数据落点只由目录布局决定,不接受环境变量改写**(2026-12-03 起)。`CODE_INDEX_DATA_DIR` 在任何形态下都不再生效——它原是 npm 渠道的覆盖口(npm 发布已废弃),残留的副作用是安装器/旧版写入后钩子继承它、把索引建到别处(实测 ProgramData 分裂,面板恒显「代码块清单未建立」)。测试/CI 若需临时数据目录,必须同时设 `CODE_INDEX_DATA_DIR=<目录>` **和** `CODE_INDEX_SANDBOX=1`,双键齐备才生效;生产环境无法用一句 `setx` 搬走数据。
-
-```bash
-cd 目标项目/scripts/code-index
-node init.mjs
-node status.mjs
-```
-
-只复制了 `code-index/` 时,同目录的 [`部署使用说明.txt`](code-index/部署使用说明.txt) 是同一份说明。
-
 ### 初始化参数
 
 ```bash
-node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--hooks all|cursor|zcode|qoder] [--routing-on]
+node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model r2=模型|品牌] [--ollama-tune] [--interactive]
 ```
 
 `--roots`:逗号分隔的扫描目录,写入 `data/code-index.config.json`。正斜杠、反斜杠都可以。
@@ -142,7 +130,17 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--model-in`:`ollama` 或 `local`,写入 `modelIn`,不改模型名。新建配置时不传则为 `local`,已有配置不传则保持原路径。
 
+`--auto-protocol`:`anthropic` | `openai` | `openai-responses`,auto 档入站协议,默认 `anthropic`。
+
 `--routing-on`:显式开启路由记账闭环(写入 `modelRouting.enabled=true`)。已有配置人工改的 false 原样保留。
+
+`--memorix-llm-*`:配置 memorix 记忆蒸馏的独立 LLM(provider/model/base-url/api-key 四参成组,只支持独立 API;换模型名重跑即可更新,不传 api-key 则沿用已存的 key)。
+
+`--primary-model`:`r1=...|r2=...|r3=...|r4=...` 按档设置主力模型(可重复,按档合并;传 `r2=` 空值清该档)。
+
+`--ollama-tune`:只写用户级 `OLLAMA_MAX_LOADED_MODELS=5` 后退出,不做其余部署。
+
+`--interactive`:命令行问答式配置。等号写法(如 `--model-in=local`)也认。
 
 ### 配置
 
@@ -222,47 +220,19 @@ TokenSaver is a local agent productivity tool with three core feature modules.
 - **✗ not supported**: the capability does not hold on that tool, its status lamp stays grey, and nothing is auto-injected.
   - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor and TRAE do not qualify: TRAE's model list lives on the server (not readable locally, so it cannot switch models by difficulty), and Cursor exposes no custom-model list. Built-in models never take part in routing.
 
-**TRAE runtime requirement**: TRAE ships with hooks disabled by default — nothing works until you enable them: Settings → Hooks → enable user-level Hooks; for project-level hooks, also enable "project Hooks" in that project's settings. No reinstall needed; hooks fire from the next session. To check: `node hooksStatus.mjs` or the tray's tool-access lamp; "registered but not working" usually means hooks are still off.
-
-**ZCode data-storage relocation**: if you changed ZCode's data-storage path, set the root-level `v2Dir` field in `data/code-index.config.json` to the relocated path (e.g. `"v2Dir": "D:/hello/.zcode/v2"`), restart ZCode, then run the tray's "repair" or re-run `node init.mjs`.
-
-**Module 1: Token Ledger (省耗记账)** — builds a semantic search index over the codebase so the agent reads only the spans it needs; over-long full-file reads are rewritten to the closest semantic range, denied only when nothing fits; every turn's savings are accounted in tokens and shown live in the session status line.
-
-**Module 2: Dynamic Model Routing (AutoTier)** — the local proxy doubles as a custom-model endpoint and the client gains a virtual model tier `auto`; sessions that select it are dispatched across four difficulty tiers (R1-R4, with R3 = 1x as base), so expensive models run only when needed; a self-evolution loop keeps reducing cost. **ZCode and Qoder only, and only for providers wired in as custom models — the provider inventory may mix protocols (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses), but a continuous `auto` activation segment is same-protocol pass-through only; explicit-model requests retain cross-protocol bridging.**
-
-**Module 3: Cross-session Memory (Memorix)** — a built-in memory layer lets the agent remember project knowledge across sessions and across tools: session start defaults to the full injection tier, pushing a complete memory brief into context for every project so cross-session memory actually lands; continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new memories (read-only / search noise is pre-filtered and never stored); embedding reuses this repo's models with zero extra downloads and syncs automatically on mode switches; memory data lives in local SQLite owned by the user and survives uninstall. **MCP wiring on all four clients: ZCode, Qoder, Cursor and TRAE.** Whether an injection actually reaches the model can be verified with `node tools/checkCursorMemorix.mjs`, which reads Cursor's own hook log and judges it in three layers (wiring / execution / payload) instead of asking the model.
-
-Built for agent-based development on local repositories. The **desktop client (tray guardian)** is the recommended install — no command line needed; the pure CLI is the fallback for when you prefer not to install the guardian. One TokenSaver can index several directories with `--roots`. Chunks and vectors stay in a local `data/` directory and are not committed to git.
-
-Configuration has two layers: model deployment parameters in `code-index/config.mjs`; project settings in `data/code-index.config.json` (scaffolded by init, including the `modelRouting` section). See "Configuration" below and `部署使用说明.txt` for the full field reference.
-
-### How it works
-
-#### Token Ledger (key points)
-
-- Hybrid search: lexical + vector; add `--rerank` for tighter ranking; falls back to lexical-only if the embedding model fails to start. Embedding defaults to local, optionally `--model-in ollama`.
-- Read guard: over-long full-file reads are rewritten to a semantic range, denied only when no range fits, with alternatives offered; one retry of the same target within five minutes is allowed. Only text-type files are intercepted and accounted; images/binaries pass through.
-- Index freshness: git repositories go stale by commits; non-git directories rebuild every 24 hours by default.
-- Accounting: savings are counted precisely; the status line shows today/cumulative live.
-- Model cleanup: starting a session after a model switch unloads the leftovers this tool pulled up (models you pulled yourself are never touched); after the host closes, everything is unloaded. Manual cleanup: `node cleanup.mjs --all`.
-
-#### Dynamic model routing (key points)
-
-- Selecting the `auto` virtual model enables it; each turn is tiered R1-R4 so expensive models run only when needed; continuation turns keep the current tier instead of switching back and forth.
-- Rates use R3 = 1x as base (R1≈0.05x / R2≈0.5x / R4≈3.6x), with the long-run blended rate measured at ≈0.15x.
-- Upstream rate limits / exhausted quotas slide to the next model automatically; the protocol stays consistent within an auto activation segment.
-- Scope and config keys: see the `modelRouting` subsection under "Configuration" below.
-
-#### Cross-tool session memory (key points)
-
-- Built-in Memorix memory layer: MCP wiring on ZCode/Qoder/Cursor/TRAE puts memory tools inside the editor; session start defaults to injecting the complete memory brief for every project (switch tiers via `inject` in `~/.memorix/config.toml` or a project-root `memorix.toml`); continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new memories — shared across sessions and tools.
-- Embedding reuses this repo's models, zero extra downloads, syncing automatically on mode switches — no manual restart needed.
-- Data belongs to the user: `~/.memorix/` (SQLite); uninstalling the tool only removes hooks/MCP/config and keeps the data. Historical knowledge can be imported once via `node tools/memorix-import-docs.mjs` (idempotent re-runs).
-
 ### Requirements
 
 - Node.js ≥ 18, and git.
-- local (recommended): models (~1.5GB) cached in `code-index/hf-cache`, auto-downloaded on first use; take the whole directory when copy-deploying. CPU-only, no GPU required; the three resident models take about 2-3GB of RAM.
+- local (recommended): models (~1.5GB) cached in `code-index/hf-cache`, auto-downloaded on first use. CPU-only, no GPU required; the three resident models take about 2-3GB of RAM.
+  Note: install the **VC++ 2015-2022 Redistributable (x64)** (≥14.44); an outdated runtime causes onnxruntime-node native initialization to crash silently.
+  The three local-mode models (auto-downloaded by Transformers.js by identifier, no manual pull needed):
+
+```text
+Xenova/jina-embeddings-v2-base-zh      (embedding)
+Xenova/bge-reranker-base               (reranker)
+strands-decider-2B-hobson-v19:q4f16    (decision)
+```
+
 - ollama: install and start Ollama yourself, then pull the models by hand. Ollama weights are not copied with the directory.
   VRAM: total VRAM ≥ 6GB runs on GPU (~4.5GB resident); below that or without a discrete GPU it falls back to CPU — everything still works, embedding is noticeably slower.
   Version pin: **Ollama 0.40.15** (other versions may regress embedding throughput markedly; re-benchmark before upgrading).
@@ -275,6 +245,40 @@ ollama pull tev1:0.8b
 ```
 
 If the model names were changed in `code-index/config.mjs`, pull those names instead.
+
+**TRAE runtime requirement**: TRAE ships with hooks disabled by default — enable them manually under Settings → Hooks before anything takes effect.
+
+**ZCode data-storage relocation**: if you changed ZCode's data-storage path, set the root-level `v2Dir` field in `data/code-index.config.json` to the new path.
+
+Built for agent-based development on local repositories. The **desktop client (tray guardian)** is the recommended install — no command line needed; the pure CLI is the fallback for when you prefer not to install the guardian. One TokenSaver can index several directories with `--roots`. Chunks and vectors stay in a local `data/` directory and are not committed to git.
+
+Configuration has two layers: model deployment parameters in `code-index/config.mjs`; project settings in `data/code-index.config.json` (scaffolded by init, including the `modelRouting` section). See "Configuration" below and `部署使用说明.txt` for the full field reference.
+
+### How it works
+
+#### Token Ledger (key points)
+
+- Builds a semantic search index over the codebase so the agent reads only the spans it needs; over-long full-file reads are rewritten to the closest semantic range, denied only when nothing fits.
+- Hybrid search: lexical + vector; add `--rerank` for tighter ranking; falls back to lexical-only if the embedding model fails to start. Embedding defaults to local, optionally `--model-in ollama`.
+- Read guard: one retry of the same target within five minutes is allowed. Only text-type files are intercepted and accounted; images/binaries pass through.
+- Index freshness: git repositories go stale by commits; non-git directories rebuild every 24 hours by default.
+- Accounting: savings are counted precisely; the status line shows today/cumulative live.
+- Model cleanup: starting a session after a model switch unloads the leftovers this tool pulled up (models you pulled yourself are never touched); after the host closes, everything is unloaded. Manual cleanup: `node cleanup.mjs --all`.
+
+#### Dynamic model routing (key points)
+
+- Selecting the `auto` virtual model enables it; the local proxy tiers each turn R1-R4 by prompt difficulty so expensive models run only when needed; continuation turns keep the current tier instead of switching back and forth.
+- ZCode and Qoder only, and only for providers wired in as custom models; built-in models never take part in routing.
+- Rates use R3 = 1x as base (R1≈0.05x / R2≈0.5x / R4≈3.6x), with the long-run blended rate measured at ≈0.15x.
+- Upstream rate limits / exhausted quotas slide to the next model automatically; the protocol stays consistent within an auto activation segment.
+- Scope and config keys: see the `modelRouting` subsection under "Configuration" below.
+
+#### Cross-tool session memory (key points)
+
+- The built-in Memorix memory layer lets the agent remember project knowledge across sessions and across tools: MCP wiring on ZCode/Qoder/Cursor/TRAE puts memory tools inside the editor.
+- Session start defaults to injecting the complete memory brief for every project; continuation / post-compaction prompts inject prior-work context on demand; tool calls / session end auto-capture new memories.
+- Embedding reuses this repo's models, zero extra downloads, syncing automatically on mode switches — no manual restart needed.
+- Memory data lives in local SQLite owned by the user and survives uninstall.
 
 ### Usage
 
@@ -289,8 +293,6 @@ First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment se
 Afterwards the tray guardian handles day-to-day operation: four status lamps + panel reflect the index and the three local models; the "update" button downloads the latest public decision pack and uploads the local one (silently skipped when the local pack is absent); "repair" in tool-access status runs per host, fixing only that host's hooks and Memorix MCP registration and actively refreshing the upstream snapshot so the auto lamp can turn green promptly; app upgrades go through the tray menu "check for app updates" (differential download + sha512 integrity gate). No command line needed.
 
 Two kinds of data live in fixed locations: (1) vector-index data (chunks / vectors / config / ledgers) in `%LOCALAPPDATA%\TokenSaver\data`; (2) model files in `%USERPROFILE%\.tokensaver\hf-cache` (the three CPU-mode weights, downloaded by the installer/wizard), while gpu-mode models are managed by Ollama itself (default `%USERPROFILE%\.ollama\models`).
-
-![default.jpg](https://raw.gitcode.com/user-images/assets/11189521/99072fb5-0580-4656-a221-c58602df62ec/default.jpg 'default.jpg')
 
 #### Pure CLI (no guardian install)
 
@@ -308,26 +310,10 @@ node search.mjs keywords --k 5
 
 Later, edit `roots` in `data/code-index.config.json` and run `node init.mjs` with no arguments. New directories are indexed, and hooks are attached to those git repositories.
 
-#### Copy into a target project
-
-Copy the `code-index/` directory into the project anywhere; `scripts/code-index` is the suggested path. You must include `hf-cache`; do not include `node_modules` or `data/`.
-
-Data is written to a `data/` directory beside it (or inside it when `code-index` is itself the git root).
-
-> **The data location is decided purely by directory layout; no environment variable can move it** (since 2026-12-03). `CODE_INDEX_DATA_DIR` no longer takes effect in any layout — it was the npm channel's override hook (npm publishing is retired), and its leftover effect was that an installer/older version wrote it, hooks inherited it and built the index elsewhere (observed ProgramData split, panel stuck at "code chunk list not built"). Tests/CI that need a temporary data dir must set **both** `CODE_INDEX_DATA_DIR=<dir>` **and** `CODE_INDEX_SANDBOX=1`; only the pair takes effect, so a stray `setx` in production cannot relocate data. The desktop installer also no longer writes this variable.
-
-```bash
-cd target-project/scripts/code-index
-node init.mjs
-node status.mjs
-```
-
-If you copied only `code-index/`, [`部署使用说明.txt`](code-index/部署使用说明.txt) in that same directory is the same guide.
-
 ### init options
 
 ```bash
-node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--hooks all|cursor|zcode|qoder] [--routing-on]
+node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model r2=model|brand] [--ollama-tune] [--interactive]
 ```
 
 `--roots`: comma-separated directories to scan, written to `data/code-index.config.json`. Forward slashes and backslashes both work.
@@ -342,7 +328,17 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--model-in`: `ollama` or `local`. It writes `modelIn` and does not change model names. Omitted on a new config, the path is `local`; omitted when a config already exists, the current path is kept.
 
+`--auto-protocol`: `anthropic` | `openai` | `openai-responses`, the inbound protocol of the `auto` tier; default `anthropic`.
+
 `--routing-on`: explicitly enable the routing-accounting loop (writes `modelRouting.enabled=true`). A manual `false` in an existing config is preserved.
+
+`--memorix-llm-*`: configure the LLM for Memorix memory distillation (provider/model/base-url/api-key as a group of four, standalone API only; re-run with a new model name to update, api-key omitted keeps the stored key).
+
+`--primary-model`: `r1=...|r2=...|r3=...|r4=...` sets the primary model per tier (repeatable, merged per tier; an empty value like `r2=` clears that tier).
+
+`--ollama-tune`: only writes user-level `OLLAMA_MAX_LOADED_MODELS=5`, then exits without any other deployment steps.
+
+`--interactive`: command-line Q&A style setup. The equals form (e.g. `--model-in=local`) also works.
 
 ### Configuration
 
