@@ -2053,26 +2053,18 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
     if (Array.isArray(events[key])) events[key] = dropHookGroups(events[key], isOurZcodeHook);
   }
   const push = (name, group) => { events[name] = [...(Array.isArray(events[name]) ? events[name] : []), group]; };
-  const readNudge = path.join(here, 'read-nudge.mjs');
-  push('SessionStart', { matcher: 'startup|resume', hooks: [zcodeProcess(path.join(here, 'session-start.mjs'), 420000, '会话启动合并入口:上游快照保鲜+索引保鲜/预热/状态句(闪窗方案 A+C\':零闪)', [], relay)] });
-  push('PostToolUse', { matcher: 'Bash', hooks: [zcodeProcess(path.join(here, 'commit-refresh.mjs'), 10000, '提交后索引保鲜', [], relay)] });
-  push('PostToolUse', { matcher: '^Read$|^Bash$', hooks: [zcodeProcess(readNudge, 10000, '连续读导航+工具结果记账', [], relay)] });
-  push('PostToolUseFailure', { matcher: '^Read$|^Bash$', hooks: [zcodeProcess(readNudge, 10000, '读取失败导航', [], relay)] });
-  push('UserPromptSubmit', { hooks: [
-    zcodeProcess(path.join(here, 'snapshot-refresh.mjs'), 10000, '上游快照保鲜(mtime 快路径)', [], relay),
-    zcodeProcess(path.join(here, 'prompt-guard.mjs'), 10000, '模型变更检测+语义预取', ['--host', 'zcode'], relay),
-  ] });
-  push('PreToolUse', { matcher: '^Read$|^Bash$|^Grep$', hooks: [zcodeProcess(path.join(here, 'read-guard.mjs'), 10000, '超限 Read 改写为语义区间,选不出再拒绝;Grep 补 head_limit', [], relay)] });
-  push('Stop', { hooks: [zcodeProcess(path.join(here, 'turn-close.mjs'), 15000, '回合末结算+真实模型按回合落账', ['--host', 'zcode'], relay)] });
-  // 路A(2026-11-25):Memorix 记忆钩子追加挂载(与现有钩子并列,不覆盖)——session_start/user_prompt 注入记忆,
-  // post_edit/post_command/session_end 自动捕获。memorix 未装时转发器 fail-open {} 不阻断。--agent claude(ZCode stdin 兼容)。
-  const mxHook = path.join(here, 'memorix-hook.mjs');
-  // SessionStart 预算 15s(2026-11-26,与 memorix-hook.mjs MEMORIX_SESSION_START_TIMEOUT_MS 单源同步):
-  // inject=full 时同步构建整份简报(冷启动 ~2s+简报数秒),8s 不够;其余事件维持 8s。
-  push('SessionStart', { matcher: 'startup|resume', hooks: [zcodeProcess(mxHook, 15000, 'Memorix 记忆注入(会话开始)', ['--agent', 'claude', '--event', 'SessionStart', '--host', 'zcode'], relay)] });
-  push('UserPromptSubmit', { hooks: [zcodeProcess(mxHook, 15000, 'Memorix 记忆注入(用户输入)', ['--agent', 'claude', '--event', 'UserPromptSubmit', '--host', 'zcode'], relay)] });
-  push('PostToolUse', { hooks: [zcodeProcess(mxHook, 8000, 'Memorix 记忆捕获(工具调用)', ['--agent', 'claude', '--event', 'PostToolUse', '--host', 'zcode'], relay)] });
-  push('Stop', { hooks: [zcodeProcess(mxHook, 8000, 'Memorix 记忆捕获(会话结束)', ['--agent', 'claude', '--event', 'Stop', '--host', 'zcode'], relay)] });
+  // 阶段二(2026-12-04):钩子计划数据迁 hosts/zcode.mjs(zcodeSpec.hookPlan),本函数退化为
+  // config 读写壳+计划消费引擎。连续同事件且同 groupKey 的计划项聚合为一组(组内钩序=计划序),
+  // 无 groupKey 的项各成一组——还原原「UserPromptSubmit 一组双钩子」的产物形态,产物零 diff。
+  let grouped = [];
+  for (const g of zcodeSpec.hookPlan({ moduleDir: here })) {
+    const last = grouped[grouped.length - 1];
+    if (g.groupKey && last && last.event === g.event && last.groupKey === g.groupKey) last.procs.push(zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs, relay));
+    else grouped.push({ event: g.event, groupKey: g.groupKey || null, matcher: g.matcher, procs: [zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs, relay)] });
+  }
+  for (const g of grouped) {
+    push(g.event, g.matcher ? { matcher: g.matcher, hooks: g.procs } : { hooks: g.procs });
+  }
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
   ok(`[user] ZCode 用户级钩子已写入 ${cfgPath}(绝对路径直指本模块)`);
@@ -2081,22 +2073,20 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
 // 虚拟供应商清单逻辑已抽到 virtualProvider.mjs(与 snapshot-refresh 的自动同步共用同一实现)
 import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry, normalizeAutoProtocol } from './virtualProvider.mjs';
 export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry };
+// HostSpec 注册表(阶段二,2026-12-04):四端钩子计划/转发器清单/最小钩子数的真源迁 hosts/,
+// init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
+import { HOSTS } from './hosts/index.mjs';
+const zcodeSpec = HOSTS.zcode;
 
 /** 用户级转发器文件名单一来源(2026-11-10 纪律段第 10 条):uninit 的清理清单与 deploySync 的
  *  hooks 同步门禁都从这里取,禁止在 uninit 手抄。增删/改名 rewrite*UserHooks 里的转发器时,
  *  先来这里登记再写安装——漏登记会被 deploySync 拦下(安装⊆登记、卸载≡登记)。
- *  CURRENT=现装文件名;LEGACY=历史版本装过、卸载/清理仍要扫的文件名。 */
+ *  CURRENT=现装文件名;LEGACY=历史版本装过、卸载/清理仍要扫的文件名。
+ *  阶段二(2026-12-04):登记数据迁各宿主 HostSpec.forwarders(hosts/*.mjs),本导出从 HostSpec 派生,
+ *  形状/键序与原表一致,uninit/deploySync/hooksStatus 零改动消费。zcode/trae 无转发器(空表)。 */
 export const USER_FORWARDER_FILES = {
-  cursor: {
-    current: ['warm-code-index.mjs', 'prompt-guard.mjs', 'read-guard.mjs', 'read-nudge.mjs', 'commit-refresh.mjs', 'agent-usage.mjs',
-      'memorix-hook-cursor.mjs', 'cursor-turn-close.mjs', 'cursor-compact.mjs'],
-    legacy: ['output-savings.mjs', 'memorix-hook-sessionStart.mjs', 'memorix-hook-beforeSubmitPrompt.mjs', 'memorix-hook-afterFileEdit.mjs', 'memorix-hook-beforeShellExecution.mjs', 'memorix-hook-stop.mjs'],
-  },
-  qoder: {
-    current: ['session-start.mjs', 'snapshot-refresh.mjs', 'prompt-guard.mjs', 'commit-refresh.mjs', 'read-guard.mjs', 'read-nudge.mjs', 'agent-usage-scan.mjs', 'turn-close.mjs',
-      'memorix-hook-SessionStart.mjs', 'memorix-hook-UserPromptSubmit.mjs', 'memorix-hook-PostToolUse.mjs', 'memorix-hook-Stop.mjs'],
-    legacy: ['output-savings.mjs'],
-  },
+  cursor: HOSTS.cursor.forwarders,
+  qoder: HOSTS.qoder.forwarders,
 };
 
 /**
@@ -2104,17 +2094,29 @@ export const USER_FORWARDER_FILES = {
  * sessionStart/beforeSubmitPrompt 保留转发器(stdout 契约)。preToolUse 的 Read 与 Grep、postToolUse 的提交保鲜各用字面 matcher。
  */
 export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
+  // 阶段二(2026-12-04):钩子计划迁 hosts/cursor.mjs(HostSpec.hookPlan+failureNudge);本函数保留:
+  // ①转发器文件生成(源生成函数族 cursor*Source 不动,由计划 fwdGen 分派)
+  // ②hooks.json 读写壳 ③写入引擎。写入产物与收编前逐字节一致(验收=重跑后 hooks.json 零 diff)。
+  const cursorSpec = HOSTS.cursor;
+  const plan = cursorSpec.hookPlan({ hooksDir: null });
+  const fwdGen = {
+    'warm-code-index.mjs': cursorForwarderSource,
+    'prompt-guard.mjs': cursorPromptGuardSource,
+    'read-guard.mjs': cursorReadGuardSource,
+    'read-nudge.mjs': cursorReadNudgeSource,
+    'commit-refresh.mjs': cursorCommitRefreshSource,
+    'agent-usage.mjs': cursorAgentUsageSource,
+    'memorix-hook-cursor.mjs': cursorMemorixHookSource,
+    'cursor-turn-close.mjs': cursorTurnCloseSource,
+    'cursor-compact.mjs': cursorCompactSource,
+  };
   const hooksDir = path.join(home, '.cursor', 'hooks');
   fs.mkdirSync(hooksDir, { recursive: true });
-  fs.writeFileSync(path.join(hooksDir, 'warm-code-index.mjs'), cursorForwarderSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'prompt-guard.mjs'), cursorPromptGuardSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'read-guard.mjs'), cursorReadGuardSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'read-nudge.mjs'), cursorReadNudgeSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'commit-refresh.mjs'), cursorCommitRefreshSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'agent-usage.mjs'), cursorAgentUsageSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'memorix-hook-cursor.mjs'), cursorMemorixHookSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'cursor-turn-close.mjs'), cursorTurnCloseSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'cursor-compact.mjs'), cursorCompactSource(hooksDir));
+  for (const f of cursorSpec.forwarders.current) {
+    const gen = fwdGen[f];
+    if (!gen) throw new Error(`cursor HostSpec 转发器缺源生成函数: ${f}`);
+    fs.writeFileSync(path.join(hooksDir, f), gen(hooksDir));
+  }
   for (const old of USER_FORWARDER_FILES.cursor.legacy) {
     try { fs.rmSync(path.join(hooksDir, old), { force: true }); } catch { /* 旧转发器 */ }
   }
@@ -2137,33 +2139,35 @@ export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
     if (!cfg.hooks[key].length) delete cfg.hooks[key];
   }
   const win = p => p.split(path.sep).join('/');
-  const ours = { command: `node ${win(path.join(hooksDir, 'warm-code-index.mjs'))}`, timeout: 600 };
-  const guardHook = { command: `node ${win(path.join(hooksDir, 'prompt-guard.mjs'))}`, timeout: 10 };
-  // matcher 只认字面工具名。^Read$ 这类正则会被判「全部工具不支持」并整组跳过,所以 Grep/Bash 各写一条,不并进 Read。
-  // 转发器同进程读 stdin(Windows 直呼子进程接不到管道)
-  const guardCmd = `node ${win(path.join(hooksDir, 'read-guard.mjs'))}`;
-  const readHook = { command: guardCmd, matcher: 'Read', timeout: 10 };
-  const grepHook = { command: guardCmd, matcher: 'Grep', timeout: 10 };
-  const shellHook = { command: guardCmd, timeout: 10 };
-  // Bash 在 Cursor 的工具名是 Shell(transformToolMapper: Bash→Shell),matcher 写 Bash 即得 Shell
-  const nudgeHook = { command: `node ${win(path.join(hooksDir, 'read-nudge.mjs'))}`, matcher: 'Read|Bash', timeout: 10 };
-  const refreshHook = { command: `node ${win(path.join(hooksDir, 'commit-refresh.mjs'))}`, matcher: 'Bash', timeout: 10 };
-  const usageHook = { command: `node ${win(path.join(hooksDir, 'agent-usage.mjs'))}`, timeout: 10 };
-  const failHook = { command: `node ${win(path.join(hooksDir, 'read-nudge.mjs'))}`, timeout: 10 };
-  cfg.hooks.sessionStart = [ours, ...(cfg.hooks.sessionStart || [])];
-  cfg.hooks.beforeSubmitPrompt = [guardHook, ...(cfg.hooks.beforeSubmitPrompt || [])];
-  cfg.hooks.preToolUse = [readHook, grepHook, ...(cfg.hooks.preToolUse || [])];
-  cfg.hooks.beforeShellExecution = [shellHook, ...(cfg.hooks.beforeShellExecution || [])];
-  cfg.hooks.postToolUse = [nudgeHook, refreshHook, ...(cfg.hooks.postToolUse || [])];
-  cfg.hooks.postToolUseFailure = [failHook, ...(cfg.hooks.postToolUseFailure || [])];
-  cfg.hooks.afterAgentResponse = [usageHook, ...(cfg.hooks.afterAgentResponse || [])];
-  // Cursor Memorix 单转发器追加(与 ZCode/Qoder 的 claude 通道无关)。
-  // 注入 15s / 捕获 8s,与 memorixHookTimeoutMs 单源;事件名单单源 CURSOR_MEMORIX_EVENTS(不挂 stop/preCompact,见 memorix-cursor-hook.mjs 文件头)。
-  const mxCmd = (ev) => ({ command: `node ${win(path.join(hooksDir, 'memorix-hook-cursor.mjs'))} --event=${ev}`, timeout: cursorMemorixTimeoutSec(ev) });
-  for (const ev of CURSOR_MEMORIX_EVENTS) cfg.hooks[ev] = [...(cfg.hooks[ev] || []), mxCmd(ev)];
-  // 回合结算(P1,stop)与压缩边界(P2,preCompact):各挂一个同进程转发器;stop 不返回 followup_message,不续写对话。
-  cfg.hooks.stop = [...(cfg.hooks.stop || []), { command: `node ${win(path.join(hooksDir, 'cursor-turn-close.mjs'))}`, timeout: 10 }];
-  cfg.hooks.preCompact = [...(cfg.hooks.preCompact || []), { command: `node ${win(path.join(hooksDir, 'cursor-compact.mjs'))}`, timeout: 10 }];
+  // 写入引擎:cursor 形态=扁平 hook {command, matcher?, timeout}。
+  // 计划项 timeoutSec='memorix' 表示取 memorixHookTimeoutMs 单源(注入15s/捕获8s,原 mxCmd 逻辑);
+  // 其余为字面秒。写入语义区分:postToolUseFailure 之外用「前置」(原 ours/hook 展开序),memorix/stop/preCompact 用「追加」
+  // (原 mxCmd/stop/preCompact 是 append 形态)——保持与原逐行写入完全相同的数组顺序。
+  const FRONT_EVENTS = new Set(['sessionStart', 'beforeSubmitPrompt', 'preToolUse', 'beforeShellExecution', 'postToolUse', 'afterAgentResponse']);
+  const hookOf = (g) => {
+    const timeout = g.timeoutSec === 'memorix' ? cursorMemorixTimeoutSec(g.event) : g.timeoutSec;
+    const command = g.script === 'memorix-hook-cursor.mjs' ? `node ${win(path.join(hooksDir, g.script))} --event=${g.event}` : `node ${win(path.join(hooksDir, g.script))}`;
+    const h = { command, ...(g.matcher ? { matcher: g.matcher } : {}), timeout };
+    return h;
+  };
+  // 前置组还原原序:原代码同事件多钩子是「一条表达式列全」([readHook, grepHook, ...rest]),即计划序=数组序;
+  // 引擎按计划序收集该事件的 our 条目再一次性前插,避免逐条 unshift 造成倒序。memorix/stop/preCompact 原为
+  // 追加(append)形态,保持 append。
+  const frontGroups = new Map();
+  for (const g of plan) {
+    if (FRONT_EVENTS.has(g.event)) {
+      if (!frontGroups.has(g.event)) frontGroups.set(g.event, []);
+      frontGroups.get(g.event).push(hookOf(g));
+    } else {
+      const h = hookOf(g);
+      cfg.hooks[g.event] = [...(cfg.hooks[g.event] || []), h];
+    }
+  }
+  for (const [ev, hs] of frontGroups) cfg.hooks[ev] = [...hs, ...(cfg.hooks[ev] || [])];
+  // postToolUseFailure(failureNudge 专用,追加形态——原 failHook 是 unshift 前插,保持一致)
+  const fn = cursorSpec.failureNudge;
+  const fh = { command: `node ${win(path.join(hooksDir, fn.script))}`, timeout: fn.timeoutSec };
+  cfg.hooks[fn.event] = [fh, ...(cfg.hooks[fn.event] || [])];
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
   ok(`[user] Cursor 用户级钩子已写入 ${cfgPath}`);
 }
@@ -2173,22 +2177,32 @@ export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
  * SDK 按 user → project → local 顺序合并 settings,同形状。
  */
 export function rewriteQoderUserHooks({ home = os.homedir() } = {}) {
+  // 阶段二(2026-12-04):钩子计划与转发器登记迁 hosts/qoder.mjs(HostSpec);本函数保留:
+  // ①转发器文件生成(源生成函数族 qoder*Source 不动,由计划 fwdKind/fwdArgs 驱动)
+  // ②settings.json 读写壳 ③prepend 引擎(计划序即原 prepend 调用序,逐条 prepend 还原线上顺序)。
+  // 写入产物与收编前逐字节一致(验收=重跑后 settings.json 零 diff)。
   const userDir = qoderUserDir(home);
   const hooksDir = path.join(userDir, 'hooks');
   fs.mkdirSync(hooksDir, { recursive: true });
-  fs.writeFileSync(path.join(hooksDir, 'session-start.mjs'), qoderWrapSource(hooksDir, 'auto.mjs', 'SessionStart'));
-  fs.writeFileSync(path.join(hooksDir, 'snapshot-refresh.mjs'), qoderPassthroughSource(hooksDir, 'snapshot-refresh.mjs'));
-  fs.writeFileSync(path.join(hooksDir, 'prompt-guard.mjs'), qoderWrapSource(hooksDir, 'prompt-guard.mjs', 'UserPromptSubmit', ['--host', 'qoder']));
-  fs.writeFileSync(path.join(hooksDir, 'commit-refresh.mjs'), qoderPassthroughSource(hooksDir, 'commit-refresh.mjs'));
-  fs.writeFileSync(path.join(hooksDir, 'read-guard.mjs'), qoderReadGuardSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'read-nudge.mjs'), qoderWrapSource(hooksDir, 'read-nudge.mjs', 'PostToolUse'));
-  fs.writeFileSync(path.join(hooksDir, 'agent-usage-scan.mjs'), qoderAgentUsageScanSource(hooksDir));
-  fs.writeFileSync(path.join(hooksDir, 'turn-close.mjs'), qoderWrapSource(hooksDir, 'turn-close.mjs', 'Stop', ['--host', 'qoder']));
-  // 路A(2026-11-25):Memorix 记忆钩子转发器(每事件独立文件,entry 恒指 memorix-hook.mjs;--agent claude,Qoder stdin 兼容)
-  for (const ev of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop']) {
-    fs.writeFileSync(path.join(hooksDir, `memorix-hook-${ev}.mjs`), qoderWrapSource(hooksDir, 'memorix-hook.mjs', ev, ['--agent', 'claude', '--event', ev, '--host', 'qoder']));
+  const qoderSpec = HOSTS.qoder;
+  const plan = qoderSpec.hookPlan({ moduleDir: here });
+  // 转发器文件生成:计划项按 fwdKind 分派到对应源生成函数;每文件只写一次(同文件多事件复用)
+  const fwdWritten = new Set();
+  for (const g of plan) {
+    if (!g.forwarder || fwdWritten.has(g.forwarder)) continue;
+    fwdWritten.add(g.forwarder);
+    const a = g.fwdArgs || {};
+    switch (g.fwdKind) {
+      case 'wrap': fs.writeFileSync(path.join(hooksDir, g.forwarder), qoderWrapSource(hooksDir, a.scriptName, a.eventName, a.extraArgs || [])); break;
+      case 'passthrough': fs.writeFileSync(path.join(hooksDir, g.forwarder), qoderPassthroughSource(hooksDir, a.scriptName)); break;
+      case 'readguard': fs.writeFileSync(path.join(hooksDir, g.forwarder), qoderReadGuardSource(hooksDir)); break;
+      case 'source': fs.writeFileSync(path.join(hooksDir, g.forwarder), qoderAgentUsageScanSource(hooksDir)); break;
+      default: throw new Error(`qoder HostSpec 未知 fwdKind: ${g.fwdKind}`);
+    }
   }
-  try { fs.rmSync(path.join(hooksDir, 'output-savings.mjs'), { force: true }); } catch { /* 旧输出端统计钩子 */ }
+  for (const old of qoderSpec.forwarders.legacy) {
+    try { fs.rmSync(path.join(hooksDir, old), { force: true }); } catch { /* 旧转发器 */ }
+  }
   const settingsPath = path.join(userDir, 'settings.json');
   let cfg = { hooks: {} };
   if (fs.existsSync(settingsPath)) {
@@ -2207,58 +2221,22 @@ export function rewriteQoderUserHooks({ home = os.homedir() } = {}) {
   }
   const prepend = (name, group) => { hooks[name] = [group, ...(Array.isArray(hooks[name]) ? hooks[name] : [])]; };
   const fwd = f => path.join(hooksDir, f).split(path.sep).join('/');
-  prepend('SessionStart', { hooks: [qoderCmd(fwd('session-start.mjs'), 420, '索引保鲜检查+预热本地嵌入/精排/决策模型')] });
-  prepend('SessionStart', { hooks: [qoderCmd(fwd('agent-usage-scan.mjs'), 10, 'Qoder 日志增量记账')] });
-  // 快照保鲜独立挂 Qoder 端(2026-11-05 修):此前只挂 ZCode,Qoder 里改自定义模型清单要等 ZCode 会话才同步
-  prepend('SessionStart', { hooks: [qoderCmd(fwd('snapshot-refresh.mjs'), 10, '上游快照保鲜(mtime 快路径)')] });
-  prepend('UserPromptSubmit', { hooks: [qoderCmd(fwd('snapshot-refresh.mjs'), 10, '上游快照保鲜')] });
-  prepend('PostToolUse', { matcher: '^Read$|^Bash$', hooks: [qoderCmd(fwd('read-nudge.mjs'), 10, '连续读导航+工具结果记账')] });
-  prepend('PostToolUse', { matcher: 'Bash|Shell', hooks: [qoderCmd(fwd('commit-refresh.mjs'), 10, '提交后索引保鲜')] });
-  // PostToolUseFailure 实测只认字面量工具名(^Read$|^Bash$ 这类锚定正则不触发)
-  prepend('PostToolUseFailure', { matcher: 'Read|Bash', hooks: [qoderCmd(fwd('read-nudge.mjs') + ' PostToolUseFailure', 10, '读取失败导航')] });
-  prepend('UserPromptSubmit', { hooks: [qoderCmd(fwd('prompt-guard.mjs'), 10, '模型变更检测')] });
-  prepend('PreToolUse', { matcher: '^Read$|^Bash$|^Grep$', hooks: [qoderCmd(fwd('read-guard.mjs'), 10, '超限 Read 改写为语义区间,选不出再拒绝;Grep 补 head_limit')] });
-  prepend('Stop', { hooks: [qoderCmd(fwd('turn-close.mjs'), 15, '回合末结算+真实模型按回合落账')] });
-  // 路A(2026-11-25):Memorix 记忆钩子追加(与现有钩子并列)——SessionStart/UserPromptSubmit 注入,PostToolUse/Stop 捕获
-  // SessionStart/UserPromptSubmit 预算 15s(2026-11-26,与 memorix-hook.mjs memorixHookTimeoutMs 单源同步):
-  // full 简报与续接 brief 都是检索路径(实测 6.5-7.6s),8s 有负载即超时被静默丢弃;捕获类 8s
-  prepend('SessionStart', { hooks: [qoderCmd(fwd('memorix-hook-SessionStart.mjs'), 15, 'Memorix 记忆注入(会话开始)')] });
-  prepend('UserPromptSubmit', { hooks: [qoderCmd(fwd('memorix-hook-UserPromptSubmit.mjs'), 15, 'Memorix 记忆注入(用户输入)')] });
-  prepend('PostToolUse', { hooks: [qoderCmd(fwd('memorix-hook-PostToolUse.mjs'), 8, 'Memorix 记忆捕获(工具调用)')] });
-  prepend('Stop', { hooks: [qoderCmd(fwd('memorix-hook-Stop.mjs'), 8, 'Memorix 记忆捕获(会话结束)')] });
+  // PostToolUseFailure 的 read-nudge 命令带事件名后缀(argv[2] 覆盖事件名),由计划的 fwdArgsPostfix 表达
+  for (const g of plan) {
+    const cmdFile = g.forwarder || g.script;
+    const cmdStr = fwd(cmdFile) + (g.fwdArgs?.fwdArgsPostfix ? ' ' + g.fwdArgs.fwdArgsPostfix : '');
+    prepend(g.event, g.matcher ? { matcher: g.matcher, hooks: [qoderCmd(cmdStr, g.timeoutSec, g.statusMessage)] }
+      : { hooks: [qoderCmd(cmdStr, g.timeoutSec, g.statusMessage)] });
+  }
   fs.writeFileSync(settingsPath, JSON.stringify(cfg, null, 2) + '\n');
   ok(`[user] Qoder 用户级钩子已写入 ${settingsPath}`);
 }
 
-/**
- * TRAE 用户级 hooks 写入计划(单一真源):hooksStatus 的灯色判定与 deploySync 的一致性门禁都消费此表。
- * 顺序即线上顺序;matcher 用字面工具名分条,避开企业版 invalid_matcher 编译失败拒载整份配置的风险。
- */
+/** TRAE 用户级 hooks 写入计划(单一真源):hooksStatus 的灯色判定与 deploySync 的一致性门禁都消费此表。
+ *  顺序即线上顺序;matcher 用字面工具名分条,避开企业版 invalid_matcher 编译失败拒载整份配置的风险。
+ *  阶段二(2026-12-04):计划数据迁 hosts/trae.mjs(HostSpec.hookPlan),本函数保持原签名原输出委托转发。 */
 export function traeHookPlan({ moduleDir = here } = {}) {
-  const win = (p) => p.split(path.sep).join('/');
-  const cmd = (script, ...args) => `node "${win(path.join(moduleDir, script))}"${args.length ? ' ' + args.join(' ') : ''}`;
-  const group = (event, matcher, command, timeout) => ({ event, matcher, hooks: [{ type: 'command', command, timeout }] });
-  const mx = (ev) => cmd('memorix-hook.mjs', '--agent', 'claude', '--event', ev, '--host', 'trae');
-  return [
-    group('SessionStart', 'startup|resume', mx('SessionStart'), 15),
-    group('SessionStart', 'startup|resume', cmd('session-start.mjs', '--host', 'trae'), 420),
-    group('UserPromptSubmit', '', mx('UserPromptSubmit'), 15),
-    group('UserPromptSubmit', '', cmd('prompt-guard.mjs', '--host', 'trae'), 10),
-    group('UserPromptSubmit', '', cmd('snapshot-refresh.mjs'), 10),
-    group('PreToolUse', 'Shell', cmd('read-guard.mjs', '--host', 'trae'), 10),
-    group('PreToolUse', 'Grep', cmd('read-guard.mjs', '--host', 'trae'), 10),
-    group('PreToolUse', 'Read', cmd('read-guard.mjs', '--host', 'trae'), 10),
-    group('PostToolUse', '', mx('PostToolUse'), 8),
-    group('PostToolUse', 'Shell', cmd('read-nudge.mjs', '--host', 'trae'), 10),
-    group('PostToolUse', 'Read', cmd('read-nudge.mjs', '--host', 'trae'), 10),
-    group('PostToolUse', 'Shell', cmd('commit-refresh.mjs'), 10),
-    group('PostToolUseFailure', 'Shell', cmd('read-nudge.mjs', '--host', 'trae'), 10),
-    group('PostToolUseFailure', 'Read', cmd('read-nudge.mjs', '--host', 'trae'), 10),
-    group('Stop', '', mx('Stop'), 8),
-    group('Stop', '', cmd('turn-close.mjs', '--host', 'trae'), 15),
-    group('PreCompact', '', mx('PreCompact'), 8),
-    group('PostCompact', '', mx('PostCompact'), 8),
-  ];
+  return HOSTS.trae.hookPlan({ moduleDir });
 }
 
 /** TRAE 用户级接线:~/.trae-cn/hooks.json(Claude 原生格式);node 直启,不经转发器/hook-relay(2026-11-27 用户裁定)。

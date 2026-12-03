@@ -17,21 +17,32 @@ const TRAE_PLAN = traeHookPlan();
 /** init.mjs 各端装配的预期事件清单(判定=写入镜像;改动 rewrite*UserHooks 时同步此表)。
  *  键集合=已接入宿主真源:tray/src/util/toolRegistry.mjs CONNECTED_TOOLS 是本表的受控防御镜像
  *  (面板建行/修复白名单用),两侧集合相等由 test/tray/hooksStatus.test.mjs 源码断言兜底;
- *  新增宿主时同步两侧并跑该断言。 */
+ *  新增宿主时同步两侧并跑该断言。
+ *  阶段二(2026-12-04):EXPECTED_EVENTS/MIN_OURS 从各宿主 HostSpec.hookPlan/minOurs(经 init 的
+ *  HOSTS 注册表)派生——判定与写入自此同源,hookPlan 改动自动反映;表值与原手抄表逐项一致。 */
+import { HOSTS } from './hosts/index.mjs';
+// postToolUseFailure 在 cursor HostSpec 的 failureNudge 字段(不在 hookPlan 主表),事件集须并入;
+// cursor 计划里的 stop/preCompact(回合结算/压缩边界)原判定表不查——按原表口径排除(判定行为零变化,
+// 其接线由 deploySync 与 stop/preCompact 各自的门守)。其余宿主计划事件全量派生。
+const eventsOf = (spec, opts = {}) => {
+  const all = [...new Set([...spec.hookPlan({ moduleDir: null }).map((g) => g.event), ...(spec.failureNudge ? [spec.failureNudge.event] : [])])];
+  return opts.exclude ? all.filter((e) => !opts.exclude.includes(e)) : all;
+};
 export const EXPECTED_EVENTS = {
-  zcode: ['SessionStart', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
-  cursor: ['sessionStart', 'beforeSubmitPrompt', 'preToolUse', 'beforeShellExecution', 'postToolUse', 'postToolUseFailure', 'afterAgentResponse', 'afterFileEdit', 'afterMCPExecution'],
-  qoder: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'Stop'],
+  zcode: eventsOf(HOSTS.zcode),
+  cursor: eventsOf(HOSTS.cursor, { exclude: ['stop', 'preCompact'] }),
+  qoder: eventsOf(HOSTS.qoder),
   trae: [...new Set(TRAE_PLAN.map((g) => g.event))],
 };
 
 /** 每个事件至少要有这么多条本模块钩子(与 init rewrite* 写入条数一致,含路A memorix 记忆钩子)。
  *  只要求「有一条」会把少挂一组(如 PostToolUse 只剩 read-nudge)判成绿。
- *  路A(2026-11-25):memorix-hook 追加挂载后各事件 +1(SessionStart/UserPromptSubmit/PostToolUse/Stop 等)。 */
+ *  路A(2026-11-25):memorix-hook 追加挂载后各事件 +1(SessionStart/UserPromptSubmit/PostToolUse/Stop 等)。
+ *  阶段二:MIN_OURS 真源=HostSpec.minOurs(zcode/qoder/cursor);trae 走计划双向精确比对不需要该表。 */
 const MIN_OURS = {
-  zcode: { SessionStart: 2, PostToolUse: 3, PostToolUseFailure: 1, UserPromptSubmit: 3, PreToolUse: 1, Stop: 2 },
-  cursor: { sessionStart: 2, beforeSubmitPrompt: 2, preToolUse: 2, beforeShellExecution: 2, postToolUse: 2, postToolUseFailure: 1, afterAgentResponse: 2, afterFileEdit: 1, afterMCPExecution: 1 },
-  qoder: { SessionStart: 4, UserPromptSubmit: 3, PostToolUse: 3, PostToolUseFailure: 1, PreToolUse: 1, Stop: 2 },
+  zcode: HOSTS.zcode.minOurs,
+  cursor: HOSTS.cursor.minOurs,
+  qoder: HOSTS.qoder.minOurs,
 };
 
 const readJson = (file) => {
