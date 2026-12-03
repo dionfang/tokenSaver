@@ -25,6 +25,7 @@ import { vectorStoreNeedsEmbed, wantEmbedModel } from './vectorStore.mjs';
 import { pidAlive, spawnLogged, LOCK_TTL_MS } from './proc.mjs';
 import { embedIntent } from './rangePick.mjs';
 import { appendPrefetchClaim } from './modelStatus.mjs';
+import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const self = fileURLToPath(import.meta.url);
@@ -363,9 +364,8 @@ async function main() {
   const statusLine = extractPrompt(payload) ? await liveStatusLine(payload) : null;
   if (statusLine) parts.push(statusLine);
   const context = parts.join('\n');
-  const body = !context ? {} : host === 'trae'
-    ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } }
-    : { additionalContext: context };
+  // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一):trae 包 hookSpecificOutput、其余裸 additionalContext
+  const body = !context ? {} : wrapCoreInjection(host, 'UserPromptSubmit', context);
   process.stdout.write(JSON.stringify(body) + '\n');
   process.exit(0);
 }

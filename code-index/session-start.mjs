@@ -15,6 +15,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sessionStartOutputOf } from './hosts/injectionShapes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const run = (script, timeoutMs) => spawnSync(process.execPath, [path.join(here, script)], {
@@ -25,10 +26,9 @@ const run = (script, timeoutMs) => spawnSync(process.execPath, [path.join(here, 
   stdio: ['ignore', 'pipe', 'inherit'], // stderr 透传(日志可见性不变);stdout 捕获做合并
 });
 
+// 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一):仅 trae 且 additionalContext 为字符串时包 hookSpecificOutput
 export function formatSessionStartOutput(out, host) {
-  if (host !== 'trae' || typeof out?.additionalContext !== 'string') return out;
-  const { additionalContext, ...rest } = out;
-  return { ...rest, hookSpecificOutput: { ...(out.hookSpecificOutput || {}), hookEventName: 'SessionStart', additionalContext } };
+  return sessionStartOutputOf(out, host);
 }
 
 export function runSessionStart() {

@@ -26,6 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { kickWatchdogIfStale } from './memorixWatchdog.mjs';
+import { wrapMemorixInjection } from './hosts/injectionShapes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -215,10 +216,10 @@ export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', s
   } catch { return {}; }
   const ctx = extractMemorixInjection(out);
   if (!ctx) return {}; // 捕获类静默 / 无注入
-  // 按 host 分形状(2026-11-25 审查修复):Cursor 原生钩子只认顶层 additionalContext(prompt-guard 同款);
-  // ZCode/Qoder 认 hookSpecificOutput 包(Qoder qoderWrapSource 两种形状都认,ZCode 直挂无包装层)。
-  if (host === 'cursor') return { additionalContext: ctx };
-  return { hookSpecificOutput: { hookEventName: event, additionalContext: ctx } };
+  // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一;2026-11-25 审查修复口径迁入):
+  // Cursor 原生钩子只认顶层 additionalContext(prompt-guard 同款);ZCode/Qoder 认 hookSpecificOutput 包
+  // (Qoder qoderWrapSource 两种形状都认,ZCode 直挂无包装层)。未知 host fail-open 沿用包形状。
+  return wrapMemorixInjection(host, event, ctx);
 }
 
 // ---------- CLI 入口 ----------

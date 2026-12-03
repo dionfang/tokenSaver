@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, MODULE_DIR, PACKED_INSTALL } from './config.mjs';
 import { addReadInputTokens, appendReadEvent, findSearchEventRef, readReadEvents } from './modelStatus.mjs';
 import { resolveGuardExts } from './read-guard.mjs'; // S3-F1:与其共用的文本类型白名单——图片/二进制按 bytes/4 折账会记成天量虚账
+import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
 
 const HUGE_BYTES = 8 * 1024 * 1024;
 const READ_WINDOW_MS = 10 * 60 * 1000;
@@ -210,9 +211,8 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
       } catch { /* 刷新失败不影响导航注入 */ }
     }
     const hookEventName = payload.hookEventName || payload.hook_event_name || 'PostToolUse';
-    const result = !context ? {} : host === 'trae'
-      ? { hookSpecificOutput: { hookEventName, additionalContext: context } }
-      : { additionalContext: context };
+    // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一):trae 包 hookSpecificOutput、其余裸 additionalContext
+    const result = !context ? {} : wrapCoreInjection(host, hookEventName, context);
     respond(result);
     return result;
   } catch { respond({}); return {}; }

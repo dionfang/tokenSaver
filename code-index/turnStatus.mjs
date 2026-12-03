@@ -102,16 +102,24 @@ export function totalSavingsOf(dataDir = DATA_DIR) {
 }
 
 /**
- * Cursor stop 钩子同进程入口(2026-11-30,P1):stdin 为 Cursor stop 载荷,会话 id 取公共字段 conversation_id。
- * 回合结算并以 host=cursor 落 turns.jsonl。不返回 followup_message(不续写对话)。缺会话 id → null。
+ * 通用回合末结算入口(HostSpec 阶段一,2026-12-04):stdin 为宿主 stop 载荷,按宿主取公共会话 id
+ * 字段(conversation_id/conversationId/session_id/sessionId),回合结算并以 host 归属落 turns.jsonl。
+ * 取代此前按宿主各写专用函数的形态(runCursorTurnClose 2026-11-30 引入,新宿主接入曾需要再加一个
+ * runXxxTurnClose——HostSpec 化后本函数成为唯一入口,宿主差异=参数 host + 载荷字段归一)。
+ * 不返回 followup_message(不续写对话)。缺会话 id → null。
  */
-export function runCursorTurnClose({ stdinText = '', dataDir = DATA_DIR, deps } = {}) {
+export function runHostTurnClose({ stdinText = '', dataDir = DATA_DIR, host = 'cursor', deps } = {}) {
   let payload = {};
   try { payload = JSON.parse(String(stdinText || '{}')); } catch { payload = {}; }
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) payload = {};
-  const sid = String(payload.conversation_id || payload.conversationId || payload.session_id || '').trim();
+  const sid = String(payload.conversation_id || payload.conversationId || payload.session_id || payload.sessionId || '').trim();
   if (!sid) return null;
-  return settleTurn({ dataDir, sid, host: 'cursor', deps });
+  return settleTurn({ dataDir, sid, host, deps });
+}
+
+/** 兼容别名(存量调用方:cursor-turn-close 转发器源码、test/hooks/cursorAccounting)。 */
+export function runCursorTurnClose({ stdinText = '', dataDir = DATA_DIR, deps } = {}) {
+  return runHostTurnClose({ stdinText, dataDir, host: 'cursor', deps });
 }
 
 /** 默认依赖=真实实现;测试注入替身保持密闭。 */
