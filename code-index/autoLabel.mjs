@@ -83,6 +83,33 @@ export function voteLabelDual(voters = {}) {
 }
 
 /**
+ * detail-map → vote-objects 还原(S2-N1 20261130 夜审 P1 迁移用)。
+ * 历史缺陷:contested-pool 曾把 voteLabel 的**血缘 detail-map**({type:[sourceNames]})当 voters 落盘,
+ * 而 voteLabel 读侧要 {source:{type}} ⇒ 数组无 .type ⇒ 全部弃权,仲裁通道 500/500 结构性死亡。
+ * 写侧已改为存原始票;本函数只用于**存量行**一次性迁移(有损:源名里的 weight/confidence 已丢,
+ * 但 type 保真——足够让仲裁重新投一票决策票参与合议)。
+ * 形如 {light:['l1','decision@ollama:tev1'],multi:['behavior']} → {l1:{type:'light'},decision:{type:'light'},behavior:{type:'multi'}}。
+ * 已是 vote-objects(值带 .type)原样返回,不二次转换。返回 {voters, migrated}。
+ */
+export function restoreVoters(voters = {}) {
+  if (!voters || typeof voters !== 'object') return { voters: {}, migrated: false };
+  const entries = Object.entries(voters);
+  if (!entries.length) return { voters: {}, migrated: false };
+  const isDetailMap = entries.every(([, v]) => Array.isArray(v));
+  if (!isDetailMap) return { voters, migrated: false };
+  const out = {};
+  for (const [type, names] of entries) {
+    for (const raw of names) {
+      const name = String(raw);
+      if (name.startsWith('decision')) out.decision = { ...(out.decision || {}), type };
+      else if (['l1', 'l2', 'behavior'].includes(name)) out[name] = { ...(out[name] || {}), type };
+      // 其他(未知源名)忽略:还原只认四源,防止脏名污染 tally
+    }
+  }
+  return { voters: out, migrated: true };
+}
+
+/**
  * 加权投票。voters: {l1:{type}, l2:{type}, decision:{type,confidence}, behavior:{type}}(L3 投票源已随层级取消删除);
  * 每个投票者可带 weight(默认 1)。决策模型按 confidence 给权重:≥0.9 记 2 票、≥0.6 记 1 票、更低弃权。
  *

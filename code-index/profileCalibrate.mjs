@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'; // S2-4:directRun 解码 %20
 import { DATA_DIR } from './config.mjs';
 import { labelFromCounts } from './tierTruth.mjs';
 import { normalizeType } from './classify.mjs';
+import { promptKey } from './buildExemplars.mjs'; // S2-N2:文本 join 与 golden pkey 同口径,禁自造归一
 import { R1_AMBIGUOUS_CONF } from './thresholds.mjs'; // S1-F2(2026-11-17):歧义窗阈值取单源,消标定器硬编码 0.5
 
 const readJsonl = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
@@ -53,11 +54,28 @@ function voteLabel(voters) {
 export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) {
   const evalRows = readJsonl(path.join(dataDir, 'routing', 'decision-model-eval.jsonl'));
   const golden = readJsonl(path.join(dataDir, 'routing', 'golden-set.jsonl'));
+  // S2-N2(20261130 夜审 P2):eval×golden 原本按 **位置 id** 关联,而黄金集每次代签/复核后
+  // renumberGolden 重排 id('g-'+(i+1))=位置编号 ⇒ eval 自 11-17 冻结不动、golden 从 240 长到 804 行,
+  // 240 行评测集 165 行(68.8%)证据错配,signing 网格 22 条可签被吞、依赖度低估 12 条。
+  // 修法:主键改**文本**(eval.text 是 120 字预览,golden.prompt 前 120 字同口径 ⇒ 归一后可比),
+  // id join 降为旧行回落。实测文本 join 恢复 227/240 且 truth 零漂移。
   const gmap = new Map(golden.map((r) => [r.id, r]));
+  const gmapText = new Map();
+  // eval.text 是 120 字预览(decision-model-report 口径),故文本键按 120 截断;golden.prompt 更长,
+  // 同样截 120 后归一 ⇒ 前缀可比。用 buildExemplars.promptKey 单源,不自造归一(防口径漂移)。
+  const normPromptKey = (p) => promptKey(p, 120);
+  for (const g of golden) {
+    const k = normPromptKey(g.prompt);
+    if (k && !gmapText.has(k)) gmapText.set(k, g); // 同 prompt 多行取首条(代签去重后通常唯一)
+  }
+  const lookupGolden = (r) => gmapText.get(normPromptKey(r.text)) || gmap.get(r.id) || null;
   // 后端列:tev1(ollama systemone)/strands(本地常驻 ONNX q4f16 当前指针;q8 仅历史备档)——同一套标定流程,只换判定列。
   const COL = backend === 'strands' ? 'strands' : 'tev1';
   const rows = evalRows.map((r) => ({
     id: r.id, truth: r.truthTier || TYPE2TIER[r.truth] || null,
+    // S2-N2(20261130):文本 join 需要 eval 的 text 预览——原映射**没转发 text**,
+    // 导致 lookupGolden 的文本键恒空(与 S2-F1「l1 未转发」同型:字段漏转发⇒静默退化)。
+    text: r.text || '',
     // l1 前转(2026-11-09 夜审 S2-F1):eval 列名是 l1(写方 decision-model-report.mjs),
     // 行映射此前不转发该字段 ⇒ :91 的 r.l1Type 恒 undefined,L1 票 167/240 全被静默丢弃。
     l1Type: r.l1 || null,
@@ -108,7 +126,7 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
       let signed = 0, agree = 0, depend = 0, behAgree = 0, behPresent = 0, multiHit = 0;
       const dist = { light: 0, routine: 0, multi: 0 };
       for (const r of rows) {
-        const g = gmap.get(r.id);
+        const g = lookupGolden(r);
         const l1 = r.l1Type ? { type: r.l1Type } : null;
         const beh = g ? labelFromShape(g.evidence || {}) : null;
         const dec = r.dmType && r.dmConf >= min ? { type: r.dmType, weight: r.dmConf >= two ? 2 : 1 } : null;

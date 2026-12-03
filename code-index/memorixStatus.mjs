@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { extractMemorixJson } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
-import { resolveLayout } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
+import { resolveLayout, PROXY_PORT } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -282,7 +282,7 @@ export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(hom
  *  支持端的口径(用户裁定):该工具有 auto 虚拟条目 + 快照里有带 Key 的路由供应商 + 代理在跑 = 绿;
  *    有条目与供应商但代理没跑 = 红(代理离线);缺可路由供应商 = 黄(未配置供应商)。
  *  返回 {zcode,qoder,cursor,trae} 各 green/yellow/red/absent。纯读快照+探活,fail-open。 */
-export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy = null, home = os.homedir() } = {}) {
+export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probeProxy = null, home = os.homedir() } = {}) {
   // 支持 auto 档动态模型路由的宿主(单源,2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种
   // auto 虚拟条目并由本地代理透传做难度定档与换模型。**不在此表的宿主(Cursor/TRAE)恒灰**:
   // Cursor 本就不走 auto;TRAE 的模型清单在服务端、本地取不到 ⇒ 放弃该能力(与 Cursor 同档)。
@@ -292,7 +292,9 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = 8117, probeProxy 
   // dev 布局 data 在仓根 data/、packed 在 %LOCALAPPDATA%\TokenSaver\data,硬编码两处都读不到 → 恒 absent。
   // 现走 resolveLayout({moduleDir}) 单源推导(moduleDir 即本文件目录,packed 布局下 moduleDir 在
   // resources/node_modules/code-index,resolveLayout 自判 isInsideNodeModules 归用户目录)。
-  const dir = dataDir || process.env.CODE_INDEX_DATA_DIR || resolveLayout({ moduleDir: here, cwd: process.cwd() }).dataDir;
+  // 20261202 收紧:原 `dataDir || process.env.CODE_INDEX_DATA_DIR || resolveLayout(...)` 的裸 env 分支已删——
+  // 安装态下该 env 可能是安装器/机器级残留,与布局单源判定相反(实测 ProgramData 分裂致 auto 灯 absent)。
+  const dir = dataDir || resolveLayout({ moduleDir: here, cwd: process.cwd() }).dataDir;
   let snap = null;
   try {
     snap = JSON.parse(fs.readFileSync(path.join(dir, 'routing', 'proxy-upstreams.json'), 'utf8'));

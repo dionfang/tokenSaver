@@ -36,6 +36,10 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   cd TokenSaver/code-index
   node init.mjs --roots "D:/app-a,D:/app-b"
   数据写在 TokenSaver/data,不写入被索引的项目。
+  数据落点只由目录布局决定,环境变量 CODE_INDEX_DATA_DIR 不再生效(2026-12-03):它原是 npm 渠道的
+  覆盖口(已废弃),残留副作用是安装器/旧版写入后钩子继承,把索引建到别处(实测 ProgramData 分裂,
+  面板恒显「代码块清单未建立」)。测试/CI 需临时数据目录,必须同时设 CODE_INDEX_DATA_DIR=<目录>
+  和 CODE_INDEX_SANDBOX=1,双键齐备才生效;桌面客户端安装器也不再写该变量。
 
 方式 B:复制部署
   把 code-index/ 整目录复制到目标项目(建议 scripts/code-index;hf-cache 必须带上,
@@ -146,6 +150,14 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   (手动可删)。历史知识一次性导入:node tools/memorix-import-docs.mjs
   [--dry] [--source docs|memory|all](台账去重,幂等可重跑)。
 
+本地端口(按形态分域,2026-12-03):
+  CLI / 源码仓     :路由代理 8117,本地常驻 8118
+  桌面客户端(安装):路由代理 8119,本地常驻 8120
+  两种形态因此可以各自独立运行、互不冒充;切换(A→B / B→A)时安装或首次激活会先扫这四个
+  端口,对能确认身份的旧实例发 POST /shutdown 优雅停止,再拉起本端。认不出身份(占用同端口的
+  第三方程序)一律不动。端口号单源在 code-index/config.mjs 的 portsFor(),勿在别处写字面量。
+  就绪探针:GET /health(返回 role/pid/port/packed/dataDir);优雅退出:POST /shutdown。
+
 ======================================================================
 四、本地模型清理策略
 ======================================================================
@@ -207,6 +219,12 @@ Option A: install from the source repo (recommended)
   cd TokenSaver/code-index
   node init.mjs --roots "D:/app-a,D:/app-b"
   Data is written to TokenSaver/data, not into your application repos.
+  The location is decided purely by directory layout; CODE_INDEX_DATA_DIR no longer takes
+  effect (2026-12-03) — it was the retired npm channel's override hook, and its leftover
+  effect was that hooks inherited an installer/old-version value and indexed elsewhere
+  (observed ProgramData split: panel stuck at "code chunk list not built"). Tests/CI needing
+  a temporary dir must set BOTH CODE_INDEX_DATA_DIR=<dir> and CODE_INDEX_SANDBOX=1; only the
+  pair applies. The desktop installer no longer writes the variable.
 
 Option B: copy deployment
   Copy the whole code-index/ directory into the target project (scripts/code-index
@@ -342,6 +360,17 @@ Cross-tool session memory (Memorix, on by default; key points):
   ~/.memorix/ data is kept (delete manually if desired). One-off historical import:
   node tools/memorix-import-docs.mjs [--dry] [--source docs|memory|all]
   (ledger dedup, idempotent re-runs).
+
+Local ports (split by form, 2026-12-03):
+  CLI / source repo      : route proxy 8117, local resident 8118
+  Desktop client (setup) : route proxy 8119, local resident 8120
+  The two forms therefore run independently and never impersonate each other. On
+  install/first activation the four ports are probed and any recognisable old instance
+  receives POST /shutdown (graceful stop) before this side starts. Services that cannot
+  be identified (third-party programs on the same port) are left untouched. Port numbers
+  have a single source: portsFor() in code-index/config.mjs — do not write literals.
+  Readiness probe: GET /health (returns role/pid/port/packed/dataDir); graceful exit:
+  POST /shutdown.
 
 ======================================================================
 4. Local model cleanup

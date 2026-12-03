@@ -14,8 +14,11 @@ import { isOurZcodeHook, isCodeIndexHookRef, qoderUserDir, USER_FORWARDER_FILES,
 
 const TRAE_PLAN = traeHookPlan();
 
-/** init.mjs 各端装配的预期事件清单(判定=写入镜像;改动 rewrite*UserHooks 时同步此表)。 */
-const EXPECTED_EVENTS = {
+/** init.mjs 各端装配的预期事件清单(判定=写入镜像;改动 rewrite*UserHooks 时同步此表)。
+ *  键集合=已接入宿主真源:tray/src/util/toolRegistry.mjs CONNECTED_TOOLS 是本表的受控防御镜像
+ *  (面板建行/修复白名单用),两侧集合相等由 test/tray/hooksStatus.test.mjs 源码断言兜底;
+ *  新增宿主时同步两侧并跑该断言。 */
+export const EXPECTED_EVENTS = {
   zcode: ['SessionStart', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
   cursor: ['sessionStart', 'beforeSubmitPrompt', 'preToolUse', 'beforeShellExecution', 'postToolUse', 'postToolUseFailure', 'afterAgentResponse', 'afterFileEdit', 'afterMCPExecution'],
   qoder: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'Stop'],

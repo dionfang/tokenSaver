@@ -55,7 +55,14 @@ const ESCALATION_RE = /^证据升级/;
 const TAG_RE = /(R[1-4])\s*→\s*(R[1-4])/;
 
 const isTool = (r) => TOOL_RE.test(String(r.reason || ''));
-const isHuman = (r) => !isTool(r) && HUMAN_RE.test(String(r.reason || ''));
+// S2-N3(20261130 夜审 P2):「证据升级」是**工具轮**上的上梯事件(modelRouteProxy 工具轮块
+// decideTarget escalate),不是新任务段首。旧实现把 HUMAN_RE 也含「证据升级」⇒ isHuman=true ⇒
+// buildSegments 把 12 条真实上梯行全部当段首割裂(段内=0),导致:①原任务段丢失上梯证据
+// ②上梯段自身与人类消息 ±20s 窗对不齐 ⇒ missed ⇒ 生产 tier-evidence p2-exact=0、
+// escalationTo 非空=0 ⇒ r3Seeds=0 ⇒ R3 真值通道结构性断流(与 20261109-S9-F2 互证)。
+// 修法:上梯行显式排除出「人类轮」(ESCALATION_RE 已在文件内,segmentStats 同口径)。
+const isEscalation = (r) => ESCALATION_RE.test(String(r.reason || ''));
+const isHuman = (r) => !isTool(r) && !isEscalation(r) && HUMAN_RE.test(String(r.reason || ''));
 
 function readJsonl(p) {
   try {

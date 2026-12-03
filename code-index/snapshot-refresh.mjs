@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR } from './config.mjs';
+import { DATA_DIR, PROXY_PORT } from './config.mjs';
 import { snapshotUpstreams } from './modelRouteProxy.mjs';
 import { ensureVirtualProviderEntry, ensureAutoEntryOnV2Dir, resolveZcodeV2Dir } from './virtualProvider.mjs';
 
@@ -68,7 +68,14 @@ function main() {
   const cfgMtimeMs = configMtimeMs();
   // 无变化快路径:快照已晚于(或等于)两侧配置里较新的修改时间。此路径每轮都会被
   // UserPromptSubmit 触发,必须完全静默(零日志零写盘),只留变更与失败留痕。
-  if (snap && snap.snapshottedAt >= cfgMtimeMs) return;
+  // 2026-12-03 审计修(升级阻断):端口分域后,旧客户端升级时宿主配置 mtime 往往不变,
+  // 旧守卫会在此提前 return ⇒ 下面的 ensureVirtualProviderEntry 永不执行 ⇒ 虚拟条目 baseUrl
+  // 长期停在旧端口(8117),而新代理在 8119 ⇒ auto 档全轮 connection refused。
+  // 故把「快照记录的代理端口 == 本形态端口」纳入快路径判据:端口不符必须放行去刷新。
+  // 旧快照无 proxyPort 字段(1.0.6 及更早)一律判不符 ⇒ 升级后必放行一次刷新(这正是修复目的);
+  // 刷新后快照带上本形态端口,后续轮次恢复零开销快路径。
+  const snapPortOk = !!snap && Number(snap.proxyPort) === PROXY_PORT;
+  if (snap && snap.snapshottedAt >= cfgMtimeMs && snapPortOk) return;
   // 先备份旧快照到临时文件:snapshotUpstreams 的 ingress 继承逻辑读的就是 outFile,
   // 直接写临时路径会让"baseUrl 已指向代理"的入口供应商丢失真实上游继承。
   // 首装(无快照)时跳过备份:snapshotUpstreams 读到空 old 会全量重抓,不能再把这里抛穿。
@@ -110,7 +117,7 @@ function main() {
   } catch (e) { log(`virtual-provider sync FAILED: ${e && e.message || e}`); }
   // Qoder 虚拟条目同源同步(2026-11-04 双端隔离:baseUrl 切宿主专属前缀 /apps/qoder 也在这里自动对齐)
   try {
-    const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder', autoProtocol: resolvedAutoProtocol });
+    const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: `http://127.0.0.1:${PROXY_PORT}/apps/qoder`, autoProtocol: resolvedAutoProtocol });
     if (vq.refreshed) log(`qoder virtual-provider synced: ${vq.note}`);
   } catch (e) { log(`qoder virtual-provider sync FAILED: ${e && e.message || e}`); }
 }

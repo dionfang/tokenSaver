@@ -48,7 +48,15 @@ export function findGitRoot(start) {
  * 项目资产 vs 模型缓存落点。
  * 非 npm:data 只跟模块走(code-index 的上一级 data/,或模块自己就是 git 根时用模块内 data/),不跟当前工作区走。
  *   TokenSaver 仓:data 在仓库根;复制到某项目 scripts/code-index:data 在 scripts/data。
- * npm 安装:data 在当前仓 scripts/data(可用 CODE_INDEX_DATA_DIR 覆盖),hf-cache 在用户主目录。
+ * 安装形态(packed):data 固定落权威用户目录(win=%LOCALAPPDATA%\TokenSaver\data),**不认** CODE_INDEX_DATA_DIR
+ *   (见 resolveLayout 注释:env 残留会造成索引/状态双目录分裂)。
+ *
+ * **CODE_INDEX_DATA_DIR 在任何形态都不再生效**(2026-12-03 用户裁定:删读取,避免被覆盖)。
+ * 原设计它是「npm 安装态给使用者的覆盖口」,该渠道 2026-11-17 已废弃;残留的副作用是 —
+ * 安装器/旧版/手工写进用户或机器级 env 后,钩子继承它就把数据写到别处(实测 ProgramData 分裂,
+ * 面板恒显「代码块清单未建立」)。现收口为:落点只由布局单源决定,进程环境改写不了。
+ * 测试/CI 若要指定临时数据目录,必须显式带 **CODE_INDEX_SANDBOX=1**(双键同时生效),避免
+ * 生产环境一句 setx 就把数据搬走。
  */
 export function resolveLayout({
   moduleDir,
@@ -58,26 +66,34 @@ export function resolveLayout({
   gitRoot = null,
 } = {}) {
   const packed = isInsideNodeModules(moduleDir);
-  const dataFromEnv = env.CODE_INDEX_DATA_DIR && String(env.CODE_INDEX_DATA_DIR).trim();
+  // 2026-11-17 修复(客户端实测 bug):packed=托盘安装布局,数据必须落用户目录(升级不清)。
+  // 旧值 root/scripts/data 的 root=cwd=安装目录 → 向导状态/账本写进安装目录,升级即清+与安装器
+  // env(LOCALAPPDATA)分裂 → 重开向导「回初始态+pull 重来」。npm 渠道已弃用,scripts/data 口径作废。
+  const canonicalPackedData = process.platform === 'win32'
+    ? path.join(env.LOCALAPPDATA || path.join(homedir, 'AppData', 'Local'), 'TokenSaver', 'data')
+    : path.join(homedir, '.tokensaver', 'data');
+  const envData = env.CODE_INDEX_DATA_DIR && String(env.CODE_INDEX_DATA_DIR).trim();
+  const sandbox = String(env.CODE_INDEX_SANDBOX || '').trim() === '1';
+  // 双键制:env 覆盖只在「显式沙盒」下成立(测试/CI);生产/安装态一律走布局单源。
+  const envHonored = !!envData && sandbox;
   const root = realpathOr(gitRoot || findGitRoot(cwd) || findGitRoot(moduleDir) || cwd || '.');
   const moduleAbs = realpathOr(moduleDir);
   const moduleGit = findGitRoot(moduleAbs);
-  const dataDir = dataFromEnv
-    ? path.resolve(dataFromEnv)
+  const dataDir = envHonored
+    ? path.resolve(envData)
     : packed
-      // 2026-11-17 修复(客户端实测 bug):packed=托盘安装布局,数据必须落用户目录(升级不清)。
-      // 旧值 root/scripts/data 的 root=cwd=安装目录 → 向导状态/账本写进安装目录,升级即清+与安装器
-      // env(LOCALAPPDATA)分裂 → 重开向导「回初始态+pull 重来」。npm 渠道已弃用,scripts/data 口径作废。
-      ? (process.platform === 'win32'
-        ? path.join(homedir, 'AppData', 'Local', 'TokenSaver', 'data')
-        : path.join(homedir, '.tokensaver', 'data'))
+      ? canonicalPackedData
       : moduleGit && realpathOr(moduleGit) === moduleAbs
         ? path.join(moduleAbs, 'data')
         : path.resolve(moduleAbs, '..', 'data');
+  // 非空 = 环境里有 CODE_INDEX_DATA_DIR 却未被采纳(缺沙盒开关,或安装态)。必须告警/暴露,不得静默吞线索。
+  const ignoredDataEnv = envData && !envHonored && path.resolve(envData) !== path.resolve(dataDir)
+    ? envData
+    : null;
   const hfCacheDir = packed
     ? path.join(homedir, '.tokensaver', 'hf-cache')
     : path.join(moduleAbs, 'hf-cache');
-  return { dataDir, hfCacheDir, packed };
+  return { dataDir, hfCacheDir, packed, ignoredDataEnv };
 }
 
 const layout = resolveLayout({ moduleDir: MODULE_DIR, cwd: process.cwd() });
@@ -86,6 +102,36 @@ export const DATA_DIR = layout.dataDir;
 /** transformers.js 模型缓存。权重超过远程单文件限制,不入库。 */
 export const HF_CACHE_DIR = layout.hfCacheDir;
 export const PACKED_INSTALL = layout.packed;
+
+/**
+ * 监听端口按形态固定分域(2026-12-03 用户裁定):CLI=8117/8118,客户端安装态=8119/8120。
+ *
+ * 为什么必须分域:8117/8118 是全机唯一端口,而端口探测(`probeProxy`)只测「通不通」,不校验身份。
+ * 双端 A→B / B→A 切换时,新端 ensureProxyRunning 探到旧端代理在听就判 `running` 而不拉起自己的,
+ * 于是请求持续打在旧端代理上 → 账本/快照/决策台账全写旧端 data(实测),"切了却没切"且无任何报错。
+ * 分域后两端各占各的端口,旧端在跑也不再冒充新端"已就绪",切换语义变干净。
+ *
+ * 单源规矩:所有消费方(代理/常驻/保活/托盘/虚拟条目 baseUrl/记忆配置)一律引用这里,禁止再写字面量;
+ * 跨侧断言 `test/tray/paths.test.mjs` 守住「安装态=8119/8120,CLI=8117/8118」。
+ */
+export function portsFor(packed = PACKED_INSTALL) {
+  return packed
+    ? { proxy: 8119, resident: 8120 }
+    : { proxy: 8117, resident: 8118 };
+}
+const PORTS = portsFor();
+/** 路由代理端口(宿主的 auto 虚拟条目 baseUrl 指向它)。 */
+export const PROXY_PORT = PORTS.proxy;
+/** 本地常驻推理服务端口(嵌入/精排/决策;外部记忆工具可直连)。 */
+export const RESIDENT_PORT = PORTS.resident;
+/** 被拒绝采纳的 CODE_INDEX_DATA_DIR 值(非空=环境里有该变量但未被采纳:缺沙盒开关,或安装态;
+ *  仅供诊断日志/状态面,别静默吞掉现场线索)。 */
+export const DATA_ENV_IGNORED = layout.ignoredDataEnv || null;
+if (DATA_ENV_IGNORED) {
+  // 必须让人看见:这正是 2026-12-02/03 测试机「代码块清单未建立」的机制(env 与布局分裂),静默忽略等于把
+  // 现场线索吞掉。stderr 不污染钩子 stdout 契约。
+  console.error(`[warn] 忽略 CODE_INDEX_DATA_DIR=${DATA_ENV_IGNORED}(落点只由布局决定;会与托盘/代理读的目录分裂);数据固定落 ${DATA_DIR}。测试/CI 需临时目录请同时设 CODE_INDEX_SANDBOX=1`);
+}
 /** 项目配置:位于项目资产目录(随 data 走,不随模块复制) */
 export const CONFIG_PATH = path.join(DATA_DIR, 'code-index.config.json');
 /** 关键文件注解库(2026-11-07 自 config 拆出):独立 JSON,顶层即 {路径: 注解} 映射。 */

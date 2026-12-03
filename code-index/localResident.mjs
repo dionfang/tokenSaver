@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted } from './config.mjs';
+import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted, RESIDENT_PORT, PACKED_INSTALL } from './config.mjs';
 import { loadLocalReranker, scorePair } from './localRerank.mjs'; // loadLocalRerankerSafe 内部也用(动态 import 防 wasm 机提前触原生)
 import { pidAlive, spawnLogged } from './proc.mjs';
 
@@ -19,7 +19,7 @@ const LOG_PATH = path.join(DATA_DIR, 'local-resident.log');
 // 固定端口(方向 B,2026-11-24 拍板):常驻嵌入对外的稳定门牌,外部记忆工具(Memorix 等)直连
 // http://127.0.0.1:8118/v1/embeddings;被占回落 listen(0)(见服务尾部 listenFallbackTried 链)。
 // 8117=路由代理专用,勿混用;对内消费方走状态文件发现,固定/随机均兼容。
-export const RESIDENT_FIXED_PORT = 8118;
+export const RESIDENT_FIXED_PORT = RESIDENT_PORT; // 单源:config.portsFor(CLI 8118 / 客户端 8120)
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 function keepAliveMs(text) {
@@ -59,7 +59,15 @@ function readStateFile() {
 }
 
 function modelsMatch(state) {
-  const cfg = loadConfig().models;
+  // S2-N4(20261130 夜审 P2):本函数是**客户端热路径**(residentHealth/postJson 被 residentEmbed/
+  // residentScorePairs/residentDecide 共用,再上溯 modelStatus/status/auto SessionStart/search/embed)。
+  // 旧实现裸 loadConfig() ⇒ 坏 config(手改半截/磁盘撕行)时 process.exit(1) 让整个调用进程死亡,
+  // 与「判定热路径禁 process.exit」(S12-C13)冲突。改 soft:坏 config 视为「模型不匹配」⇒
+  // 调用方自然走重拉/弃权路径(fail-open),不再进程级猝死。
+  // 家族史:20261119-2-S1-F1 / 20261120-S1-F1 / 20261120-S14-F1 已修同型,本条是漏网兄弟。
+  const c = loadConfig({ soft: true });
+  if (c._configError) return false;
+  const cfg = c.models;
   // decision 也参与比对(2026-11-08):旧版本状态文件缺该键即视为不匹配 → 换新常驻加载 /decision;
   // decisionLocalWanted=false(开关关/显式远程)时 wanted=null,写到状态文件也是 null,同口径比对
   return state?.embedding === cfg.localEmbedding && state?.reranker === cfg.localReranker
@@ -365,13 +373,16 @@ if (directRun) {
       touchIdle();
       const url = req.url || '/';
       if (req.method === 'GET' && url === '/health') {
-        send(res, 200, { ready, embedOk, rerankOk, decisionOk, embedding: embeddingId, reranker: rerankerId, decision: decisionId });
+        send(res, 200, { ok: true, role: 'resident', pid: process.pid, packed: PACKED_INSTALL, dataDir: DATA_DIR, ready, embedOk, rerankOk, decisionOk, embedding: embeddingId, reranker: rerankerId, decision: decisionId });
         return;
       }
       if (req.method === 'POST' && url === '/shutdown') {
-        send(res, 200, { ok: true });
+        send(res, 200, { ok: true, pid: process.pid });
         server.close();
-        process.exit(0);
+        // 2026-12-03 审计补:优雅退出时主动清状态文件(与空闲自退/加载失败同口径),
+        // 否则清场后残留死 pid,虽然 ensureLocalResident 会自愈,但面板/探针会短暂读到"有进程"。
+        try { fs.unlinkSync(STATE_PATH); } catch { /* 已被清掉 */ }
+        setTimeout(() => process.exit(0), 50);
       }
       if (!ready) {
         send(res, 503, { error: '模型仍在加载' });

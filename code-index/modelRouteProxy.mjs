@@ -46,7 +46,7 @@
  *     →换模型重发;2xx 只要带正常对话载荷即视为干净成功(助手正文里讨论报错不冷却模型,2026-11-04 修复)。
  * 记账:每次请求落 data/usage/proxy-usage.jsonl(实际服务模型/用量/门控与冷却结果),解决"记账失真"。
  *
- * CLI:node modelRouteProxy.mjs --port 8117 [--upstreams-file data/routing/proxy-upstreams.json]
+ * CLI:node modelRouteProxy.mjs --port 8117|8119(默认按形态:CLI 8117 / 客户端 8119) [--upstreams-file data/routing/proxy-upstreams.json]
  *     --snapshot-upstreams(从 provider_config 抓真实 baseUrl/key 快照,切 baseUrl 前先跑一次)
  */
 import fs from 'node:fs';
@@ -56,7 +56,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, loadConfig } from './config.mjs';
+import { DATA_DIR, loadConfig, PROXY_PORT, PACKED_INSTALL } from './config.mjs';
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
@@ -1068,7 +1068,9 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     if (isIngress) ingress.push(pid);
   }
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  atomicWriteFileSync(outFile, JSON.stringify({ version: 6, snapshottedAt: Date.now(), providers, ingress, providerOrder }, null, 1) + '\n');
+  // proxyPort(2026-12-03 端口分域):快照记下本形态代理端口,供 snapshot-refresh 的快路径守卫
+  // 判断「升级后端口是否已对齐」——旧快照无此字段时按不符处理,放行一次刷新(向后兼容)。
+  atomicWriteFileSync(outFile, JSON.stringify({ version: 6, snapshottedAt: Date.now(), proxyPort: PROXY_PORT, providers, ingress, providerOrder }, null, 1) + '\n');
   return { providers: Object.keys(providers).length, ingress, providerOrder, outFile };
 }
 
@@ -1819,12 +1821,29 @@ export function hostOfUrl(url = '') {
 
 // ---------- HTTP 服务 ----------
 
-export function createProxyServer({ port = 8117, upstreamsFile = UPSTREAMS_FILE, basePath = '/apps/anthropic', chainsOverride = null, usageFile = PROXY_USAGE_LOG, healthDataDir = DATA_DIR, configPath = path.join(DATA_DIR, 'code-index.config.json'), l2Override = null } = {}) {
+export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS_FILE, basePath = '/apps/anthropic', chainsOverride = null, usageFile = PROXY_USAGE_LOG, healthDataDir = DATA_DIR, configPath = path.join(DATA_DIR, 'code-index.config.json'), l2Override = null } = {}) {
   // chainsOverride:测试注入的四档位链(生产恒走快照派生)
   const state = new Map(); // convKey → {model,baseRequested,humanTurns}:升档阶段驻留(#1/#5 阶段粘住)
   const autoProtocolLocks = new Map(); // autoSegmentKey → {protocol,generation,pending,established,at};独立于阶段状态
   const sessionL2 = { embedFn: undefined, vectors: undefined }; // L2 融合票缓存(懒初始化:首次 L2 票时挂 embedFn/vectors;l2Live 恒开)
   const server = http.createServer((req, res) => {
+    // 2026-12-03 端口分域配套:代理补就绪探针与优雅退出(此前只有宿主业务路径,探活只能"连端口通不通",
+    // 无法确认这是不是「本形态」的代理;安装/切换前的清场流程需要能判定并停掉旧端实例)。
+    // 必须在 32MB 收集逻辑之前拦截:探针不发 body,走不到 req 'end' 的常规分支。
+    if (req.method === 'GET' && req.url === '/health') {
+      try {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, role: 'proxy', pid: process.pid, port, packed: PACKED_INSTALL, dataDir: DATA_DIR }));
+      } catch { /* 已断开 */ }
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/shutdown') {
+      // 优雅退出:先回 200 让调用方拿到确认,再释放监听并退出(切换/安装清场用)。
+      try { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, pid: process.pid })); } catch { /* 已断开 */ }
+      try { server.close(); } catch { /* 已关闭 */ }
+      setTimeout(() => process.exit(0), 50);
+      return;
+    }
     const chunks = [];
     let size = 0;
     let over = false; // S12-3:>32MB 回 413(原直接 destroy=connection reset 无 4xx 语义)
@@ -2532,7 +2551,7 @@ if (directRun) {
     // --tier-priority/--clear-priority 已随 role 链删除(2026-11-03):四档链档内排序由 brandPriority 决定
     console.log(JSON.stringify(snapshotUpstreams({ home: HOME, outFile: val('--out', UPSTREAMS_FILE) })));
   } else {
-    const port = Number(val('--port', 8117));
+    const port = Number(val('--port', PROXY_PORT));
     const server = createProxyServer({ port, upstreamsFile: val('--upstreams-file', UPSTREAMS_FILE) });
     // 端口已被占用 = 已有实例在服务,静默退出(端口互斥天然单例,不做重复拉起)
     server.on('error', (err) => {

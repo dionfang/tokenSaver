@@ -46,4 +46,6 @@ export function pinFacts(dataDir = DATA_DIR) {
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (directRun) console.log(JSON.stringify(pinFacts(process.env.CODE_INDEX_DATA_DIR || DATA_DIR)));
+// 数据目录单源(20261202 收敛):构造期 DATA_DIR 已按 resolveLayout 解析(安装态忽略裸 CODE_INDEX_DATA_DIR);
+// 原 `process.env.CODE_INDEX_DATA_DIR || DATA_DIR` 裸读会绕过安装态权威落点判定,与托盘/代理读的目录分裂。
+if (directRun) console.log(JSON.stringify(pinFacts(DATA_DIR)));

@@ -201,6 +201,27 @@ export function loadShadowEvidence({ dataDir = DATA_DIR, tailCap = 50000, host =
 }
 
 /**
+ * 争议池入池映射(纯函数,导出供形状守卫直测)。S2-N1(20261130 夜审 P1):
+ * 必须存**原始 voters 对象**({source:{type,...}}),供 arbitrateContested 的 voteLabel 合议读取。
+ * 旧实现取 c.vote.voters = voteLabel 的**血缘 detail-map**({type:[sourceNames]}),形状与 voteLabel
+ * 读侧契约相反 ⇒ 数组无 .type ⇒ 全部弃权 ⇒ 仲裁通道 500/500 行结构性死亡
+ * (生产池实测只积灰;探针回放 0/473 可签、还原形状后 388/473)。
+ * c.voters 是 autoSign 收到的原始票(autoSign: contested.push({...c, vote: v, dual}));
+ * 仅当 c.voters 缺失(旧调用方/外部注入)才回落 detail-map,读侧 restoreVoters 会兜住存量。
+ */
+export function toContestedEntry(c) {
+  const v = (c && c.vote) || {};
+  const rawVoters = (c && c.voters && typeof c.voters === 'object' && Object.keys(c.voters).length)
+    ? c.voters
+    : (v.voters || {});
+  return {
+    pkey: c.pkey || promptKey(c.prompt || ''), prompt: String(c.prompt || '').slice(0, 500),
+    suggested: v.type || null, votes: v.votes ?? 0, sources: v.sources ?? 0, agreement: v.agreement ?? 0,
+    voters: rawVoters, reason: 'quorum-not-met',
+  };
+}
+
+/**
  * 自动增长一次:对齐 → 并池 → **四票自动代签黄金集** → 写 exemplars.json → 需要时后台重建向量。
  * 返回 {state:'skipped'|'grown'|'failed', ...}。
  */
@@ -271,12 +292,7 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
     const contestedEntries = [];
     if (signStats && Array.isArray(signStats.contestedRows)) {
       for (const c of signStats.contestedRows) {
-        const v = c.vote || {};
-        contestedEntries.push({
-          pkey: c.pkey || promptKey(c.prompt || ''), prompt: String(c.prompt || '').slice(0, 500),
-          suggested: v.type || null, votes: v.votes ?? 0, sources: v.sources ?? 0, agreement: v.agreement ?? 0,
-          voters: v.voters || {}, reason: 'quorum-not-met',
-        });
+        contestedEntries.push(toContestedEntry(c));
       }
     }
     if (reviewStats && Array.isArray(reviewStats.demotedRows)) {
@@ -711,7 +727,7 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
   if (!(decisionActive(cfgRaw) && !dm.breakerOpen(dataDir))) {
     return { asked: 0, signed: 0, stillContested: rows.length, note: '决策模型断路器开启,本轮弃权仲裁' };
   }
-  const { signable, voteLabel, mergeAutoSigned } = await import('./autoLabel.mjs');
+  const { signable, voteLabel, mergeAutoSigned, restoreVoters } = await import('./autoLabel.mjs');
   const { renumberGolden } = await import('./buildExemplars.mjs');
   const batch = classifyBatchFn || dm.classifyBatch;
   const targets = cand.filter((c) => signable(c.prompt)).slice(0, CONTESTED_CAP);
@@ -733,7 +749,10 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
     const hit = targets.find((c) => c === r);
     if (!hit) return r;
     const fresh = answers.get(String(r.prompt || ''));
-    const voters = { ...r.voters };
+    // S2-N1(20261130 夜审 P1):存量池行是 detail-map 形状({type:[sources]}),voteLabel 读侧只认
+    // {source:{type}} ⇒ 必须还原,否则 500/500 行永久弃权。写侧已修;此还原只作用于存量(有损但保 type)。
+    const restored = restoreVoters(r.voters);
+    const voters = { ...restored.voters };
     if (fresh && Number(fresh.confidence) >= decisionMinConf) {
       voters.decision = { type: fresh.type, confidence: Number(fresh.confidence), weight: Number(fresh.confidence) >= twoVoteConf ? 2 : 1, ...(dmModel ? { model: dmModel } : {}), fresh: true };
     } else {
@@ -756,7 +775,9 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
       });
       return null; // 仲裁达成,移出争议池
     }
-    return { ...r, arbAt: now, arbResult: 'still-contested' }; // 未达成:盖戳,重问间隔内跳过
+    // 未达成:盖戳,重问间隔内跳过。存量 detail-map 行一并把还原后的 voters 写回
+    // (S2-N1:避免每周期反复还原;还原有损但保 type,决策票反正会重投)。
+    return { ...r, voters: restored.migrated ? { ...restored.voters, ...(voters.decision ? { decision: voters.decision } : {}) } : r.voters, arbAt: now, arbResult: 'still-contested' };
   }).filter(Boolean);
   if (signedRows.length) {
     const goldenFile = path.join(dataDir, 'routing', 'golden-set.jsonl');

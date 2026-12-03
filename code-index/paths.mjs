@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HF_CACHE_DIR, PACKED_INSTALL } from './config.mjs';
+import { DATA_DIR, HF_CACHE_DIR, PACKED_INSTALL, DATA_ENV_IGNORED } from './config.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,6 +23,8 @@ export function collectPaths({ moduleDir = here } = {}) {
     codeIndexRoot: moduleDir,
     packed: !!PACKED_INSTALL,
     version,
+    // 安装态下被忽略的 CODE_INDEX_DATA_DIR 残留(非空=环境里有与落点相反的旧 env,现场排查用)
+    dataEnvIgnored: DATA_ENV_IGNORED,
   };
 }
 

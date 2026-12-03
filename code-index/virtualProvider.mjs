@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR } from './config.mjs'; // v2Dir 配置的读取来源(config 不反向依赖本模块,无循环)
+import { DATA_DIR, PROXY_PORT } from './config.mjs'; // v2Dir 配置的读取来源(config 不反向依赖本模块,无循环)
 import { atomicWriteFileSync } from './proc.mjs';
 
 const ok = (msg) => console.log(msg);
@@ -261,7 +261,7 @@ const zcodeProtocolTag = (p) => (p === 'anthropic' ? 'anthropic-messages' : p ==
 const qoderProtocolTag = (p) => (p === 'anthropic' ? 'anthropic' : p === 'openai' ? 'openai' : 'openai-responses');
 const qoderAuthType = (p) => (qoderProtocolTag(p) === 'anthropic' ? 'api-key' : 'bearer');
 
-export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', baseUrl = 'http://127.0.0.1:8117/apps/zcode', qoder = false, autoName = null, zcodeV2Dir = null, autoProtocol = null } = {}) {
+export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', baseUrl = `http://127.0.0.1:${PROXY_PORT}/apps/zcode`, qoder = false, autoName = null, zcodeV2Dir = null, autoProtocol = null } = {}) {
   const protocol = normalizeAutoProtocol(autoProtocol) || 'anthropic'; // 默认 anthropic(2026-11-29 用户裁定)
   const target = autoName != null && isAutoModelName(autoName) ? autoName : null; // null=保持现状;非 auto 系名字拒绝(锚不可漂移)
   let file;
@@ -388,7 +388,7 @@ export function ensureAutoEntryOnV2Dir({ dataDir = DATA_DIR, rate = null, zcodeV
     const backup = file + '.bak-tokensaver';
     fs.copyFileSync(file, backup);
     // autoProtocol(2026-11-29):兜底播种也按配置的入站协议写标签;缺省 anthropic
-    rules.push(zcodeAutoRule('tokenSaverModel', 'TokenSaver', 'http://127.0.0.1:8117/apps/zcode', autoDisplayName(rate), normalizeAutoProtocol(autoProtocol) || 'anthropic'));
+    rules.push(zcodeAutoRule('tokenSaverModel', 'TokenSaver', `http://127.0.0.1:${PROXY_PORT}/apps/zcode`, autoDisplayName(rate), normalizeAutoProtocol(autoProtocol) || 'anthropic'));
     const order = pc.config.providerOrder;
     if (Array.isArray(order) && !order.includes('tokenSaverModel')) order.push('tokenSaverModel');
     const modelRules = pc.config.modelConfigRules?.providerModelRules;
@@ -428,7 +428,7 @@ export function refreshAutoModelName({ home = os.homedir(), rate = null } = {}) 
         providerId: qoder ? 'tokensaver-auto' : 'tokenSaverModel',
         autoName,
         autoProtocol: curAutoProtocol,
-        baseUrl: qoder ? 'http://127.0.0.1:8117/apps/qoder' : 'http://127.0.0.1:8117/apps/zcode',
+        baseUrl: `http://127.0.0.1:${PROXY_PORT}/apps/` + (qoder ? 'qoder' : 'zcode'),
       });
     } catch (e) {
       out[qoder ? 'qoder' : 'zcode'] = { error: String(e && e.message ? e.message : e) };

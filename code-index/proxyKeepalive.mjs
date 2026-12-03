@@ -19,7 +19,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { DATA_DIR } from './config.mjs';
+import { DATA_DIR, PROXY_PORT } from './config.mjs';
 import { pidAlive, spawnLogged } from './proc.mjs';
 import { isAutoModelName, resolveZcodeV2Dir } from './virtualProvider.mjs';
 
@@ -31,8 +31,9 @@ export const VIRTUAL_PROVIDER_ID = 'tokenSaverModel';
 export const QODER_VIRTUAL_PROVIDER_ID = 'tokensaver-auto';
 /** 全部虚拟条目 id(两端各自播种一个,都指向本地代理)。 */
 export const VIRTUAL_PROVIDER_IDS = [VIRTUAL_PROVIDER_ID, QODER_VIRTUAL_PROVIDER_ID];
-/** 本地代理默认端口(与 modelRouteProxy.mjs 的 CLI 默认值一致)。 */
-export const PROXY_PORT = 8117;
+/** 本地代理端口:单源在 config.mjs 的 portsFor(按形态分域:CLI=8117 / 客户端=8119)。
+ *  2026-12-03 前此处是 `= 8117` 字面量,与 modelRouteProxy 的默认值各写一份——端口分域后必须单源。 */
+export { PROXY_PORT };
 /** 拉起后等待端口就绪的上限(毫秒)——不等到就绪,这一轮请求会 connection refused。 */
 const READY_WAIT_MS = 2500;
 /** 拉起失败后的重试冷却(毫秒):避免代理起不来时每轮都刷一次进程。 */
@@ -45,11 +46,16 @@ export function respawnGuardPath(dataDir = DATA_DIR) { return path.join(dataDir,
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
 
 /** 代理 pid 文件在且进程活着 → 确定在跑(最快的判定,零网络)。
- *  pid+ts 双条件(2026-11-10 二次审计 P2-13):防 pid 复用把已死的旧代理误判为存活;无 ts 的旧格式按存活兼容。 */
-export function proxyPidAlive(dataDir = DATA_DIR) {
+ *  pid+ts 双条件(2026-11-10 二次审计 P2-13):防 pid 复用把已死的旧代理误判为存活;无 ts 的旧格式按存活兼容。
+ *  2026-12-03 审计补(端口分域升级残留):再加 port 校验——pid 文件记的端口必须等于本形态端口。
+ *  否则旧客户端(8117)升级后若旧代理进程仍活着,新客户端(8119)读同一 data 的 pid 文件会判
+ *  「running」而不拉自己的代理 ⇒ auto 档全轮 connection refused。无 port 的旧格式按不符处理
+ *  (放行重拉一次,新代理写盘即带 port,之后恢复零网络快判)。 */
+export function proxyPidAlive(dataDir = DATA_DIR, port = PROXY_PORT) {
   const rec = readJson(proxyPidPath(dataDir));
   if (!rec || !pidAlive(Number(rec.pid))) return false;
   if (Number.isFinite(Number(rec.ts)) && Date.now() - Number(rec.ts) > 24 * 3600 * 1000) return false;
+  if (Number(rec.port) !== port) return false;
   return true;
 }
 
@@ -174,7 +180,7 @@ export async function ensureProxyRunning({
     const list = models || virtualProviderModels({});
     const judge = shouldEnsureProxy(payload || {}, { models: list });
     if (!judge.needed) return { state: 'skipped', reason: judge.reason };
-    if (proxyPidAlive(dataDir)) return { state: 'running', reason: 'pid 文件在且进程活着', via: 'pid' };
+    if (proxyPidAlive(dataDir, port)) return { state: 'running', reason: 'pid 文件在且进程活着(端口相符)', via: 'pid' };
     if (await probeProxy(port, probeTimeoutMs)) return { state: 'running', reason: '端口已在监听', via: 'probe' };
     const guard = readJson(respawnGuardPath(dataDir));
     if (guard && Date.now() - Number(guard.at || 0) < RESPAWN_COOLDOWN_MS) {

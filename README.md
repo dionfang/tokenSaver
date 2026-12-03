@@ -1,6 +1,6 @@
 # TokenSaver
 客户端下载 
-[https://gitcode.com/dionfang/TokenSaver/releases/download/v2.0.0/TokenSaver-Setup-0.2.27.exe](url)
+[TokenSaver-Setup-1.0.7.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v3.0.0/TokenSaver-Setup-1.0.7.exe)
 ## 中文项目简介
 
 ### 项目简介
@@ -110,7 +110,9 @@ node search.mjs 关键词 --k 5
 
 复制 `code-index/` 这一个目录到项目任意位置,建议 `scripts/code-index`。必须带上 `hf-cache`;不要带 `node_modules` 与 `data/`。
 
-数据写在与该目录平级的 `data/`(若 `code-index` 本身是 git 根则写在其下的 `data/`);可用环境变量 `CODE_INDEX_DATA_DIR` 改位置。
+数据写在与该目录平级的 `data/`(若 `code-index` 本身是 git 根则写在其下的 `data/`)。
+
+> **数据落点只由目录布局决定,不接受环境变量改写**(2026-12-03 起)。`CODE_INDEX_DATA_DIR` 在任何形态下都不再生效——它原是 npm 渠道的覆盖口(npm 发布已废弃),残留的副作用是安装器/旧版写入后钩子继承它、把索引建到别处(实测 ProgramData 分裂,面板恒显「代码块清单未建立」)。测试/CI 若需临时数据目录,必须同时设 `CODE_INDEX_DATA_DIR=<目录>` **和** `CODE_INDEX_SANDBOX=1`,双键齐备才生效;生产环境无法用一句 `setx` 搬走数据。
 
 ```bash
 cd 目标项目/scripts/code-index
@@ -308,7 +310,9 @@ Later, edit `roots` in `data/code-index.config.json` and run `node init.mjs` wit
 
 Copy the `code-index/` directory into the project anywhere; `scripts/code-index` is the suggested path. You must include `hf-cache`; do not include `node_modules` or `data/`.
 
-Data is written to a `data/` directory beside it (or inside it when `code-index` is itself the git root). Override the location with `CODE_INDEX_DATA_DIR`.
+Data is written to a `data/` directory beside it (or inside it when `code-index` is itself the git root).
+
+> **The data location is decided purely by directory layout; no environment variable can move it** (since 2026-12-03). `CODE_INDEX_DATA_DIR` no longer takes effect in any layout — it was the npm channel's override hook (npm publishing is retired), and its leftover effect was that an installer/older version wrote it, hooks inherited it and built the index elsewhere (observed ProgramData split, panel stuck at "code chunk list not built"). Tests/CI that need a temporary data dir must set **both** `CODE_INDEX_DATA_DIR=<dir>` **and** `CODE_INDEX_SANDBOX=1`; only the pair takes effect, so a stray `setx` in production cannot relocate data. The desktop installer also no longer writes this variable.
 
 ```bash
 cd target-project/scripts/code-index

@@ -54,7 +54,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
+import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, PROXY_PORT, RESIDENT_PORT, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
 import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
 import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
@@ -62,7 +62,7 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -101,6 +101,34 @@ export function detectInstalledAgents(home = os.homedir()) {
   return out;
 }
 
+/** Ollama 并发驻留上限调优(2026-11-30 V2 单源收敛,唯一实现):写用户级 OLLAMA_MAX_LOADED_MODELS=5,
+ *  防聊天模型挤入 LRU 逐走调用最稀疏的嵌入模型(keep_alive 24h 救不了 LRU;2026-11-18 方案 A)。
+ *  幂等:REG_SZ 实际值数值比较(旧 includes('5') 把 15/50/25 误判已配),已同值零动作;
+ *  reg/powershell 三发各 10s 超时;失败不抛(调用方提示手工)。对已运行 Ollama 需重启生效(env 启动时读)。
+ *  卸载(uninit)保留此环境变量不回退(P3 2026-11-24)。消费方:本文件 gpu 部署段 + --ollama-tune 早退分支
+ *  (向导 gpu 复检经 CLI 调这里;托盘侧禁止镜像本算法,test/init.test.mjs 源码锚守卫)。 */
+export function ensureOllamaMaxLoaded({ platform = process.platform, env = process.env, run = spawnSync } = {}) {
+  const KEY = 'OLLAMA_MAX_LOADED_MODELS', WANT = '5';
+  if (platform !== 'win32') {
+    return env[KEY]
+      ? { ok: true, already: true, note: `环境变量已设 ${KEY}=${env[KEY]}` }
+      : { ok: true, already: false, note: `Linux/macOS:建议为 Ollama 服务设 ${KEY}=${WANT}(防嵌入模型被 LRU 驱逐;如 systemd Environment=)` };
+  }
+  try {
+    const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    const cur = Number((/REG_SZ\s+(\S+)/.exec(String(q.stdout || '')) || [])[1]);
+    if (q.status === 0 && String(q.stdout || '').includes(KEY) && cur === Number(WANT)) {
+      return { ok: true, already: true, note: `Ollama 并发驻留上限已配置(${KEY}=${WANT})` };
+    }
+    const set = run('reg', ['add', 'HKCU\\Environment', '/v', KEY, '/t', 'REG_SZ', '/d', WANT, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    if (set.status !== 0) return { ok: false, already: false, note: `${KEY} 写入失败(可手工设:系统环境变量同名=${WANT}),不影响安装` };
+    try { run('powershell', ['-NoProfile', '-Command', `[Environment]::SetEnvironmentVariable("${KEY}","${WANT}","User")`], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
+    return { ok: true, already: false, note: `已写入用户级 ${KEY}=${WANT}(防嵌入模型被 LRU 驱逐)——对已在运行的 Ollama 需重启后生效` };
+  } catch (e) {
+    return { ok: false, already: false, note: `${KEY} 配置异常(${e?.message || e}),不影响安装` };
+  }
+}
+
 /** 解析 init 参数。错误时返回 { error },不写配置。同一参数出现多次时后者生效。 */
 export function parseInitArgs(argv) {
   const out = { roots: null, modelIn: null, hooks: null, memorixLlm: null, interactive: false };
@@ -117,6 +145,8 @@ export function parseInitArgs(argv) {
     if (token === '--routing-on') { out.routingOn = true; continue; }
     // 命令行交互式接入(2026-11-27):无值旗标,进入 readline 问答
     if (token === '--interactive') { out.interactive = true; continue; }
+    // 仅调优 Ollama 驻留上限(2026-11-30 V2 单源收敛):无值旗标,早退只做 env 写入,不跑部署
+    if (token === '--ollama-tune') { out.ollamaTune = true; continue; }
     const eq = token.indexOf('=');
     if (eq !== -1) {
       name = token.slice(0, eq);
@@ -317,7 +347,7 @@ export function memorixNodeOk(nodeVersion) {
 }
 
 /** 按 modelIn 生成 Memorix 嵌入 TOML(阶段A,2026-11-25):GPU=Ollama OpenAI 兼容层(须带 /v1,
- *  memorix 1.10.x 直拼 ${base_url}/embeddings);CPU=本地常驻 8118 的 OpenAI 方言 shim(同 pipe)。
+ *  memorix 1.10.x 直拼 ${base_url}/embeddings);CPU=本地常驻 RESIDENT_PORT 的 OpenAI 方言 shim(同 pipe)。
  *  两种接法均已实弹验证(api-qwen3 1024d / api-jina 768d)。纯函数。 */
 /** 只产 [embedding] 段(补写场景用;20261127 修 S14-N1:旧实现连同 [memory] 一起返回,
  *  导致已有 [memory] 的配置文件被追加出第二个 memory 表 → TOML 非法/覆盖用户设置)。 */
@@ -326,7 +356,7 @@ export function memorixEmbeddingSection(modelIn) {
     return ['[embedding]',
       'provider = "api"',
       'model = "jina-embeddings-v2-base-zh"',
-      'base_url = "http://127.0.0.1:8118"',
+      `base_url = "http://127.0.0.1:${RESIDENT_PORT}"`,
       'api_key = "none"',
       'dimensions = 768',
       ''].join('\n');
@@ -414,7 +444,13 @@ export function syncMemorixEmbedding({ home = os.homedir(), modelIn = 'local' } 
       const e = t.findIndex((l, i) => i > s && l.startsWith('['));
       return norm(t.slice(s, e < 0 ? t.length : e));
     };
-    const managed = ['local', 'ollama'].some((m) => cur === tplSection(m));
+    // 2026-12-03 审计修(升级阻断):端口分域后 local 段 base_url 由 8118 变 8120(客户端)。
+    // 旧口径 managed = 「当前段逐字等于某模板」⇒ 存量机的旧端口段判等失败 → 被当成「用户自定义」
+    // 拒绝覆盖 → Memorix 永远连旧端口(客户端常驻已在 8120),语义检索静默降级为词法。
+    // 现改为**语义判等**:除 base_url 的端口外其余键值与模板一致即视为受管段(端口是可变字段,
+    // 由本函数负责对齐);用户真改过 model/dimensions/provider/api_key 仍判自定义、不动。
+    const stripPort = (s) => s.replace(/base_url\s*=\s*"http:\/\/127\.0\.0\.1:\d+(\/v1)?"/g, 'base_url = "<port>"');
+    const managed = ['local', 'ollama'].some((m) => stripPort(cur) === stripPort(tplSection(m)));
     if (!managed) return { synced: false, file, note: '用户自定义 [embedding],不覆盖' };
     const target = tplSection(modelIn);
     if (cur === target) return { synced: false, file, note: '已同步' };
@@ -708,13 +744,17 @@ export function resolvePackedMemorixCli({ moduleDir = here } = {}) {
 }
 
 /** init 侧探 memorix CLI(避免循环 import 内联轻量版)。本地 node_modules 优先(2026-11-25 本地化),
- *  PATH 兜底(存量全局安装兼容)。PATH 探到后必须解析出真实 JS 入口:
+ *  装机 packed 次之(2026-12-02 修复:托盘「修复」走本函数,装机布局 vendor 被 extraResources 排除,
+ *  只查 vendor+PATH 恒 null → ensure*MemorixMcp 全部跳过,MCP 写不进;随包 memorix 明明在位),
+ *  PATH 末位兜底(存量全局安装兼容)。PATH 探到后必须解析出真实 JS 入口:
  *  `node memorix` 按路径解析会 Cannot find module(2026-11-25 实证),裸 .cmd shim 又依赖宿主 shell。
  *  Windows:npm 全局 shim 与 node_modules 同目录;POSIX:bin 符号链接 realpath 直指 CLI JS。
  *  解析不出才回退命令名(交宿主 shell 解析)。返回 {command,args,source} 或 null。 */
 export function resolveMemorixCliForInit({ moduleDir = here } = {}) {
   const local = memorixLocalEntry(moduleDir);
   if (fs.existsSync(local)) return { command: process.execPath, args: [local], source: 'local' };
+  const packed = resolvePackedMemorixCli({ moduleDir }); // 开发布局 <仓>/memorix 不存在 → 恒 null,不影响本地/PATH 口径
+  if (packed) return packed;
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['memorix'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
   if (probe.status !== 0 || !String(probe.stdout || '').trim()) return null;
   const shim = String(probe.stdout).split('\n')[0].trim();
@@ -1207,6 +1247,13 @@ if (parsedArgs.error) {
   console.error(`[err] ${parsedArgs.error}`);
   process.exit(1);
 }
+// --ollama-tune 早退(2026-11-30 V2 单源收敛):只做 Ollama 驻留上限调优,不写配置/不装依赖/不接线。
+// 向导 gpu 复检(recheck-ollama)经此分支消费同一实现,托盘不再镜像 reg 写入算法。
+if (parsedArgs.ollamaTune) {
+  const t = ensureOllamaMaxLoaded();
+  console.log(`  [${t.ok ? 'ok' : 'warn'}] ${t.note}`);
+  process.exit(t.ok ? 0 : 1);
+}
 if (parsedArgs.interactive) {
   const collected = await interactiveCollect(parsedArgs);
   parsedArgs.hooks = collected.hooks ?? parsedArgs.hooks;
@@ -1425,27 +1472,11 @@ if (!configExisted || modelInArg) {
     console.error(`        ollama pull ${DEFAULT_CONFIG.models.embedding}`);
     console.error(`        ollama pull ${DEFAULT_CONFIG.models.reranker}`);
     console.error(`        ollama pull ${DEFAULT_CONFIG.models.decision}(本地决策判定,替代远程 decision-model-preview)`);
-    // 2026-11-18 用户裁决(方案 A 客户端化,CLI 同口径):gpu 路径代写用户级 OLLAMA_MAX_LOADED_MODELS=5
-    // 抬高并发驻留上限,防聊天模型挤入 LRU 逐走调用最稀疏的嵌入模型(keep_alive 24h 救不了 LRU)。
-    // 幂等:已同值跳过;reg add 失败不阻断(提示手工);对已运行 Ollama 需重启生效(env 启动时读)。
-    // 卸载(uninit)保留此环境变量不回退——良性 Ollama 驻留调优、可能用户自设(见 uninit“不动”清单,P3 2026-11-24)。
-    try {
-      const KEY = 'OLLAMA_MAX_LOADED_MODELS', WANT = '5';
-      if (process.platform === 'win32') {
-        // S14-3(20261119 夜审):reg/powershell 三发带 10s 超时(挂死不再阻塞 CLI 安装主流程);已配判定解析 REG_SZ 实际值数值比较(旧 includes('5') 把 15/50/25 误判已配)
-        const q = spawnSync('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-        const cur = Number((/REG_SZ\s+(\S+)/.exec(String(q.stdout || '')) || [])[1]);
-        if (!(q.status === 0 && String(q.stdout || '').includes(KEY) && cur === Number(WANT))) {
-          const set = spawnSync('reg', ['add', 'HKCU\\Environment', '/v', KEY, '/t', 'REG_SZ', '/d', WANT, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-          if (set.status === 0) {
-            try { spawnSync('powershell', ['-NoProfile', '-Command', '[Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS","5","User")'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
-            console.error(`  [ok] 已写入用户级 OLLAMA_MAX_LOADED_MODELS=${WANT}(防嵌入模型被 LRU 驱逐)——对已在运行的 Ollama 需重启后生效`);
-          } else console.error(`  [warn] OLLAMA_MAX_LOADED_MODELS 写入失败(可手工设:系统环境变量同名=${WANT}),不影响安装`);
-        } else console.error(`  [ok] Ollama 并发驻留上限已配置(OLLAMA_MAX_LOADED_MODELS=${WANT})`);
-      } else if (!process.env.OLLAMA_MAX_LOADED_MODELS) {
-        console.error(`  [提示] Linux/macOS:建议为 Ollama 服务设 OLLAMA_MAX_LOADED_MODELS=${WANT}(防嵌入模型被 LRU 驱逐;如 systemd Environment=)`);
-      }
-    } catch { /* 配置尽力,失败不影响安装 */ }
+    // 2026-11-18 用户裁决(方案 A 客户端化):gpu 路径代写用户级 OLLAMA_MAX_LOADED_MODELS=5。
+    // 2026-11-30 V2 单源收敛:实现唯一在 ensureOllamaMaxLoaded(本文件顶部导出),向导经 --ollama-tune
+    // 走同一函数;此处只消费返回值打日志,不再内联 reg 算法。
+    const tune = ensureOllamaMaxLoaded();
+    console.error(`  [${tune.ok ? 'ok' : 'warn'}] ${tune.note}`);
   }
   console.error('        该路径拉起失败时检索降级 bm25,不自动改换另一条路径;决策模型拉起失败则决策票弃权(fail-open)。');
 }
@@ -1462,8 +1493,24 @@ if (PACKED_INSTALL) {
   ok('依赖就绪');
 }
 
-log(`\n[3/5] 后台启动首版索引构建(不等待)`);
+log(`\n[3/5] 端口清场 + 后台启动首版索引构建(不等待)`);
 {
+  // 2026-12-03 用户裁定(安装/切换清场):先扫四个端口(CLI 8117/8118、客户端 8119/8120),把能确认是
+  // 本产品的旧代理/旧常驻**优雅退出**(POST /shutdown)再拉起本端。目的:①旧端进程不再白占内存;
+  // ②旧常驻装的是另一套模型,不清场会让新端内部消费静默打到旧实例(维度不符/被旧模型代答而不报错);
+  // ③A↔B 切换不留残影。fail-open:清场异常不阻断安装主流程(只告警)。
+  // 2026-12-03 审计修:includeCurrent=false —— **只清另一形态**。init 常被用户在活跃会话里重跑
+  // (改 roots/修钩子),若连本端代理一起停,本会话下一轮请求会 connection refused(CLI 靠 prompt-guard
+  // 下轮自愈,托盘侧要等 60s watchdog),属自伤。本端实例的模型一致性由 warm/cleanup 既有链负责。
+  try {
+    const { clearPorts } = await import('./portCleanup.mjs');
+    const r = await clearPorts({ includeCurrent: false, onInfo: console.error });
+    if (r.stopped.length) ok(`端口清场:已优雅停止另一形态实例 ${r.stopped.map((s) => `${s.port}(${s.kind})`).join(', ')}`);
+    if (r.failed.length) console.error(`  [warn] 端口清场未完成:${r.failed.map((f) => `${f.port}:${f.reason}`).join(', ')}(继续安装)`);
+    if (!r.stopped.length && !r.failed.length) ok('端口清场:另一形态无残留实例');
+  } catch (e) {
+    console.error(`  [warn] 端口清场跳过:${e?.message || e}(继续安装)`);
+  }
   const child = spawnLogged(path.join(here, 'auto.mjs'), path.join(DATA_DIR, 'auto.log'), here);
   ok(`auto.mjs 已分离后台运行(pid ${child.pid}):build → 增量 embed → 预热;进度看 data/auto.log 与 data/embed.log`);
   console.error('  [note] 所选嵌入路径拉起失败时检索保持 bm25,不自动改换另一条路径。CPU 全量嵌入可达十几分钟(后台进行,不阻塞)');
@@ -1486,7 +1533,7 @@ log(`\n[3/5] 后台启动首版索引构建(不等待)`);
     try { cfgModelIn = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'code-index.config.json'), 'utf8'))?.modelIn; } catch { /* 无配置 */ }
     const chosen = (modelInArg || cfgModelIn) || 'local';
     const cfg = ensureMemorixConfig({ modelIn: chosen });
-    console.error(`  [ok] Memorix 嵌入配置(${chosen === 'local' ? 'CPU/8118 jina 768d' : 'GPU/11434 qwen 1024d'}):${cfg.note}(${cfg.file})`);
+    console.error(`  [ok] Memorix 嵌入配置(${chosen === 'local' ? 'CPU/ jina 768d' : 'GPU/11434 qwen 1024d'}):${cfg.note}(${cfg.file})`);
     const inj = syncMemorixInject({});
     if (inj.synced) console.error(`  [ok] Memorix 注入档:${inj.note}(${inj.file})`);
     const mllm = syncMemorixMemoryLlm({ llm: parsedArgs.memorixLlm });
@@ -2415,7 +2462,7 @@ if (hookTools.includes('qoder')) {
   // 虚拟条目(单 auto 档,同 ZCode 策略);快照/清单同步由 snapshot-refresh 双端共用。
   // 双端隔离(2026-11-04 用户定档):Qoder 走宿主专属前缀 /apps/qoder——代理按前缀判宿主,
   // 各宿主只在快照中带自己 host 标签的供应商里路由,auto 不再混入另一端配置的模型。
-  const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: 'http://127.0.0.1:8117/apps/qoder', autoProtocol: resolvedAutoProtocol });
+  const vq = ensureVirtualProviderEntry({ qoder: true, providerId: 'tokensaver-auto', baseUrl: `http://127.0.0.1:${PROXY_PORT}/apps/qoder`, autoProtocol: resolvedAutoProtocol });
   if (!vq.seeded && !vq.refreshed) console.log(`  [note] Qoder 虚拟供应商 tokensaver-auto:${vq.note}`);
 }
 if (hookTools.includes('cursor')) rewriteCursorUserHooks();
