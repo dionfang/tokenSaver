@@ -1,11 +1,13 @@
 # TokenSaver
 客户端下载 
 [TokenSaver-Setup-1.0.7.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v3.0.0/TokenSaver-Setup-1.0.7.exe)
+
+![6fef6c29bd276909955f0554c53376b.png](https://raw.gitcode.com/user-images/assets/11189521/a7a5a091-4e8e-41dc-aa34-1b01e1c23e52/6fef6c29bd276909955f0554c53376b.png '6fef6c29bd276909955f0554c53376b.png')
 ## 中文项目简介
 
 ### 项目简介
 
-TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。
+TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。当前开源部分为核心功能模块，支持命令行方式运行，与客户端模式完全解耦，保留所有客户端功能。
 
 #### 各 Agent 工具的模块支持一览
 
