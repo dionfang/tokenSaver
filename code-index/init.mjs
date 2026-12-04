@@ -25,13 +25,13 @@
  *   4) 接线会话 hook:**统一装在用户级配置**(ZCode ~/.zcode/cli/config.json;Cursor ~/.cursor/hooks.json;
  *      Qoder ~/.qoder-cn/settings.json,国际版 ~/.qoder),绝对路径直指本模块,所有工作区共享一份,
  *      不依赖各仓的工作区信任审批。同时清理各 root 工作区里本模块的旧钩子与转发器。
- *      默认只装当前 agent(Cursor/ZCode/Qoder)那一套;认不出则三套都装。
+ *      默认只装当前 agent(Cursor/ZCode/Qoder/TRAE)那一套;认不出则四套都装。
  *      Cursor 另接 beforeSubmitPrompt → prompt-guard(透传 additionalContext 注入;改嵌入模型才后台重嵌)+ afterAgentResponse → agent-usage(token 记账)。
- *      三套都接 Read/终端整读拦截(超限先改写语义区间,选不出再 deny;区间读放行;5 分钟内重试放行;出错 fail-open):
+ *      四套都接 Read/终端整读拦截(超限先改写语义区间,选不出再 deny;区间读放行;5 分钟内重试放行;出错 fail-open):
  *      Cursor preToolUse 两条字面 matcher(Read、Grep)+beforeShellExecution(cat)+postToolUse 字面 Bash(git commit 保鲜);
- *      ZCode/Qoder PreToolUse ^Read$|^Bash$|^Grep$。正则不能写进 Cursor 的 matcher,否则整组被跳过。
- *      (三端 PostToolUse → read-nudge;ZCode/Qoder 的提交保鲜 matcher 为 Bash / Bash|Shell)。
- *      --hooks all|cursor|zcode|qoder 可覆盖。每次运行只重写选中工具的用户级配置里本模块的钩子;
+ *      ZCode/Qoder/TRAE PreToolUse ^Read$|^Bash$|^Grep$。正则不能写进 Cursor 的 matcher,否则整组被跳过。
+ *      (四端 PostToolUse → read-nudge;ZCode/Qoder/TRAE 的提交保鲜 matcher 为 Bash / Bash|Shell / Shell)。
+ *      --hooks all|detected|cursor|zcode|qoder|trae 可覆盖。每次运行只重写选中工具的用户级配置里本模块的钩子;
  *      同文件里的其他钩子保留。JSON 解析失败则不改该文件。
  *   4b) ZCode 专用:幂等播种虚拟供应商条目 tokenSaverModel(~/.zcode/v2/provider_config.json;
  *      baseUrl→本地代理(auto 前缀 /apps/zcode(2026-11-07 前缀统一 /apps/<宿主>)),模型清单恒为单 auto 档(2026-11-02 档位制取代镜像清单制),
@@ -1134,7 +1134,7 @@ export function modelRoutingScaffold() {
   //   学逐信号倍数 + 搜门槛小网格,折外代价过门控才落候选(恒 disabled,绝不碰 live);
   //   自动晋升=连续 2 轮接受(间隔≥半节流窗)+逐折无回归+签名异于 live 才通电,晋升满观察窗(默认 24h)后
   //   成本中位恶化>15% 自动回滚 prev 并冷却签名;--enable/--disable/--rollback-now 手动晋升/关回/回滚。
-  //   词表永不自动改;allowBoost=false 时高纯度信号只降不升(升档 8 倍价,升权等于加杠杆)。
+  //   词表永不自动改;allowBoost=false 时高纯度信号只降不升(升档增加成本,升权等于加杠杆)。
     tierOptimize: { enabled: false }, // 算法参数(folds/minN/priorN 等)已回收为系统域(2026-11-14),代码默认兜底
   };
 }
@@ -1299,6 +1299,17 @@ if (configExisted) {
     if (setRootsArg.length && !next.length) {
       console.error('[err] --set-roots 没有可用路径,未改配置');
       process.exit(1);
+    }
+    // 单仓退订清理(2026-12-04):被移出名单的 root 剥掉 AGENTS.md 注入段(保留用户内容),
+    // 与 uninit 全局剥除同一实现(agentsSections.mjs)。absent/no-injection 静默跳过;
+    // bugfix-sop.md 不清(用户仓经验资产,uninit 全局卸载也不删)。
+    // 仅整表替换分支做(--roots 并入语义只增不减);差异按解析后路径判。
+    const prevRootsResolved = (cfgOld.roots || []).map(r => path.resolve(r));
+    const nextSet = new Set(next.map(r => path.resolve(r)));
+    for (const p of prevRootsResolved.filter(p => !nextSet.has(p))) {
+      const st = stripAgentsFile(path.join(p, 'AGENTS.md'), { dietTemplatePath: path.join(here, 'output-diet.md') });
+      if (st === 'clean') console.error(`  [ok] [${path.basename(p)}] 已退订:AGENTS.md 注入段剥除(用户内容保留)`);
+      else if (st === 'deleted') console.error(`  [ok] [${path.basename(p)}] 已退订:AGENTS.md 仅含注入内容,已整文件删除`);
     }
     roots = next;
     if (JSON.stringify(roots) !== JSON.stringify(cfgOld.roots || [])) {
@@ -2077,6 +2088,8 @@ export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntr
 // init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
 import { HOSTS } from './hosts/index.mjs';
 const zcodeSpec = HOSTS.zcode;
+// AGENTS.md 剥离纯函数单源(2026-12-04 单仓退订清理):与 uninit 同一实现,剥被移除 root 的注入段。
+import { stripAgentsFile } from './agentsSections.mjs';
 
 /** 用户级转发器文件名单一来源(2026-11-10 纪律段第 10 条):uninit 的清理清单与 deploySync 的
  *  hooks 同步门禁都从这里取,禁止在 uninit 手抄。增删/改名 rewrite*UserHooks 里的转发器时,

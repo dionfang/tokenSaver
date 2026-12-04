@@ -41,7 +41,6 @@ import {
 import { resolveZcodeV2Dir } from './virtualProvider.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const PONYTAIL_MARK = '<!-- ponytail -->';
 const say = (msg) => process.stdout.write(msg + '\n');
 
 function readJson(file) {
@@ -169,89 +168,19 @@ export function uninstallTraeUserHooks({ home = os.homedir() } = {}) {
 
 // ---------- 步骤 4:AGENTS.md ----------
 
-/** 剥掉纪律段:<!-- code-index --> 标记锚(与 init wireAgents 同构:标题文字可变——
- *  旧版锚定固定标题「## 代码检索纪律」,用户改过标题且未被新版 init 重写的旧部署会剥不掉残留),
- *  至下一个注入段标记或任意层级标题。
- *  S3-F1(2026-11-14 夜审,与已修 P2-15 同族):段后既无标记也无标题时,旧逻辑吞到文末,
- *  连段后无标题的用户纯文本一起删。收窄:段体以编号条目行结尾——尾部非编号行保留不删;
- *  段内无编号行(未知形态)维持旧行为(无法判定边界,保守不动)。 */
-export function stripDisciplineSection(content) {
-  const sectionRe = /<!-- code-index[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet)[^>]* -->|\r?\n#{2,6} |$)/;
-  const m = content.match(sectionRe);
-  if (!m) return null;
-  let cut = m[0];
-  const rest = content.slice(m.index + m[0].length);
-  const bounded = /\r?\n<!-- (?:code-index|ponytail|output-diet)[^>]* -->|\r?\n#{2,6} /.test('\n' + rest);
-  if (!bounded) {
-    const lines = cut.split(/\r?\n/);
-    let last = -1;
-    lines.forEach((l, i) => { if (/^\d+\.\s/.test(l)) last = i; });
-    if (last >= 0 && last < lines.length - 1) cut = lines.slice(0, last + 1).join('\n');
-  }
-  return content.slice(0, m.index) + content.slice(m.index + cut.length);
+/** 剥段函数已抽到 agentsSections.mjs(2026-12-04 单仓退订清理:init --set-roots 移除 root 时也用
+ *  同一实现;uninit 转发导出保持消费方/test 零改动,行为与原 uninit 本体逐行一致)。
+ *  stripAgentsFile 转发版默认注入本模块旁的 output-diet.md 模板路径——原 uninit 本体按 here 解析
+ *  模板(精确块匹配优先),单参调用必须与旧行为一致(否则退化路径残留标题,rootB 判 clean 不判 deleted)。 */
+import { stripAgentsFile as _stripAgentsFile, stripDietSection as _stripDietSection } from './agentsSections.mjs';
+export function stripAgentsFile(agentsPath, opts = {}) {
+  return _stripAgentsFile(agentsPath, { dietTemplatePath: path.join(here, 'output-diet.md'), ...opts });
 }
-
-/** 剥掉输出纪律段:优先按 init 写入的精确模板块移除(段后用户内容保留);
- *  模板被改过无法识别时,退化路径切到段后的下一个二级标题(段后用户内容保留),
- *  仅当段后无任何二级标题才切到文末(2026-11-10 二次审计 P2-15:旧退化路径 slice(0,idx) 会
- *  连纪律段之后的用户内容一起删掉,与 stripPonytailSection 同类问题同修)。 */
-export function stripDietSection(content) {
-  const m = content.match(/<!-- output-diet[^>]* -->/);
-  if (!m) return { content, changed: false };
-  const idx = m.index;
-  let body = '';
-  try {
-    body = fs.readFileSync(path.join(here, 'output-diet.md'), 'utf8').trim();
-  } catch { /* 模板不在,走退化路径 */ }
-  if (body) {
-    const block = `${m[0]}\n${body}\n`;
-    const bIdx = content.indexOf(block);
-    if (bIdx >= 0) return { content: content.slice(0, bIdx) + content.slice(bIdx + block.length), changed: true };
-  }
-  const nextHeading = content.indexOf('\n## ', idx + m[0].length);
-  const end = nextHeading >= 0 ? nextHeading + 1 : content.length;
-  return { content: content.slice(0, idx) + content.slice(end), changed: true };
+export function stripDietSection(content, dietTemplatePath) {
+  // 原本体按 here 找模板(闭包);转发版默认注入同一路径,显式传参可覆盖(签名向后兼容)。
+  return _stripDietSection(content, dietTemplatePath || path.join(here, 'output-diet.md'));
 }
-
-/** 剥掉 ponytail 段(2026-11-03:模板文件已删,不再按精确块匹配):
- *  按写入形态切——标记 + 固定标题起,到下一个二级以上标题或文末,段后用户内容保留;
- *  形态不符(标记存在但找不到该标题)才退化为从标记切到文末(无法区分模板与段后内容)。
- *  旧实现的文件缺失退化路径会误删段后用户内容,此处一并修掉。 */
-export function stripPonytailSection(content) {
-  const idx = content.indexOf(PONYTAIL_MARK);
-  if (idx < 0) return { content, changed: false };
-  const headingStart = content.indexOf('## Ponytail 模式', idx);
-  if (headingStart < 0) return { content: content.slice(0, idx), changed: true };
-  const headingEnd = content.indexOf('\n', headingStart);
-  const after = headingEnd >= 0 ? content.slice(headingEnd + 1) : '';
-  const m = after.match(/\r?\n#{2,6} /);
-  const end = m ? headingEnd + 1 + m.index : content.length;
-  return { content: content.slice(0, idx) + content.slice(end), changed: true };
-}
-
-/**
- * 还原单个 AGENTS.md。返回:
- *   absent(无文件) / no-injection(无注入内容) / clean(剥离并保留原文) / deleted(只剩注入内容,整删)
- */
-export function stripAgentsFile(agentsPath) {
-  if (!fs.existsSync(agentsPath)) return 'absent';
-  const orig = fs.readFileSync(agentsPath, 'utf8');
-  let content = orig;
-  const stripped = stripDisciplineSection(content);
-  if (stripped !== null) content = stripped;
-  const diet = stripDietSection(content);
-  content = diet.content;
-  const pony = stripPonytailSection(content);
-  content = pony.content;
-  if (!pony.changed && !diet.changed && stripped === null) return 'no-injection';
-  content = content.replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '').trimEnd();
-  if (!content.trim()) {
-    rmIfExists(agentsPath);
-    return 'deleted';
-  }
-  if (content !== orig) fs.writeFileSync(agentsPath, content.endsWith('\n') ? content : content + '\n');
-  return 'clean';
-}
+export { stripDisciplineSection, stripPonytailSection } from './agentsSections.mjs';
 
 // ---------- 主流程 ----------
 
