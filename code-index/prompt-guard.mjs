@@ -18,7 +18,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, DATA_DIR } from './config.mjs';
+import { loadConfig, DATA_DIR, QODER_USER_DIR } from './config.mjs';
 import { classifyPrompt, routingEnabled, routingContextLine, logRouting } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration } from './tierClassify.mjs';
 import { vectorStoreNeedsEmbed, wantEmbedModel } from './vectorStore.mjs';
@@ -41,14 +41,14 @@ export function hostFromArgv(argv = process.argv.slice(2)) {
 
 /**
  * 生效的路由宿主范围(2026-11-03 用户终裁:hosts 配置项已废,**恒按用户级目录自动检测**):
- * 用户级配置存在(~/.zcode/cli/config.json / ~/.qoder-cn|~/.qoder/settings.json)即纳入该宿主;
+ * 用户级配置存在(~/.zcode/cli/config.json / ~/.qoder-cn/settings.json)即纳入该宿主;
  * 检测不到 = 该机没部署对应宿主(路由面不含它),重新部署 init 即恢复——不再有显式清单,也不兜底。
  * cfg 参数保留以兼容调用方签名,已不消费。
  */
 export function routingHostsOf(cfg, { home = os.homedir(), exists = fs.existsSync } = {}) {
   const detected = [];
   if (exists(path.join(home, '.zcode', 'cli', 'config.json'))) detected.push('zcode');
-  if (exists(path.join(home, '.qoder-cn', 'settings.json')) || exists(path.join(home, '.qoder', 'settings.json'))) detected.push('qoder');
+  if (exists(path.join(home, QODER_USER_DIR, 'settings.json'))) detected.push('qoder'); // 2026-12-04 裁定:只认国内版
   return detected;
 }
 

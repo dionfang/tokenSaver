@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted, RESIDENT_PORT, PACKED_INSTALL } from './config.mjs';
 import { loadLocalReranker, scorePair } from './localRerank.mjs'; // loadLocalRerankerSafe 内部也用(动态 import 防 wasm 机提前触原生)
 import { pidAlive, spawnLogged } from './proc.mjs';
+import { createShutdownGuard, SHUTDOWN_AUTH_TOKEN, SHUTDOWN_TOKEN_HEADER, readShutdownToken } from './shutdownToken.mjs'; // 控制通道鉴权单源(2026-12-04 S1-N1)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const STATE_PATH = path.join(DATA_DIR, '.local-resident.json');
@@ -238,7 +239,13 @@ export async function stopLocalResident() {
   const state = readStateFile();
   if (state?.port && pidAlive(state.pid)) {
     try {
-      await fetch(`http://127.0.0.1:${state.port}/shutdown`, { method: 'POST', signal: AbortSignal.timeout(1500) });
+      // 2026-12-04 S1-N1:新实例要求令牌头;取不到令牌就不发(服务端 403),退到下面按 pid 结束(fail-closed 不退回无鉴权)
+      const token = readShutdownToken(state.port);
+      await fetch(`http://127.0.0.1:${state.port}/shutdown`, {
+        method: 'POST',
+        headers: token ? { [SHUTDOWN_TOKEN_HEADER]: token } : {},
+        signal: AbortSignal.timeout(1500),
+      });
     } catch { /* 下面再按 pid 结束 */ }
     await new Promise(r => setTimeout(r, 300));
     if (pidAlive(state.pid)) {
@@ -368,15 +375,28 @@ if (directRun) {
     idleTimer.refresh();
   }
 
+  const shutdownGuard = createShutdownGuard(); // 控制通道鉴权单源(shutdownToken.mjs):按**实际监听端口**签发令牌(EADDRINUSE 回落随机端口时端口会变)
   const server = http.createServer(async (req, res) => {
     try {
       touchIdle();
       const url = req.url || '/';
       if (req.method === 'GET' && url === '/health') {
-        send(res, 200, { ok: true, role: 'resident', pid: process.pid, packed: PACKED_INSTALL, dataDir: DATA_DIR, ready, embedOk, rerankOk, decisionOk, embedding: embeddingId, reranker: rerankerId, decision: decisionId });
+        // 2026-12-04 修 S1-N1:仅环回 Host 且无 Origin(挡 DNS rebinding 读取);不再回 dataDir;声明 shutdownAuth:'token'。
+        const gate = shutdownGuard.authorizeHealth(req);
+        if (!gate.ok) { send(res, gate.status, { ok: false, error: gate.why }); return; }
+        shutdownGuard.touch(server); // 令牌文件被清理时按内存令牌补写
+        send(res, 200, { ok: true, role: 'resident', pid: process.pid, packed: PACKED_INSTALL, shutdownAuth: SHUTDOWN_AUTH_TOKEN, ready, embedOk, rerankOk, decisionOk, embedding: embeddingId, reranker: rerankerId, decision: decisionId });
         return;
       }
       if (req.method === 'POST' && url === '/shutdown') {
+        // 2026-12-04 修 S1-N1:必须带 x-tokensaver-shutdown 令牌头 + 环回 Host + 无 Origin,否则 403。
+        const gate = shutdownGuard.authorizeShutdown(req, server);
+        if (!gate.ok) {
+          console.error(`[auth] /shutdown 拒绝(${gate.why}) host=${req.headers.host || '-'} origin=${req.headers.origin || '-'}`); // 留痕:控制通道被拒可事后查
+          send(res, gate.status, { ok: false, error: gate.why });
+          return;
+        }
+        console.error(`[auth] /shutdown 已授权(host=${req.headers.host || '-'}),优雅退出`);
         send(res, 200, { ok: true, pid: process.pid });
         server.close();
         // 2026-12-03 审计补:优雅退出时主动清状态文件(与空闲自退/加载失败同口径),

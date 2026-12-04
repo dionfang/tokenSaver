@@ -20,15 +20,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR, PROXY_PORT } from './config.mjs';
+import { DATA_DIR, PROXY_PORT, QODER_USER_DIR } from './config.mjs';
 import { snapshotUpstreams } from './modelRouteProxy.mjs';
 import { ensureVirtualProviderEntry, ensureAutoEntryOnV2Dir, resolveZcodeV2Dir } from './virtualProvider.mjs';
 
 // 变更守卫同走路径自适应(2026-11-08):与快照本体(snapshotUpstreams→resolveZcodeV2Dir)同源,
 // 否则迁移数据路径后守卫仍盯旧 ~/.zcode/v2 的陈旧副本——mtime 恒不变,新路径改模型清单永不触发重抓。
 const PC_FILE = path.join(resolveZcodeV2Dir().dir, 'provider_config.json');
-// Qoder 双目录 settings.json 同受守卫监视(路径口径与 virtualProvider 一致:.qoder-cn 优先)
-const QODER_SETTINGS = ['.qoder-cn', '.qoder'].map((d) => path.join(os.homedir(), d, 'settings.json'));
+// Qoder settings.json 同受守卫监视(2026-12-04 用户裁定:只监视国内版 ~/.qoder-cn,国际版目录不参与路由)
+const QODER_SETTINGS = [path.join(os.homedir(), QODER_USER_DIR, 'settings.json')];
 const SNAP_FILE = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
 const TMP_FILE = SNAP_FILE + '.' + process.pid + '.tmp'; // pid 命名:UserPromptSubmit 每轮跑,防两会话同轮并发互踩
 const LOG_FILE = path.join(path.dirname(SNAP_FILE), 'snapshot-refresh.log');

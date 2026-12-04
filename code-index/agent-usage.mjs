@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR } from './config.mjs';
+import { DATA_DIR, QODER_USER_DIR } from './config.mjs';
 
 const self = fileURLToPath(import.meta.url);
 
@@ -54,12 +54,10 @@ export function runAgentUsage({ stdinText = '', tool = 'unknown', dataDir = DATA
   } catch { return false; } // 记不上就算了
 }
 
-/** Qoder 用户级配置目录(CN ~/.qoder-cn / 国际 ~/.qoder;语义与 init.mjs qoderUserDir 一致)。 */
+/** Qoder 用户级配置目录:2026-12-04 用户裁定**只支持国内版** —— 恒 `~/.qoder-cn`
+ *  (记账/洞察侧同口径:不扫国际版 `~/.qoder` 的会话日志,与 init.mjs qoderUserDir 同源常量)。 */
 export function qoderUserDirLike(home) {
-  const cn = path.join(home, '.qoder-cn');
-  const intl = path.join(home, '.qoder');
-  if (fs.existsSync(intl) && !fs.existsSync(cn)) return intl;
-  return cn;
+  return path.join(home, QODER_USER_DIR);
 }
 
 function listSegmentFiles(root) {

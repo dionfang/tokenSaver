@@ -28,7 +28,6 @@ export default {
     { event: 'PostToolUse', matcher: 'Bash|Shell', script: 'commit-refresh.mjs', timeoutSec: 10, statusMessage: '提交后索引保鲜', forwarder: 'commit-refresh.mjs', fwdKind: 'passthrough', fwdArgs: { scriptName: 'commit-refresh.mjs' } },
     // PostToolUseFailure 实测只认字面量工具名(锚定正则不触发)
     { event: 'PostToolUseFailure', matcher: 'Read|Bash', script: 'read-nudge.mjs', timeoutSec: 10, statusMessage: '读取失败导航', forwarder: 'read-nudge.mjs', fwdKind: 'wrap', fwdArgs: { scriptName: 'read-nudge.mjs', eventName: 'PostToolUseFailure', fwdArgsPostfix: 'PostToolUseFailure' } },
-    { event: 'UserPromptSubmit', matcher: null, script: 'prompt-guard.mjs', timeoutSec: 10, statusMessage: '模型变更检测', forwarder: null, fwdKind: 'wrap', fwdArgs: { scriptName: 'prompt-guard.mjs', eventName: 'UserPromptSubmit', extraArgs: ['--host', 'qoder'] } },
     { event: 'PreToolUse', matcher: '^Read$|^Bash$|^Grep$', script: 'read-guard.mjs', timeoutSec: 10, statusMessage: '超限 Read 改写为语义区间,选不出再拒绝;Grep 补 head_limit', forwarder: 'read-guard.mjs', fwdKind: 'readguard' },
     { event: 'Stop', matcher: null, script: 'turn-close.mjs', timeoutSec: 15, statusMessage: '回合末结算+真实模型按回合落账', forwarder: 'turn-close.mjs', fwdKind: 'wrap', fwdArgs: { scriptName: 'turn-close.mjs', eventName: 'Stop', extraArgs: ['--host', 'qoder'] } },
     // 路A Memorix:每事件独立转发器文件(entry 恒指 memorix-hook.mjs;--agent claude,Qoder stdin 兼容)
@@ -54,15 +53,14 @@ export default {
     supported: true,
 
     /** 读自定义供应商清单 → 统一条目(原文迁自 readQoderProviders,逐表达式等价)。
-     *  两目录按序读(.qoder-cn 先于 .qoder;同 id 后者覆盖前者);providerId 加 qoder: 前缀防与 ZCode 冲突;
-     *  协议真源=条目 protocol(**勿取 p.type**——它恒为 'openai-compatible',客户端分类,非报文协议);
-     *  无 enabled 键,存在即启用。providerOrder=两目录文件键序(含空 baseUrl 与重复 id)。 */
+     *  2026-12-04 用户裁定:**只读国内版 `~/.qoder-cn`**(国际版 `~/.qoder` 不参与路由快照,既不读也不写);
+     *  providerId 加 qoder: 前缀防与 ZCode 冲突;协议真源=条目 protocol(**勿取 p.type**——它恒为
+     *  'openai-compatible',客户端分类,非报文协议);无 enabled 键,存在即启用。
+     *  providerOrder=settings.json 的 providers 文件键序(含空 baseUrl)。 */
     readProviders: ({ home, readJson }) => {
-      const providers = [];
-      for (const dir of ['.qoder-cn', '.qoder']) {
-        const j = readJson(path.join(home, dir, 'settings.json'));
-        if (!j?.providers) continue;
-        providers.push(...Object.entries(j.providers).map(([id, p]) => ({
+      const j = readJson(path.join(home, '.qoder-cn', 'settings.json'));
+      const providers = j?.providers
+        ? Object.entries(j.providers).map(([id, p]) => ({
           providerId: `qoder:${id}`,
           baseUrl: String(p?.baseUrl || '').replace(/\/+$/, ''),
           apiKey: p?.apiKey || '',
@@ -70,24 +68,22 @@ export default {
           enabled: true,
           protocolHint: { protocol: p?.protocol },
           modelEnabled: null,
-        })));
-      }
+        }))
+        : [];
       return { providerOrder: providers.map((e) => e.providerId), providers };
     },
 
     /** auto 虚拟入口是否在位(auto 灯口径,原文迁自 memorixStatus.autoRoutePerHost):
-     *  providers 里含 auto 系模型名的条目(顶层 model 或 models 任一)。**逐目录 try/catch**:
-     *  某目录读不到/坏 JSON 只跳过该目录,继续查下一个(既有行为,重构只搬运不改)。 */
+     *  providers 里含 auto 系模型名的条目(顶层 model 或 models 任一)。
+     *  2026-12-04 用户裁定:只看国内版 `~/.qoder-cn`;读不到/坏 JSON ⇒ false(不再回落国际版目录)。 */
     hasAutoEntry: ({ home, isAutoModelName }) => {
-      for (const d of ['.qoder-cn', '.qoder']) {
-        try {
-          const cfg = JSON.parse(fs.readFileSync(path.join(home, d, 'settings.json'), 'utf8'));
-          for (const p of Object.values(cfg?.providers || {})) {
-            const ids = (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean);
-            if (ids.some(isAutoModelName) || isAutoModelName(p?.model)) return true;
-          }
-        } catch { /* 该目录未装/读不到/坏 JSON ⇒ 看下一个目录 */ }
-      }
+      try {
+        const cfg = JSON.parse(fs.readFileSync(path.join(home, '.qoder-cn', 'settings.json'), 'utf8'));
+        for (const p of Object.values(cfg?.providers || {})) {
+          const ids = (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean);
+          if (ids.some(isAutoModelName) || isAutoModelName(p?.model)) return true;
+        }
+      } catch { /* 未装/读不到/坏 JSON ⇒ 无 auto 入口 */ }
       return false;
     },
 

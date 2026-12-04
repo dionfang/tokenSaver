@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { DATA_DIR, DEFAULT_CONFIG, loadConfig, decisionLocalWanted } from './config.mjs';
+import { DATA_DIR, DEFAULT_CONFIG, loadConfig, decisionLocalWanted, QODER_USER_DIR } from './config.mjs';
 import { ollamaProcessesRunning, resolveBase } from './ollamaGuard.mjs';
 import { localOnnxCached } from './localRerank.mjs';
 import { activeBackend, vectorPaths, readVectorMeta, vectorSignatureStale, pairedSnapshotUsable } from './vectorStore.mjs';
@@ -709,7 +709,7 @@ function latestQoderProxyServed(at, windowMs, usageFile) {
 
 /**
  * Qoder 转录直读:该会话最近一条 assistant 行里的 model(逐请求刷盘,轮内即可见)。
- * 位置 ~/.qoder-cn|.qoder/projects/<项目目录>/<sessionId>.jsonl;只扫尾部 256KB/300 行。
+ * 位置 ~/.qoder-cn/projects/<项目目录>/<sessionId>.jsonl(2026-12-04 裁定:只国内版);只扫尾部 256KB/300 行。
  * 用于轮内状态句刷新——agent-usage.jsonl 只在 prompt/SessionStart 扫描时更新,轮内取到的是旧尾巴。
  * 找不到(无该文件/无 message.model)→ null,调用方回落 agent-usage。
  */
@@ -717,25 +717,25 @@ function latestQoderProxyServed(at, windowMs, usageFile) {
 export function qoderTranscriptEntry(sessionId, { home = os.homedir() } = {}) {
   const sid = String(sessionId || '').replace(/[^\w.-]/g, '');
   if (!sid) return null;
-  for (const root of [path.join(home, '.qoder-cn', 'projects'), path.join(home, '.qoder', 'projects')]) {
-    let dirs = [];
-    try {
-      dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
-    } catch { continue; }
-    for (const d of dirs) {
-      const fp = path.join(root, d, `${sid}.jsonl`);
-      if (!fs.existsSync(fp)) continue;
-      for (const line of readTailLines(fp, 300, 256 * 1024).reverse()) {
-        let j;
-        try { j = JSON.parse(line); } catch { continue; }
-        const m = j && typeof j === 'object' ? j.message : null;
-        if (m && typeof m.model === 'string' && m.model) {
-          const t = Date.parse(j.timestamp);
-          return { model: m.model, ts: Number.isFinite(t) ? t : null };
-        }
+  // 2026-12-04 用户裁定:只支持国内版 —— 只读 ~/.qoder-cn/projects(不扫国际版会话日志)
+  const root = path.join(home, QODER_USER_DIR, 'projects');
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return null; }
+  for (const d of dirs) {
+    const fp = path.join(root, d, `${sid}.jsonl`);
+    if (!fs.existsSync(fp)) continue;
+    for (const line of readTailLines(fp, 300, 256 * 1024).reverse()) {
+      let j;
+      try { j = JSON.parse(line); } catch { continue; }
+      const m = j && typeof j === 'object' ? j.message : null;
+      if (m && typeof m.model === 'string' && m.model) {
+        const t = Date.parse(j.timestamp);
+        return { model: m.model, ts: Number.isFinite(t) ? t : null };
       }
-      return null; // 文件存在但尾部没 model → 不跨项目目录乱找
     }
+    return null; // 文件存在但尾部没 model → 不跨项目目录乱找
   }
   return null;
 }
@@ -1379,7 +1379,9 @@ export function renderModelStatus(p) {
 }
 
 export async function assessModelStatus({ sessionId = null, phase = null } = {}) {
-  const cfg = loadConfig();
+  // S3-N3(20261204 夜审):状态渲染链由 prompt-guard 每轮调用,坏 config 绝不能 process.exit(1)
+  // 把整只钩子打死(状态句/模型变更检测/语义预取全丢)。soft 模式回默认值 + stderr 显式告警。
+  const cfg = loadConfig({ soft: true });
   const models = cfg.models;
   // 自愈补拉节流(2026-11-14 用户定案:用户级可配)。默认值单源=DEFAULT_CONFIG.warmMinIntervalMs,
   // 此处不再写第二颗字面量(原「|| 60000」已删,2026-11-26 用户令:去掉重复兜底,避免默认值双点)。
@@ -1716,7 +1718,8 @@ export function restartOllamaNow({ now = Date.now(), spawnFn = null, taskkillFn 
 
 /** 每轮健康评估触发(ollama=up 分支):读状态→检测→决策→执行。注入 spawnFn/taskkillFn 供测试密闭。 */
 export function ollamaRunnerSelfHeal({ running, models, decisionWanted, now = Date.now(), spawnFn = null, taskkillFn = null, dataDir = DATA_DIR } = {}) {
-  const c = loadConfig();
+  // S3-N3(20261204 夜审):同在每轮状态链上,坏 config 走 soft 回默认,不得 exit 1 猝死钩子。
+  const c = loadConfig({ soft: true });
   if (c.ollamaAutoRestart === false) return { action: 'off' };
   const want = decisionWanted ? [models.embedding, models.reranker, models.decision] : [models.embedding, models.reranker];
   const missing = want.filter((m) => !modelListed(running, m));

@@ -115,7 +115,7 @@ node search.mjs 关键词 --k 5
 ### 初始化参数
 
 ```bash
-node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model r2=模型|品牌] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model r2=模型|品牌] [--ollama-tune] [--interactive]
 ```
 
 `--roots`:逗号分隔的扫描目录,写入 `data/code-index.config.json`。正斜杠、反斜杠都可以。
@@ -134,7 +134,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--routing-on`:显式开启路由记账闭环(写入 `modelRouting.enabled=true`)。已有配置人工改的 false 原样保留。
 
-`--memorix-llm-*`:配置 memorix 记忆蒸馏的独立 LLM(provider/model/base-url/api-key 四参成组,只支持独立 API;换模型名重跑即可更新,不传 api-key 则沿用已存的 key)。
+`--memorix-llm-*`:配置 memorix 记忆蒸馏的独立 LLM(provider/model/base-url/api-key 四参成组,只支持独立 API;provider 取 `openai`(Chat Completions)/`anthropic`/`response`(Responses);四参每次均须提供,换模型名或密钥重跑即可更新)。
 
 `--primary-model`:`r1=...|r2=...|r3=...|r4=...` 按档设置主力模型(可重复,按档合并;传 `r2=` 空值清该档)。
 
@@ -179,7 +179,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 | 键 | 说明 |
 |---|---|
-| `enabled` | 总开关(默认 `true`)。关闭=停定档行注入与路由日志;auto 流量无论开关都照常路由 |
+| `enabled` | prompt-guard 门控(默认 `true`)。关闭=停 L1 分类、定档行注入与路由日志;auto 流量无论开关都照常路由 |
 | `primaryModels` | 四档主力模型 `{r1..r4:'模型[@供应商]' 或 品牌名'}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。也可用托盘「参数配置 → 主力模型配置」页 |
 | `brandPriority` | 同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | 同名模型挂多供应商时的取序,配额尽自动滑下一供应商 |
@@ -313,7 +313,7 @@ Later, edit `roots` in `data/code-index.config.json` and run `node init.mjs` wit
 ### init options
 
 ```bash
-node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model r2=model|brand] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model r2=model|brand] [--ollama-tune] [--interactive]
 ```
 
 `--roots`: comma-separated directories to scan, written to `data/code-index.config.json`. Forward slashes and backslashes both work.
@@ -332,7 +332,7 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--routing-on`: explicitly enable the routing-accounting loop (writes `modelRouting.enabled=true`). A manual `false` in an existing config is preserved.
 
-`--memorix-llm-*`: configure the LLM for Memorix memory distillation (provider/model/base-url/api-key as a group of four, standalone API only; re-run with a new model name to update, api-key omitted keeps the stored key).
+`--memorix-llm-*`: configure the LLM for Memorix memory distillation (provider/model/base-url/api-key as a group of four, standalone API only; provider is `openai` (Chat Completions), `anthropic`, or `response` (Responses); all four values are required on every run; re-run to update the model name or key).
 
 `--primary-model`: `r1=...|r2=...|r3=...|r4=...` sets the primary model per tier (repeatable, merged per tier; an empty value like `r2=` clears that tier).
 
@@ -377,7 +377,7 @@ The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`);
 
 | Key | Meaning |
 |---|---|
-| `enabled` | Master switch (default `true`); off stops the tier line and routing log — auto routing itself is unaffected |
+| `enabled` | prompt-guard gate (default `true`); off stops L1 classification, the tier line, and the routing log — auto routing itself is unaffected |
 | `primaryModels` | Per-tier primary models `{r1..r4:'model[@provider]' or a brand name}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Also configurable from the tray's Settings -> primary models page |
 | `brandPriority` | Within-tier brand call order (default glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | Same-name ordering when one model is hosted by several providers; an exhausted quota slides to the next one |

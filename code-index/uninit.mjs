@@ -6,7 +6,7 @@
  * 做这些事(每完成一步输出一行 [ok]/[skip]):
  *   1) 读取部署清单(data/code-index.config.json 的 roots + 工具仓自身)
  *   2) 移除用户级钩子:ZCode ~/.zcode/cli/config.json、Cursor ~/.cursor/hooks.json(+转发器)、
- *      Qoder ~/.qoder-cn/settings.json(+转发器,国际版 ~/.qoder)。文件只剩本模块骨架则整删;
+ *      Qoder ~/.qoder-cn/settings.json(+转发器;2026-12-04 裁定只支持国内版,国际版 ~/.qoder 不触碰)。文件只剩本模块骨架则整删;
  *      含其他配置(如 ZCode 的 plugins)只摘钩子条目,文件保留;
  *      同时移除 init 播种的虚拟供应商条目(ZCode tokenSaverModel 与 Qoder tokensaver-auto,真实供应商不动)
  *   3) 防御性清理各项目工作区钩子残留(.zcode/.cursor/.qoder 里本模块的条目与转发器)
@@ -23,7 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { DATA_DIR, findGitRoot } from './config.mjs';
+import { DATA_DIR, findGitRoot, QODER_USER_DIR } from './config.mjs';
 import {
   isCodeIndexHookRef,
   isOurZcodeHook,
@@ -116,9 +116,8 @@ export function uninstallCursorUserHooks({ home = os.homedir() } = {}) {
 }
 
 export function uninstallQoderUserHooks({ home = os.homedir() } = {}) {
-  const cn = path.join(home, '.qoder-cn');
-  const intl = path.join(home, '.qoder');
-  const userDir = fs.existsSync(intl) && !fs.existsSync(cn) ? intl : cn;
+  // 2026-12-04 用户裁定:只清国内版 ~/.qoder-cn;国际版 ~/.qoder 不做任何卸载动作(既不读也不写)
+  const userDir = path.join(home, QODER_USER_DIR);
   const hooksDir = path.join(userDir, 'hooks');
   const file = path.join(userDir, 'settings.json');
   const cfg = readJson(file);
@@ -201,8 +200,8 @@ function collectRoots() {
 export function removeVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', qoder = false, zcodeV2Dir = null } = {}) {
   let file;
   if (qoder) {
-    const dir = fs.existsSync(path.join(home, '.qoder-cn')) ? '.qoder-cn' : '.qoder';
-    file = path.join(home, dir, 'settings.json');
+    // 2026-12-04 用户裁定:只清国内版 ~/.qoder-cn(国际版目录不做任何卸载动作)
+    file = path.join(home, QODER_USER_DIR, 'settings.json');
   } else {
     // 路径自适应(2026-11-08):迁移数据路径后虚拟条目在新 v2 目录,恒读默认 ~/.zcode/v2 清不掉。
     // 定序与快照同源:zcodeV2Dir 显式传入 > home 显式非默认主目录(测试旧拼接)> resolveZcodeV2Dir 探测。

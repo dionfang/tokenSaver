@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { extractMemorixJson } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
-import { resolveLayout, PROXY_PORT } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
+import { resolveLayout, PROXY_PORT, QODER_USER_DIR } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 import { HOSTS, HOST_IDS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):auto 灯支持方与入口探测单源(init 已传递加载,无环)
 
@@ -254,7 +254,7 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
 }
 
 /** 判 Memorix MCP 是否在位(只读,三宿主):ZCode mcp.servers.memorix、Qoder mcpServers.memorix
- *  (CN ~/.qoder-cn / 国际 ~/.qoder)或 Cursor ~/.cursor/mcp.json 的 mcpServers.memorix,
+ *  (国内版 ~/.qoder-cn;2026-12-04 裁定不再看国际版)或 Cursor ~/.cursor/mcp.json 的 mcpServers.memorix,
  *  任一在位即算注册——面板单灯口径,不按宿主细分。 */
 export function memorixMcpRegistered({ home = os.homedir() } = {}) {
   const per = memorixMcpPerHost({ home });
@@ -268,12 +268,11 @@ export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(hom
     const cfg = JSON.parse(fs.readFileSync(path.join(home, '.zcode', 'cli', 'config.json'), 'utf8'));
     out.zcode = !!cfg?.mcp?.servers?.memorix;
   } catch { /* 宿主未装/非法 JSON */ }
-  for (const dir of ['.qoder-cn', '.qoder']) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(path.join(home, dir, 'settings.json'), 'utf8'));
-      if (cfg?.mcpServers?.memorix) { out.qoder = true; break; }
-    } catch { /* 同上 */ }
-  }
+  // 2026-12-04 用户裁定:只看国内版 ~/.qoder-cn(国际版目录不参与判定)
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(home, QODER_USER_DIR, 'settings.json'), 'utf8'));
+    out.qoder = !!cfg?.mcpServers?.memorix;
+  } catch { /* 同上 */ }
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8'));
     out.cursor = !!cfg?.mcpServers?.memorix;

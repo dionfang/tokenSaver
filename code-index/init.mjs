@@ -23,7 +23,7 @@
  *   3) **分离后台**启动 auto.mjs 建首版索引(build 内联其内 + embed 后台增量 + 预热;
  *      init 秒级返回不等待;进度看 data/auto.log 与 data/embed.log;期间检索 bm25 可用)
  *   4) 接线会话 hook:**统一装在用户级配置**(ZCode ~/.zcode/cli/config.json;Cursor ~/.cursor/hooks.json;
- *      Qoder ~/.qoder-cn/settings.json,国际版 ~/.qoder),绝对路径直指本模块,所有工作区共享一份,
+ *      Qoder ~/.qoder-cn/settings.json;2026-12-04 裁定只支持国内版),绝对路径直指本模块,所有工作区共享一份,
  *      不依赖各仓的工作区信任审批。同时清理各 root 工作区里本模块的旧钩子与转发器。
  *      默认只装当前 agent(Cursor/ZCode/Qoder/TRAE)那一套;认不出则四套都装。
  *      Cursor 另接 beforeSubmitPrompt → prompt-guard(透传 additionalContext 注入;改嵌入模型才后台重嵌)+ afterAgentResponse → agent-usage(token 记账)。
@@ -54,7 +54,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, PROXY_PORT, RESIDENT_PORT, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
+import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, PROXY_PORT, RESIDENT_PORT, QODER_USER_DIR, findGitRoot, KNOWN_ANNOTATIONS_PATH, loadKnownAnnotations, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, resolveLayout } from './config.mjs';
 import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
 import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
@@ -96,7 +96,7 @@ export function detectInstalledAgents(home = os.homedir()) {
   const out = [];
   if (fs.existsSync(path.join(home, '.zcode'))) out.push('zcode');
   if (fs.existsSync(path.join(home, '.cursor'))) out.push('cursor');
-  if (fs.existsSync(path.join(home, '.qoder-cn')) || fs.existsSync(path.join(home, '.qoder'))) out.push('qoder');
+  if (fs.existsSync(path.join(home, QODER_USER_DIR))) out.push('qoder'); // 只认国内版(2026-12-04 裁定)
   if (fs.existsSync(path.join(home, '.trae-cn'))) out.push('trae');
   return out;
 }
@@ -798,7 +798,7 @@ export function removeMemorixMcp({ home = os.homedir() } = {}) {
 }
 
 /** 注册 Memorix MCP 到 Qoder(B2 补全,2026-11-25):写用户级 settings.json 的 mcpServers.memorix
- *  (官方自定义连接器形态 {command,args,env};目录口径同 qoderUserDir:CN ~/.qoder-cn 优先,国际 ~/.qoder)。
+ *  (官方自定义连接器形态 {command,args,env};目录口径同 qoderUserDir:2026-12-04 起恒国内版 ~/.qoder-cn)。
  *  真源是 settings.json 顶层 mcpServers(官方 settings-reference 缺省 {};connectors 也写这个键)。
  *  宿主从未加过自定义 MCP 时该键不存在,首次注册补建;mcp-router.json 是运行时路由状态,不写。
  *  其余键与既有他牌 MCP 条目原样保留。settings.json 是宿主活跃文件,
@@ -2017,12 +2017,10 @@ export function cleanQoderWorkspaceHooks(root) {
   ok(`[${path.basename(root)}] Qoder 工作区钩子已清理${fileGone ? '(空壳 settings.json 已删除)' : ''}(钩子在用户级 ~/.qoder-cn/settings.json)`);
 }
 
-/** Qoder CN 版用户级配置目录是 ~/.qoder-cn(国际版 ~/.qoder);已有目录优先,都没有按 CN 建。 */
+/** Qoder 用户级配置目录:2026-12-04 用户裁定**只支持国内版** —— 恒 `~/.qoder-cn`
+ *  (不再因国际版 `~/.qoder` 存在而改道,也不对国际版目录做任何安装/卸载动作)。 */
 export function qoderUserDir(home = os.homedir()) {
-  const cn = path.join(home, '.qoder-cn');
-  const intl = path.join(home, '.qoder');
-  if (fs.existsSync(intl) && !fs.existsSync(cn)) return intl;
-  return cn;
+  return path.join(home, QODER_USER_DIR);
 }
 
 /** Qoder SessionStart 记账转发器:同进程调用 agent-usage.mjs 扫描 Qoder 会话日志增量记账(Qoder 无 afterAgentResponse 事件)。 */
@@ -2186,7 +2184,7 @@ export function rewriteCursorUserHooks({ home = os.homedir() } = {}) {
 }
 
 /**
- * Qoder 用户级接线:~/.qoder-cn/settings.json(CN 版;国际版 ~/.qoder)+ 同目录 hooks/ 转发器。
+ * Qoder 用户级接线:~/.qoder-cn/settings.json(2026-12-04 裁定:只支持国内版)+ 同目录 hooks/ 转发器。
  * SDK 按 user → project → local 顺序合并 settings,同形状。
  */
 export function rewriteQoderUserHooks({ home = os.homedir() } = {}) {

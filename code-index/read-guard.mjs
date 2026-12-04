@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
  * Read/Bash 拦截:Cursor preToolUse 两条字面 matcher(Read、Grep)+beforeShellExecution(cat);
- *   ZCode/Qoder PreToolUse ^Read$|^Bash$|^Grep$。Cursor 的 matcher 不写正则,正则会整组跳过。
- * 全量 Read 超过 readMaxLines×1.25 → 三端都优先改写为语义区间读(rangePick 选段)。
- *   ZCode/Qoder 走 hookSpecificOutput.updatedInput;Cursor 走 preToolUse 的 updated_input。
+ *   ZCode/Qoder/TRAE PreToolUse ^Read$|^Bash$|^Grep$。Cursor 的 matcher 不写正则,正则会整组跳过。
+ * 全量 Read 超过 readMaxLines×1.25 → 四端都优先改写为语义区间读(rangePick 选段)。
+ *   ZCode/Qoder/TRAE 走 hookSpecificOutput.updatedInput;Cursor 走 preToolUse 的 updated_input。
  *   选不出区间则 deny(指路 search + 区间读)。改写是默认路径,不由配置开关。
- * Grep:不带 head_limit 的调用补 head_limit 封顶(拿不到结果量,此路不记账)。三端都改。
+ * Grep:不带 head_limit 的调用补 head_limit 封顶(拿不到结果量,此路不记账)。四端都改。
  * 终端/Bash 里各链式组末段的 cat 整读同规则拦;带 | 限量管道、> 重定向、cat 无文件参数则放行。
- * Cursor 终端走 beforeShellExecution(工具名常是 Shell,不进 preToolUse Bash);ZCode/Qoder 仍认 Bash。
+ * Cursor 终端走 beforeShellExecution(工具名常是 Shell,不进 preToolUse Bash);ZCode/Qoder 认 Bash,TRAE 认 Shell。
  * 带 offset/limit 的区间读放行。刚拦过或改写过同一目标,5 分钟内再发全量则放行。
  *   Read 的 deny/改写在全量真进上下文时追加 void 事件退款;Bash 输出被宿主截断存盘,放行只删记录不退款。
  * 拦截/改写同时追加事件到 data/read-guard/events.jsonl(deny:{bytes};Rewrite:{bytes,rangeBytes,s,e}),
@@ -630,7 +630,7 @@ export async function runReadGuard({ stdinText } = {}) {
   const ev = String(input?.hook_event_name || input?.hookEventName || '');
   const tool = input?.llm_tool_name || input?.llmToolName || input?.tool_name || input?.toolName;
   // TRAE 终端的 tool_name=RunCommand,语义工具名在 llm_tool_name;Bash/Shell 与 Cursor beforeShellExecution 走整读拦截。
-  // Grep 三端补 head_limit。
+  // Grep 四端补 head_limit。
   if (tool === 'Bash' || tool === 'Shell' || ev === 'beforeShellExecution') {
     return bashGuard(input, dialect);
   }
@@ -692,7 +692,7 @@ export async function runReadGuard({ stdinText } = {}) {
   }
 
   if (decision.permission === 'deny') {
-    // 三端改写路径(默认):选得出语义区间就改写入参,选不出(无意图/索引缺失/不相关)落回 deny
+    // 四端改写路径(默认):选得出语义区间就改写入参,选不出(无意图/索引缺失/不相关)落回 deny
     if (supportsRewrite(input)) {
       let range = null;
       try {

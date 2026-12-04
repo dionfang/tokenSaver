@@ -336,10 +336,10 @@ const pct = (arr, q) => {
 /**
  * 用代理账本(data/usage/proxy-usage.jsonl)复核画像。同一口径下
  *   equiv = inTok + cacheRead × 命中折扣 + cacheWrite × 创建折扣
- * **关键是归一化**:画像锚点是"1M 上下文的一口价"(热 0.23 / 冷 1.00),而账本里的请求上下文从几十 K 到
+ * **关键是归一化**:画像锚点是"1M 上下文的一口价"(热 0.0115 / 冷 0.05,M R3 等效),而账本里的请求上下文从几十 K 到
  * 几十万 K 不等——直接取 equiv 的 p50 会得到"冷 0.0004M < 热 0.047M"这种**尺寸混杂的假结论**。
  * 故按 contextM = (inTok+cacheRead+cacheWrite)/1e6 归一(perM = equivM / contextM),
- * 再与锚点 0.23/1.00 直接可比;contextM < minContextM 的请求固定开销占比过大,剔除不参与复核。
+ * 再与锚点 0.0115/0.05 直接可比;contextM < minContextM 的请求固定开销占比过大,剔除不参与复核。
  * 账本行若为 OpenAI/Responses 方言(inTokInclCache=true,inTok 已含缓存命中),经 inputSplit 拆分后与本式同口径(B1)。
  * tierOf 由调用方注入(modelRoute.tierOfModel),避免本模块依赖路由模块造成循环引用。
  */

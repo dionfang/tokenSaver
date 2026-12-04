@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * memorix-hook.mjs —— 路A(2026-11-25):Memorix 记忆钩子转发器,通过 TokenSaver 钩子链接入三端。
+ * memorix-hook.mjs —— 路A(2026-11-25):Memorix 记忆钩子转发器,通过 TokenSaver 钩子链接入四端。
  *
  * 上游 hook 的两条职责(dist/cli/index.js: handleHookEventCore / handleSessionStart / buildClaudeContinuationPromptContext):
  *   注入:session_start 回一句「需要前情先用 memorix_search」的提示(注入模式非 silent 时恒有);
@@ -12,13 +12,13 @@
  * 协议(活体实测):stdin 收宿主原始钩子 JSON → spawn `memorix hook --agent <claude|cursor> --event <原始事件名>`
  *   (stdin 透传)→ memorix 回 {continue, systemMessage?, hookSpecificOutput?.additionalContext?}。
  *   本转发器把注入内容(systemMessage 或 additionalContext)按 host 分形状输出:
- *   Cursor=顶层 additionalContext(原生只认这个);ZCode/Qoder=hookSpecificOutput.additionalContext。
+ *   Cursor=顶层 additionalContext(原生只认这个);ZCode/Qoder/TRAE=hookSpecificOutput.additionalContext。
  *
  * fail-open:memorix 未装/超时/出错/无注入 → 输出 {}(不阻断宿主钩子链,与现有转发器同口径)。
- * 用法(钩子配置调):node memorix-hook.mjs --agent claude --event UserPromptSubmit [--host zcode|qoder|cursor]
- *   --agent 传给 memorix(ZCode/Qoder 用 claude 通道,Cursor 用 cursor,不改写成 claude);
+ * 用法(钩子配置调):node memorix-hook.mjs --agent claude --event UserPromptSubmit [--host zcode|qoder|cursor|trae]
+ *   --agent 传给 memorix(ZCode/Qoder/TRAE 用 claude 通道,Cursor 用 cursor,不改写成 claude);
  *   cursor 的 user_prompt 续接简报由 memorixCursorPatch 打在 CLI 上(stage/init 重装会重打);--event 原始宿主事件名;
- *   --host 决定输出包装(Cursor 顶层 additionalContext;ZCode/Qoder hookSpecificOutput 包)。
+ *   --host 决定输出包装(Cursor 顶层 additionalContext;ZCode/Qoder/TRAE hookSpecificOutput 包)。
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -30,7 +30,7 @@ import { wrapMemorixInjection } from './hosts/injectionShapes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** 钩子预算(2026-11-26 单源,init.mjs 三端挂载与本常量同步):
+/** 钩子预算(2026-11-26 单源,init.mjs 四端挂载与本常量同步):
  *  SessionStart 在 inject=full 时同步构建整份简报(冷启动 ~2s + 简报数秒),8s 不够 → 15s;
  *  UserPromptSubmit 续接(isContinuationTask)同样走 brief 检索路径,实测 6.5-7.6s 逼近 8s 预算,
  *  机器有负载即踩线被静默丢弃 → 同抬 15s(2026-11-26);其余事件(捕获)维持 8s。 */

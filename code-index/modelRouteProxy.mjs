@@ -67,6 +67,7 @@ import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS 
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
 import { isAutoModelName, normalizeAutoModel, resolveZcodeV2Dir } from './virtualProvider.mjs';
 import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):快照引擎按路由支持方读各宿主供应商清单;注册表与规格均为叶子,无环
+import { createShutdownGuard, SHUTDOWN_AUTH_TOKEN } from './shutdownToken.mjs'; // 控制通道鉴权单源(2026-12-04 S1-N1):/health 环回门 + /shutdown 令牌门
 
 const self = fileURLToPath(import.meta.url);
 const here = path.dirname(self);
@@ -303,7 +304,7 @@ export const REPEAT_LOOP_CONFIRM_MIN = 3;
 /** 工具结果文本里的失败形态(宿主未标 is_error 时的兜底;宁漏勿误,2026-11-06 收紧):
  *  强锚=命令/进程级失败信号,单独命中即认;弱锚分两级——b 类(errno 常量/完整失败短语/异常类名,
  *  权重 1)与 a 类(正文常用词 error/exception/not found 等,权重 0.5),须 b≥2 或 (b=1 ∧ a≥2) 才认。
- *  防"读含错误词文档"误判(误升档是 8x/15x 真金白银);真实失败通常带强锚或 b 类双锚,不漏。 */
+ *  防"读含错误词文档"误判(现行 R1→R2 为 10 倍价、R2→R3 为 2 倍价);真实失败通常带强锚或 b 类双锚,不漏。 */
 const TOOL_ERROR_STRONG_RE = [
   /\bTraceback \(most recent call last\)/i,
   /\bException in thread\b/i,
@@ -1074,6 +1075,29 @@ export function resolveUpstreamForModel(model, upstreams, protocols = null) {
 }
 
 /**
+ * 无入口信息时的上游解析(S1-N2,20261204 夜审):只认真正持有目标模型的供应商。
+ * 无持有者→空哨兵 502,绝不把正文盲发给不持有目标模型的第三方账户(错模型/白付 token/外泄);
+ * 有持有者但协议不符也走空哨兵并说清原因(必 404,不如本地 502)。
+ */
+function resolveNoIngressUpstream(model, upstreams, protocols, allowUnlisted = false) {
+  const hit = resolveUpstreamForModel(model, upstreams, protocols);
+  if (hit) return hit;
+  const empty = { baseUrl: '', apiKey: '', protocols: [], models: [] };
+  if (allowUnlisted) {
+    // 显式开关(config.modelRouting.allowUnlistedPassthrough)才允许透传:只挑协议匹配、启用且有 key 的上游,
+    // 并强制 modelNotListed 标记,账本可诊断"打给了未列该模型的账号"。
+    for (const [providerId, p] of Object.entries(upstreams?.providers || {})) {
+      if (p.enabled !== false && p.apiKey && (!protocols || providerAllowsProtocol(p, protocols))) {
+        return { providerId, ...p, modelNotListed: true };
+      }
+    }
+  }
+  const holder = resolveUpstreamForModel(model, upstreams, null);
+  if (holder) return { ...empty, why: `持有该模型的上游协议与入站不符(${(protocols || []).join('/')})` };
+  return { ...empty, why: '无入口信息且无供应商持有该模型(拒绝跨账户盲发)' };
+}
+
+/**
  * 选转发目标。优先级:
  *   ① 决策钉住的供应商(存在 + enabled + 有 key + 持有该模型);
  *   ② **入口供应商**(客户端把 baseUrl 切到代理的那几个)——请求必经它进来,sticky 请求就该钉它,
@@ -1085,7 +1109,7 @@ export function resolveUpstreamForModel(model, upstreams, protocols = null) {
  *   送给只懂 openai 的入口必然 404,不如本地 502 把原因说清;未知协议(protocols=[])宽松算匹配。
  *   入口全都不匹配 → 空哨兵 502,仍不越权打别家账户(H4 红线不变)。
  */
-export function pickUpstream({ providerId, model, upstreams, protocols = null } = {}) {
+export function pickUpstream({ providerId, model, upstreams, protocols = null, allowUnlisted = false } = {}) {
   const ups = upstreams?.providers || {};
   const ingress = ingressProviders(upstreams);
   const ok = (id) => {
@@ -1115,8 +1139,8 @@ export function pickUpstream({ providerId, model, upstreams, protocols = null } 
       // 也不漂到别家账户(H4 红线):本地 502 说清原因
       return { baseUrl: '', apiKey: '', protocols: [], models: [], why: `入口供应商协议与入站不符(${protocols.join('/')})` };
     }
-    // 无入口信息(裸用代理场景)→ 按模型名找持有者,协议感知
-    return resolveUpstreamForModel(model, upstreams, protocols) || fallbackUpstream(upstreams, protocols);
+    // 无入口信息(裸用代理场景)→ 只发真正持有该模型的供应商;无持有者走 502(S1-N2)
+    return resolveNoIngressUpstream(model, upstreams, protocols, allowUnlisted);
   }
   for (const id of ingressOk) {
     const q = ok(id);
@@ -1131,7 +1155,8 @@ export function pickUpstream({ providerId, model, upstreams, protocols = null } 
   if (ingress.length) {
     return { baseUrl: '', apiKey: '', protocols: [], models: [], why: `入口供应商协议与入站不符(${protocols.join('/')})` };
   }
-  return resolveUpstreamForModel(model, upstreams, protocols) || fallbackUpstream(upstreams, protocols);
+  // 无入口且无钉住路径:同 S1-N2 口径,只认真正持有该模型的供应商,无持有者即空哨兵 502
+  return resolveNoIngressUpstream(model, upstreams, protocols, allowUnlisted);
 }
 
 /**
@@ -1319,10 +1344,10 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   const gateTomb = () => (phase && !phase.model && Number(phase.suppressedCount) >= 1 && !cacheCold && !gateCompressed ? { ...phase } : null);
 
   // 证据升级(P2,2026-11-04 逐级上梯):连续 2 轮修复失败 → 从**当前服务档**上梯一档(R1→R2→R3,封顶 R3)。
-  // 资费语义(用户定档):R3 只在"R2 明确无法解决"后才调用——R1 会话先试 R2(8x),R2 再失败才 R3(15x),不越级;
+  // 资费语义(R3=1x 基准):R3 只在"R2 明确无法解决"后才调用——R1 会话先试 R2(0.5x),R2 再失败才 R3(1x),不越级;
   // R4 恒不可达(仅显式点名旗舰)。上梯成功后调用方把 errStreak 清零,新档重新积累 2 连才继续上梯。
   // P2 提前一拍(v2 2026-11-08 重建裁定):eagerR3=true(开关+1 连败+本轮任务定档 R2)且服务档=R2 时,
-  // 第 1 次报错即上 R3——R2 难度任务第 1 次报错就是"R2 可能不够"的真实行为证据,省一轮 8x 空转;R1→R2 仍 2 连败。
+  // 第 1 次报错即上 R3——R2 难度任务第 1 次报错就是"R2 可能不够"的真实行为证据,省一轮 R2 空转;R1→R2 仍 2 连败。
   // 返回 {decision} 上梯成功 | {mark:false} 已封顶/目标档不可达/门控抑制(落到普通工具续接,streak 保持)。
   const ESC_NEXT = thresholdsEscNext; // S1-F4:上梯表单源(thresholds.mjs)
   // 服务档按链档(2026-11-30 主力模型可跨档):档位语义=「经哪条档链服务」——阶段记的是链档(phase.tier),
@@ -1537,6 +1562,10 @@ const BILLING_RE = /insufficient.?(quota|balance|credit|fund)|insufficient_quota
 const CONFIG_RE = /model_not_found|model.{0,12}not.{0,6}(found|exist)|no such model|unknown model|invalid model|unsupported model|model not exist|url error|not_found_error|authentication_error|permission_error|invalid.?api.?key|invalidapikey|invalid_?key|model\.accessdenied|认证失败|无权限|无权访问|模型不存在|地区受限|(api.?key|key|token).{0,12}(invalid|error|expired|wrong|过期|无效|错误)/i;
 // 临时限流/并发超限/引擎过载/超时/5xx(可重试)。
 const TRANSIENT_RE = /rate.?limit|rate_limit_error|too many requests|throttl|overload|overloaded_error|engine_overload|engine_overloaded|concurrency|并发|限流|resource_exhausted|deadline_exceeded|request.?timeout|requesttimeout|timed?.?out|超时|server error busy|server_error|api_error|service unavailable|bad gateway|gateway.?timeout|\b(qps|rpm|tpm|qpm)\b/i;
+// 额度墙泛化文案(2026-12-04 用户实证:千帆 token 配额耗尽回此形):message 恰为裸 "Rate limit reached"
+// (无 RPM/QPS/并发明细)= 聚合网关用笼统限流文案表达额度墙,归 billing(30min+直降)而非 transient(5min 重探)。
+// 只认闭合于 "reached" 的 message——OpenAI 真限流是 "Rate limit reached for…on RPM",带明细不闭合于此,仍走 TRANSIENT_RE。
+const QUOTA_WALL_RE = /"message"\s*:\s*"Rate limit reached"/i;
 // 错误信封:2xx 也可能裹错误体(GLM/DashScope 业务码),据此判"这不是干净成功"。
 const ERR_ENVELOPE_RE = /"error"|"code"\s*:|error_?(code|type)|"errcode"|"success"\s*:\s*false|finish_?reason"?\s*[:=]\s*"?(safety|recitation)/i;
 // 对话载荷标记(2026-11-04 修复):2xx 响应里出现这些 = 上游真的在回话(anthropic content/content_block*/
@@ -1572,9 +1601,10 @@ export function shouldCoolDown({ status, bodyHead } = {}) {
   // 429 消歧(2026-11-03 用户裁定方案1,观察期):body 有**明确限流/并发/节流信号**才 transient(5min);
   // 否则裸 429 / 泛化文案 / 配额余额一律 billing(30min)——聚合网关常拿笼统 429 表达额度墙,
   // 欠冷却(5min)会让没额度的模型每 5 分钟被重探一次,比过冷却真限流更伤。观察后可再调。
-  if (s === 429) return TRANSIENT_RE.test(b) ? 'transient' : 'billing';
-  // 账单(配额/余额/欠费)→ 30min
-  if (s === 402 || BILLING_RE.test(b)) return 'billing';
+  // 2026-12-04 补:裸 "Rate limit reached" 额度墙文案(QUOTA_WALL_RE)先于限流信号判 billing(千帆 token 配额耗尽实证)。
+  if (s === 429) return QUOTA_WALL_RE.test(b) ? 'billing' : TRANSIENT_RE.test(b) ? 'transient' : 'billing';
+  // 账单(配额/余额/欠费)→ 30min;额度墙泛化文案同归账单(覆盖 200 流式伪成功:200 头+SSE 内 error 事件)
+  if (s === 402 || BILLING_RE.test(b) || QUOTA_WALL_RE.test(b)) return 'billing';
   // 配置错误(状态码兜:401 认证失败 / 403 无权限 / 404 模型不存在)→ 2h
   if (s === 401 || s === 403 || s === 404) return 'config';
   // 临时限流/并发/过载/超时/5xx(可重试)→ 5min;5xx 一律 transient(服务器侧错误,换模型可恢复)
@@ -1611,6 +1641,27 @@ function retryConfig(configPath) {
 
 // ---------- 转发与用量旁路 ----------
 
+/** 头部名/值是否可安全写入 Node 请求头(2026-12-04 修崩进程缺陷)。
+ *  Node 的 setHeader 只放行头部名 token 集、头部值 \t / \x20-\x7e / \x80-\xff;快照里的 apiKey 一旦混入
+ *  中文或控制字符(用户误填/粘贴带入),mod.request 会**同步抛 ERR_INVALID_CHAR**——未捕获即整个代理
+ *  进程退出、auto 全端失效(实测:8117 无监听 → 客户端 ECONNREFUSED 重试到超时)。
+ *  转发前逐项预检:坏头部一律本地 502,一家供应商的坏 Key 不牵连其余供应商与 auto。 */
+const HEADER_NAME_RE = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
+const INVALID_HEADER_CHAR_RE = /[^\t\x20-\x7e\x80-\xff]/;
+export function isHeaderValueSafe(value) {
+  if (value == null) return true;
+  if (typeof value === 'number' || typeof value === 'boolean') return true;
+  if (typeof value !== 'string') return false;
+  return !INVALID_HEADER_CHAR_RE.test(value);
+}
+/** 返回第一个非法头部项 {name,value};全部合法返回 null。 */
+export function firstUnsafeHeader(headers = {}) {
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (!HEADER_NAME_RE.test(String(name)) || !isHeaderValueSafe(value)) return { name, value };
+  }
+  return null;
+}
+
 export function forward(clientRes, upstream, suffix, bodyObj, reqMeta, adapter = anthropicAdapter, opts = {}) {
   // opts.allowRetry:运行时 429/5xx 同轮重选开关。为 true 时,遇到仅凭状态码即可判定的可冷却错误
   // (shouldCoolDown 任一非 null 族)不向客户端提交(writeHead 延后),丢弃错误体并 resolve {retry:true},
@@ -1634,15 +1685,25 @@ export function forward(clientRes, upstream, suffix, bodyObj, reqMeta, adapter =
     // 首字节超时(2026-11-10 审计修复):上游 30s 无响应即断连,走下方 error 路径(可重试/502);
     // 只卡"连接后无首字节",不设流中空闲超时——推理模型长思考停顿属合法流量,流中悬挂由客户端 close 兜底。
     const firstByteTimer = setTimeout(() => { try { req.destroy(); } catch { /* 已断开 */ } }, 30000);
+    const reqHeaders = {
+      'content-type': 'application/json',
+      'content-length': body.length,
+      ...adapter.upstreamHeaders(upstream.apiKey),
+      'accept': clientRes.req?.headers?.accept || '*/*',
+    };
+    // 头部预检(2026-12-04):坏 apiKey 不得击穿进程——本地 502 + 点名供应商,上游照常不被牵连。
+    const badHeader = firstUnsafeHeader(reqHeaders);
+    if (badHeader) {
+      clearTimeout(firstByteTimer);
+      const why = `上游请求头非法(invalid api key:${badHeader.name} 含不可用字符):供应商 ${upstream.providerId || '未知'} 的 apiKey 疑似混入中文/控制字符,请修正`;
+      try { clientRes.writeHead(502, { 'content-type': 'application/json' }); clientRes.end(JSON.stringify({ error: { type: 'proxy_error', message: why } })); } catch { /* 客户端已断开 */ }
+      resolve({ status: 502, retry: false, netError: false, headerInvalid: true, bodyHead: why, body: '', headers: {} });
+      return;
+    }
     const req = mod.request({
       hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname + u.search,
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'content-length': body.length,
-        ...adapter.upstreamHeaders(upstream.apiKey),
-        'accept': clientRes.req?.headers?.accept || '*/*',
-      },
+      headers: reqHeaders,
     }, (up) => {
       clearTimeout(firstByteTimer); // 首字节已到,超时使命完成
       // 仅状态码即可判定为可重试(config/billing/transient/unknown 任一非 null 族):同轮重选,先不碰客户端。
@@ -1677,7 +1738,11 @@ export function forward(clientRes, upstream, suffix, bodyObj, reqMeta, adapter =
         if (settled) return;
         try { up.destroy(); } catch { /* 已断开 */ }
         try { req.destroy(); } catch { /* 已断开 */ }
-        finish({ ...acc, status: up.statusCode, aborted: true });
+        // 流式前缀已原样透传客户端:客户端见到 SSE 错误事件即断开时状态码仍是 200,不带响应体就会被判成干净成功
+        // (不冷却且清零健康记录,客户端每次重试都再撞同一额度墙模型)。只取已完整到达的行:半行 JSON 可能恰好
+        // 截在 "error":null 与对话载荷之间,会误判 unknown 冻住健康模型。
+        const cut = streaming ? sbuf.lastIndexOf('\n') : -1;
+        finish({ ...acc, status: up.statusCode, aborted: true, bodyHead: cut > 0 ? sbuf.slice(0, Math.min(cut, 2000)) : '' });
       });
       up.on('data', (chunk) => {
         if (!streaming) { held.push(chunk); } else { sendHead(); clientRes.write(chunk); }
@@ -1801,18 +1866,37 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
   const state = new Map(); // convKey → {model,baseRequested,humanTurns}:升档阶段驻留(#1/#5 阶段粘住)
   const autoProtocolLocks = new Map(); // autoSegmentKey → {protocol,generation,pending,established,at};独立于阶段状态
   const sessionL2 = { embedFn: undefined, vectors: undefined }; // L2 融合票缓存(懒初始化:首次 L2 票时挂 embedFn/vectors;l2Live 恒开)
+  const shutdownGuard = createShutdownGuard(); // 控制通道鉴权单源(shutdownToken.mjs):/health 与 /shutdown 共用
   const server = http.createServer((req, res) => {
     // 2026-12-03 端口分域配套:代理补就绪探针与优雅退出(此前只有宿主业务路径,探活只能"连端口通不通",
     // 无法确认这是不是「本形态」的代理;安装/切换前的清场流程需要能判定并停掉旧端实例)。
     // 必须在 32MB 收集逻辑之前拦截:探针不发 body,走不到 req 'end' 的常规分支。
+    // 2026-12-04 修 S1-N1:两条控制通道都过鉴权门——/health 仅环回 Host 且无 Origin(挡 DNS rebinding 读取),
+    // 且不再回 dataDir;响应声明 shutdownAuth:'token' 让清场知道本实例要求令牌。
     if (req.method === 'GET' && req.url === '/health') {
+      const gate = shutdownGuard.authorizeHealth(req);
+      if (!gate.ok) {
+        try { res.writeHead(gate.status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: gate.why })); } catch { /* 已断开 */ }
+        return;
+      }
+      shutdownGuard.touch(server); // 令牌文件被临时目录清理时按内存令牌补写,保证合法清场仍可用
+      const live = shutdownGuard.tokenFor(server);
       try {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, role: 'proxy', pid: process.pid, port, packed: PACKED_INSTALL, dataDir: DATA_DIR }));
+        res.end(JSON.stringify({ ok: true, role: 'proxy', pid: process.pid, port: live?.port ?? port, packed: PACKED_INSTALL, shutdownAuth: SHUTDOWN_AUTH_TOKEN }));
       } catch { /* 已断开 */ }
       return;
     }
     if (req.method === 'POST' && req.url === '/shutdown') {
+      // 2026-12-04 修 S1-N1:必须带 x-tokensaver-shutdown 令牌头 + 环回 Host + 无 Origin,否则 403(CSRF/DNS rebinding)。
+      const gate = shutdownGuard.authorizeShutdown(req, server);
+      if (!gate.ok) {
+        // 留痕(2026-12-04):控制通道被拒要能事后查——S0-N1「代理无故退出」此前无任何证据可查。
+        console.error(`[auth] /shutdown 拒绝(${gate.why}) host=${req.headers.host || '-'} origin=${req.headers.origin || '-'}`);
+        try { res.writeHead(gate.status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: gate.why })); } catch { /* 已断开 */ }
+        return;
+      }
+      console.error(`[auth] /shutdown 已授权(host=${req.headers.host || '-'}),优雅退出`);
       // 优雅退出:先回 200 让调用方拿到确认,再释放监听并退出(切换/安装清场用)。
       try { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, pid: process.pid })); } catch { /* 已断开 */ }
       try { server.close(); } catch { /* 已关闭 */ }
@@ -2285,7 +2369,9 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       const roSlide = retryCtx?.ro || { modelTiers: DEFAULT_MODEL_TIERS, lightSuffixes: DEFAULT_LIGHT_SUFFIXES };
       const slideTier = decision.tier || decision.chainTier || (targetModel ? tierOfModel(targetModel, { modelTiers: roSlide.modelTiers, lightSuffixes: roSlide.lightSuffixes }) : null);
       const canRetryRoute = rc.enabled && !!retryCtx && !!slideTier;
-      let curUpstream = pickUpstream({ providerId: decision.providerId, model: targetModel, upstreams: routeUpstreams, protocols: poolProtocols });
+      // S1-N2(2026-12-04):未列模型透传仅在 config.modelRouting.allowUnlistedPassthrough=true 时放行
+      const allowUnlisted = retryCtx?.ro?.allowUnlistedPassthrough === true;
+      let curUpstream = pickUpstream({ providerId: decision.providerId, model: targetModel, upstreams: routeUpstreams, protocols: poolProtocols, allowUnlisted });
       let curModel = targetModel;
       let curBody = bodyObj ?? {};
       let attempts = 0;
@@ -2326,7 +2412,15 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           fwdAdapter = target;
           fwdMeta = { stream: false }; // v1:跨协议强制上游非流式,整包转换后按需合成流
         }
-        usage = await forward(res, curUpstream, fwdSuffix, fwdBody, fwdMeta, fwdAdapter, { allowRetry, holdBody: bridgeTag != null });
+        // 兜底(2026-12-04):forward 内部任何同步抛出(如 Node 头部/选项校验)都不得击穿进程——本地 502 收场。
+        try {
+          usage = await forward(res, curUpstream, fwdSuffix, fwdBody, fwdMeta, fwdAdapter, { allowRetry, holdBody: bridgeTag != null });
+        } catch (e) {
+          const why = `上游请求构造失败(${e && e.code ? e.code : 'unknown'}):供应商 ${curUpstream?.providerId || '未知'}`;
+          try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: why } })); } catch { /* 客户端已断开 */ }
+          usage = { status: 502, bodyHead: why };
+          break;
+        }
         // 桥模式:上游整包已 hold,在此转换并写客户端(流式则合成最小 SSE)
         if (bridgeTag && usage.fullBody != null && !usage.retry) {
           let clientBody = null;
@@ -2369,7 +2463,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           if (r && r.modelId) { nextModel = r.modelId; nextProvider = r.providerId; if (r.tier) curSlideTier = r.tier; }
         } catch { /* 重解析异常即无替代,走末次提交 */ }
         retryTrail.push({ attempt: attempts, failedProvider, failedModel: curModel, status: usage.status ?? null, cool: usage.cool || null, nextModel: nextModel || null, nextProvider: nextProvider || null });
-        const nextUpstream = nextModel ? pickUpstream({ providerId: nextProvider, model: nextModel, upstreams: routeUpstreams, protocols: poolProtocols }) : null;
+        const nextUpstream = nextModel ? pickUpstream({ providerId: nextProvider, model: nextModel, upstreams: routeUpstreams, protocols: poolProtocols, allowUnlisted }) : null;
         // 无替代 / 解析出的还是刚失败的那个 / 上游无 baseUrl → 把已缓冲的错误提交给客户端,结束
         if (!nextModel || (nextModel === curModel && nextProvider === failedProvider) || !nextUpstream?.baseUrl) {
           commitBufferedError(res, usage);
@@ -2442,22 +2536,6 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
   return server;
 }
 
-function fallbackUpstream(upstreams, protocols = null) {
-  const entries = Object.entries(upstreams.providers || {});
-  // 协议感知(2026-11-24):入站协议已知时,末笔兜底也只兜协议匹配的上游——
-  // 把 responses 报文发给 anthropic 网关必 404,不如本地 502 说清"无协议匹配的上游"。
-  if (protocols) {
-    for (const [providerId, p] of entries) if (p.enabled !== false && p.apiKey && providerAllowsProtocol(p, protocols)) return { providerId, ...p };
-    for (const [providerId, p] of entries) if (p.enabled !== false && providerAllowsProtocol(p, protocols)) return { providerId, ...p };
-    return { baseUrl: '', apiKey: '', protocols: [], models: [], why: `无协议匹配(${protocols.join('/')})的上游可用` };
-  }
-  for (const [providerId, p] of entries) if (p.enabled !== false && p.apiKey) return { providerId, ...p };
-  // S1-F3(20261118):末笔兜底原取 entries[0](不校验 enabled)——全池 disabled 时仍向禁用条目发请求(白付 401 往返)。
-  // 改为:优先 enabled 条目(缺 key 也好过禁用条目,401 能暴露真实配置问题);全池 disabled → 空哨兵(不路由)。
-  for (const [providerId, p] of entries) if (p.enabled !== false) return { providerId, ...p };
-  return { baseUrl: '', apiKey: '', protocols: [], models: [] };
-}
-
 // inventory 统一由 modelRoute.mjs 的 inventoryFromUpstreams 提供(查询端/改写端同一份口径)。
 
 /** 代理改写端的解析输入:两个键一次取齐,缺省回落解析器默认。 */
@@ -2476,6 +2554,8 @@ export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.co
   const l2c = resolveL2Config(mr); // L2 统一解析(嵌套收口,新结构优先旧键回落)
   return {
     providerPriority: Array.isArray(mr.providerPriority) ? mr.providerPriority : [],
+    // S1-N2(2026-12-04):未列模型透传开关,默认关;仅显式 true 才允许无入口兜底
+    allowUnlistedPassthrough: mr.allowUnlistedPassthrough === true,
     aliases: mr.aliases && typeof mr.aliases === 'object' && !Array.isArray(mr.aliases) ? mr.aliases : {},
     // 品牌优先序(2026-11-03):config.modelRouting.brandPriority 覆盖默认;只排四档链档内顺序,不改档位归属
     brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
@@ -2491,7 +2571,7 @@ export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.co
     // 模型名只认 config.mjs(models 段),与 judgeLocal 的后端分派同源。
     decisionModel: (() => { try { const c = loadConfig({ soft: true }); if (c._configError) return ''; return c.modelIn === 'local' ? String(c.models?.localDecision || 'local') : String(c.models?.decision || 'ollama'); } catch { return ''; } })(),
     // R3 词法通道总闸(v2 重建 2026-11-08):enabled 缺省开(直接实弹,用户裁定)、eagerEscalate=P2 提前一拍缺省开。
-    // R3 词法通道(2026-11-14 用户裁定:**恒开**,配置键 r3Lexical 不再读取)——enabled=词法 R3 同击总闸,
+    // R3 词法通道(2026-11-14 用户裁定:**恒开**,用户配置中的 r3Lexical 不再生效)——enabled=词法 R3 同击总闸,
     // eagerEscalate=P2 提前一拍;词表本体在 tierClassify.mjs,不进优化器网格。
     r3Lexical: { enabled: true, eagerEscalate: true },
     // 决策模型 R-ref 预兜底票(v2.1→v2.6 2026-11-08;v4 2026-11-09 远程链删,恒本地档案制):

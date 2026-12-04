@@ -10,9 +10,15 @@
  *      才能保证 A→B / B→A 不留残影。
  *
  * 探针契约(与两端服务一致):
- *   代理  GET /health → {ok, role:'proxy', pid, port, packed, dataDir}
- *   常驻  GET /health → {ready, embedOk, rerankOk, decisionOk, embedding, reranker, decision}
+ *   代理  GET /health → {ok, role:'proxy', pid, port, packed, shutdownAuth}
+ *   常驻  GET /health → {ready, embedOk, rerankOk, decisionOk, embedding, reranker, decision, shutdownAuth}
  *   两者  POST /shutdown → {ok:true} 后进程自退(先回包再退,调用方拿得到确认)
+ *
+ * 鉴权(2026-12-04 修 20261204-S1-N1,单源在 shutdownToken.mjs):
+ *   新实例 /health 声明 `shutdownAuth:'token'` ⇒ 清场必须带 `x-tokensaver-shutdown` 令牌头(按端口从
+ *   本机令牌文件读);**取不到令牌就不发**(记 no-shutdown-token,fail-closed,绝不退回无鉴权)。
+ *   旧实例(≤1.0.8)无该字段 ⇒ 按旧协议无令牌退出并告警(升级路径;旧实例自身仍脆弱,升级即修复)。
+ *   /health 已不再回 dataDir(2026-12-04 起),身份判定靠 role/模型字段。
  *
  * 只停「身份可辨认」的实例:拿不到 /health JSON、或 role/模型字段不像本产品 → 不动它,只报告。
  * 这避免误杀占用同端口的无关服务。
@@ -20,6 +26,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import { portsFor, PACKED_INSTALL } from './config.mjs';
+import { SHUTDOWN_TOKEN_HEADER, SHUTDOWN_AUTH_TOKEN, readShutdownToken } from './shutdownToken.mjs';
 
 /** 四个端口:两种形态的 proxy + resident(不分当前形态,清场要全扫)。 */
 export const ALL_PORTS = (() => {
@@ -68,14 +75,14 @@ export function healthOf(port, timeoutMs = 800) {
   });
 }
 
-/** POST /shutdown,返回是否拿到 ok 回执。 */
-export function shutdownOf(port, timeoutMs = 1500) {
+/** POST /shutdown,返回是否拿到 ok 回执。token 给定时带鉴权头(2026-12-04 S1-N1)。 */
+export function shutdownOf(port, timeoutMs = 1500, { token = null } = {}) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (ok) => { if (done) return; done = true; resolve(ok); };
     const req = http.request({
       host: LOOPBACK, port, path: '/shutdown', method: 'POST', timeout: timeoutMs,
-      headers: { 'content-type': 'application/json', 'content-length': 0 },
+      headers: { 'content-type': 'application/json', 'content-length': 0, ...(token ? { [SHUTDOWN_TOKEN_HEADER]: token } : {}) },
     }, (res) => {
       let buf = '';
       res.setEncoding('utf8');
@@ -152,7 +159,19 @@ export async function clearPorts({
       onInfo(`[info] 端口 ${port}(${kind})在监听但认不出是本产品实例,跳过`);
       continue;
     }
-    const ok = await doShutdown(port);
+    // 鉴权分流(2026-12-04 S1-N1):新实例要求令牌 ⇒ 取不到就跳过(fail-closed);旧实例无字段 ⇒ 旧协议 + 告警。
+    let token = null;
+    if (health?.shutdownAuth === SHUTDOWN_AUTH_TOKEN) {
+      token = readShutdownToken(port);
+      if (!token) {
+        skipped.push({ port, kind, reason: 'no-shutdown-token', health });
+        onInfo(`[warn] 端口 ${port}(${kind})要求 shutdown 令牌但本机取不到(令牌文件缺失)——拒绝无鉴权退出`);
+        continue;
+      }
+    } else {
+      onInfo(`[warn] 端口 ${port}(${kind})为旧版实例(无 shutdown 鉴权),按旧协议退出;升级后即要求令牌`);
+    }
+    const ok = await doShutdown(port, 1500, { token });
     if (!ok) { failed.push({ port, kind, reason: 'shutdown-refused', health }); onInfo(`[warn] 端口 ${port}(${kind})拒绝优雅退出`); continue; }
     const closed = await waitClosed(port);
     if (closed) { stopped.push({ port, kind, pid: health?.pid ?? null }); onInfo(`[ok] 已优雅停止端口 ${port}(${kind}${health?.pid ? `,pid ${health.pid}` : ''})`); }

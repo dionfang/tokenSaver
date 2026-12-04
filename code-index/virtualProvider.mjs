@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR, PROXY_PORT } from './config.mjs'; // v2Dir 配置的读取来源(config 不反向依赖本模块,无循环)
+import { DATA_DIR, PROXY_PORT, QODER_USER_DIR } from './config.mjs'; // v2Dir 配置的读取来源(config 不反向依赖本模块,无循环)
 import { atomicWriteFileSync } from './proc.mjs';
 import zcodeSpec from './hosts/zcode.mjs'; // 协议标签真源(阶段三):规格文件是叶子模块,无环
 import qoderSpec from './hosts/qoder.mjs';
@@ -267,8 +267,8 @@ export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = '
   let file;
   if (qoder) {
     // Qoder:用户级 settings.json 的 providers 键(2026-11-02 用户实测确认可写)
-    const dir = fs.existsSync(path.join(home, '.qoder-cn')) ? '.qoder-cn' : '.qoder';
-    file = path.join(home, dir, 'settings.json');
+    // 2026-12-04 用户裁定:只播种国内版 ~/.qoder-cn(国际版目录不做任何安装动作)
+    file = path.join(home, QODER_USER_DIR, 'settings.json');
   } else {
     file = zcodeConfigFile({ home, zcodeV2Dir });
   }
@@ -449,8 +449,8 @@ function currentAutoRate({ home = os.homedir(), zcodeV2Dir = null } = {}) {
     if (m && Number.isFinite(Number(m[1]))) return Number(m[1]);
   } catch { /* 无 ZCode 条目,试 Qoder */ }
   try {
-    const dir = fs.existsSync(path.join(home, '.qoder-cn')) ? '.qoder-cn' : '.qoder';
-    const pc = JSON.parse(fs.readFileSync(path.join(home, dir, 'settings.json'), 'utf8'));
+    // 2026-12-04 用户裁定:只读国内版 ~/.qoder-cn(国际版目录不参与)
+    const pc = JSON.parse(fs.readFileSync(path.join(home, QODER_USER_DIR, 'settings.json'), 'utf8'));
     const m = /×([\d.]+)/.exec(String(pc?.providers?.['tokensaver-auto']?.models?.[0]?.displayName || ''));
     if (m && Number.isFinite(Number(m[1]))) return Number(m[1]);
   } catch { /* 无 Qoder 条目 */ }

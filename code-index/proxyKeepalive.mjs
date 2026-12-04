@@ -19,7 +19,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { DATA_DIR, PROXY_PORT } from './config.mjs';
+import { DATA_DIR, PROXY_PORT, QODER_USER_DIR } from './config.mjs';
 import { pidAlive, spawnLogged } from './proc.mjs';
 import { isAutoModelName, resolveZcodeV2Dir } from './virtualProvider.mjs';
 
@@ -95,13 +95,11 @@ export function virtualProviderModels({ home = os.homedir(), providerId = null, 
       if (Array.isArray(entry?.config?.personalModelIds)) entry.config.personalModelIds.forEach(push);
     }
   }
-  // Qoder 形态
-  for (const dir of ['.qoder-cn', '.qoder']) {
-    const st = readJson(path.join(home, dir, 'settings.json'));
-    for (const id of ids) {
-      const models = st?.providers?.[id]?.models;
-      if (Array.isArray(models)) models.forEach((m) => push(typeof m === 'string' ? m : m?.model));
-    }
+  // Qoder 形态(2026-12-04 用户裁定:只读国内版 ~/.qoder-cn,国际版目录不参与)
+  const st = readJson(path.join(home, QODER_USER_DIR, 'settings.json'));
+  for (const id of ids) {
+    const models = st?.providers?.[id]?.models;
+    if (Array.isArray(models)) models.forEach((m) => push(typeof m === 'string' ? m : m?.model));
   }
   return out;
 }

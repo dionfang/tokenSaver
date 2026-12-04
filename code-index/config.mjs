@@ -124,6 +124,13 @@ const PORTS = portsFor();
 export const PROXY_PORT = PORTS.proxy;
 /** 本地常驻推理服务端口(嵌入/精排/决策;外部记忆工具可直连)。 */
 export const RESIDENT_PORT = PORTS.resident;
+/** Qoder 用户级配置目录(2026-12-04 用户裁定:**只支持国内版**)—— 安装写钩子/转发器/MCP/虚拟供应商、
+ *  卸载清理、路由快照读供应商、auto 入口探测、路由宿主判定,一律只读写 `~/.qoder-cn`,
+ *  **不再对国际版 `~/.qoder` 做任何安装/卸载/路由动作**(该目录既不读也不写)。
+ *  单源:核心模块一律引本常量;`hosts/qoder.mjs` 是叶子模块不能引核心,保留字面量,
+ *  由 `test/hooks/hostSpec.test.mjs` 断言两侧一致(防漂移)。
+ *  记账侧(agent-usage/modelStatus 扫 `projects/` 会话日志)属只读统计,不在本裁定范围。 */
+export const QODER_USER_DIR = '.qoder-cn';
 /** 被拒绝采纳的 CODE_INDEX_DATA_DIR 值(非空=环境里有该变量但未被采纳:缺沙盒开关,或安装态;
  *  仅供诊断日志/状态面,别静默吞掉现场线索)。 */
 export const DATA_ENV_IGNORED = layout.ignoredDataEnv || null;
@@ -276,6 +283,9 @@ export const DEFAULT_CONFIG = {
   //   grow=false 只评不扩样;fitCost=true 从 proxy-usage.jsonl 反标定冷热轮实测值(默认用人工画像);
   //   dry=true 只出报告不落档案;allowBoost=false 学到的高纯度信号也只降不升(升档代价 8 倍,升权是加杠杆)。
   modelRouting: { enabled: true, // 20261120 裁定A:路由记账/样本生长闭环全新安装默认开(注入行仅多一行提示);人工改 false 原样保留
+ // allowUnlistedPassthrough(2026-12-04 S1-N2):无入口且无供应商持有目标模型时,是否允许透传给协议匹配的启用上游。
+ // 默认 false——绝不跨账户盲发未列模型;仅在用户显式开启时透传,且强制 modelNotListed 标记。
+ allowUnlistedPassthrough: false,
  retryOnRateLimit: true, maxRetries: 2, providerPriority: [], blendNotice: { enabled: true }, brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'], primaryModels: {}, modelTiers: { normal: ['deepseek', 'glm', 'qwen', 'minimax'], mid: ['kimi', 'grok', 'gemini'], high: ['claude', 'gpt'] }, lightSuffixes: ['flash', 'preview', 'coding', 'code', 'coder', 'turbo', 'mini', 'air', 'nano', 'event', 'haiku', 'luna', 'lite', 'base', 'sol', 'sonnet'], maxPhaseTurns: MAX_PHASE_TURNS, switchGuard: { enabled: true, maxContextTokens: SWITCH_GUARD_MAX_CONTEXT_TOKENS }, tierOptimize: { enabled: false, minIntervalMs: 6 * 60 * 60 * 1000, folds: 5, minN: 6, priorN: 8, grow: true, fitCost: false, dry: false, allowBoost: false } },
 };
 

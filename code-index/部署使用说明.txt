@@ -50,7 +50,10 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
 
 安装参数:
   node init.mjs [--roots "路径1[,路径2]"] [--set-roots "路径1[,路径2]"] [--model-in ollama|local]
-                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|cursor|zcode|qoder] [--routing-on]
+                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
+                [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
+                 --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
+                [--primary-model r1=模型|品牌 ...] [--ollama-tune] [--interactive]
 
   --roots     要索引的目录,逗号分隔;再次运行会合并新增目录。
   --set-roots 逗号分隔目录**整表替换**(与 --roots 的合并语义相反;可重复传,传空=清空)。
@@ -61,9 +64,14 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
               决定 auto 虚拟条目的协议标签(客户端按它发对应协议报文,auto 档只在同协议池选上游)。
               显式传值才写 config 的 autoProtocol 键;日常切换也可用托盘状态面板
               「参数配置 → auto 档入站协议」菜单(切换即重播种两端虚拟条目,幂等)。
-  --hooks     只装指定客户端的钩子。省耗记账功能四端都装;动态模型路由只装 ZCode 与 Qoder。
+  --hooks     all|detected|cursor|zcode|qoder|trae;只装指定客户端的钩子。省略时按兼容范围:
+              省耗记账功能四端都装,动态模型路由只装 ZCode 与 Qoder。
   --routing-on 显式开路由记账闭环(写 modelRouting.enabled=true;向导完成步携带;
               已有配置人工改的 false 原样保留)。
+  --memorix-llm-* 配置记忆蒸馏独立 LLM,provider/model/base-url/api-key 四参成组;provider 取
+              openai(Chat Completions)/anthropic/response(Responses),不支持本地 Ollama 或复用代理。
+  --primary-model r1..r4=模型[@供应商]|品牌名,可重复并按档合并;传空值清该档。
+  --ollama-tune 只写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出;--interactive 进入问答式配置。
 
 验证安装:node status.mjs
 日常检索:node search.mjs 关键词 --k 5
@@ -98,6 +106,8 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   maxFileBytes        单文件上限(默认 819200)
   readMaxLines        整文件 Read 行数上限(默认 300,设很大等于关闭拦截)
   contextCapTokens    超上下文大文件单次拦截节约上限(默认 1000000)
+  embedCpuThreads     嵌入 ORT CPU 线程上限(默认 min(4,max(2,物理核数/4));0=全核)
+  warmMinIntervalMs   模型缺位/被驱逐后的自愈补拉最小间隔(默认 60000ms)
   chunk               分块参数(targetLines/maxLines/overlapLines/minTail)
   staleNonGitMs       非 git 目录重建间隔(默认 24 小时)
   knownAnnotations    "项目名/相对路径" → 一句职责说明
@@ -114,7 +124,8 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
     显式模型请求可跨协议。
 
   modelRouting 可配置字段(data/code-index.config.json):
-    enabled                    总开关(默认 true)
+    enabled                    prompt-guard 门控(默认 true):关闭=停分类/难度行/routing-log;
+                               auto 流量路由不受影响
     primaryModels              四档主力模型 {r1..r4:'模型 或 品牌名'}:每档可配一个
                                先调的主力,主力不可用(冷却/不在快照)自动走默认
                                优先级链;写品牌名=本档该品牌整组先调;留空=不设。
@@ -139,6 +150,9 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   工具调用/会话结束自动捕获沉淀(只读/检索类噪声不落库)——跨会话、跨工具共享。
   嵌入复用本仓模型,零新增下载;切换运行模式自动同步,无需手动重启。
   端点暂不可达时写入照常、检索降级词法,恢复后自动回血。
+  状态灯:全局库 ~/.memorix/data/memorix.db 在盘且非空、无确证损坏时,数据灯为绿;
+  非 git/no-project 不再恒黄,仅未建库等初始态判黄,确证存储损坏才红。图谱 freshness
+  仅文字展示、不参与健康灯;parserErrors>0 仍以红字提示并拉红总灯。
 
   Cursor 端要点(2026-11-26):
   - 只有含续接词(继续/恢复/延续/接手/交接/上次会话/continue/resume/handoff…)的
@@ -156,7 +170,11 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   两种形态因此可以各自独立运行、互不冒充;切换(A→B / B→A)时安装或首次激活会先扫这四个
   端口,对能确认身份的旧实例发 POST /shutdown 优雅停止,再拉起本端。认不出身份(占用同端口的
   第三方程序)一律不动。端口号单源在 code-index/config.mjs 的 portsFor(),勿在别处写字面量。
-  就绪探针:GET /health(返回 role/pid/port/packed/dataDir);优雅退出:POST /shutdown。
+  就绪探针:GET /health(返回 role/pid/port/packed/shutdownAuth,不再回 dataDir);优雅退出:
+  POST /shutdown —— 2026-12-04 起该控制通道要求鉴权:请求须来自环回 Host、不带 Origin,并携带
+  自定义头 x-tokensaver-shutdown:<令牌>(令牌按端口落本机临时目录 tokensaver-shutdown-<port>.token,
+  单源在 code-index/shutdownToken.mjs)。取不到令牌的清场一律跳过(no-shutdown-token),
+  绝不退回无鉴权;旧版实例(无 shutdownAuth 字段)按旧协议退出并告警,升级即修复。
 
 ======================================================================
 四、本地模型清理策略
@@ -236,7 +254,10 @@ Option B: copy deployment
 
 init options:
   node init.mjs [--roots "path1[,path2]"] [--set-roots "path1[,path2]"] [--model-in ollama|local]
-                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|cursor|zcode|qoder] [--routing-on]
+                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
+                [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
+                 --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
+                [--primary-model r1=模型|品牌 ...] [--ollama-tune] [--interactive]
 
   --roots     Directories to index, comma-separated; re-running merges new ones.
   --set-roots Comma-separated directories that **replace the whole list** (opposite of
@@ -252,11 +273,19 @@ init options:
               autoProtocol key in the config; day-to-day switching is also available
               from the tray panel's Settings -> auto inbound protocol menu (switching
               re-seeds both virtual entries, idempotently).
-  --hooks     Install hooks for the selected client only. The Token Ledger installs on
-              all four clients; dynamic model routing on ZCode and Qoder only.
+  --hooks     all|detected|cursor|zcode|qoder|trae; install hooks for the selected client
+              only. When omitted, the Token Ledger installs on all four clients and
+              dynamic model routing on ZCode and Qoder only.
   --routing-on Explicitly enable the routing-accounting loop (writes
               modelRouting.enabled=true; carried by the wizard's finish step; a manual
               false in an existing config is preserved).
+  --memorix-llm-* Configure the standalone memory-distillation LLM as a group of four:
+              provider/model/base-url/api-key. provider is openai (Chat Completions),
+              anthropic, or response (Responses); local Ollama and the proxy are not supported.
+  --primary-model r1..r4=model[@provider]|brand, repeatable and merged per tier; an empty
+              value clears that tier.
+  --ollama-tune only writes user-level OLLAMA_MAX_LOADED_MODELS=5 and exits;
+              --interactive starts interactive Q&A setup.
 
 Verify: node status.mjs
 Daily search: node search.mjs keywords --k 5
@@ -295,6 +324,8 @@ Project-level fields (data/code-index.config.json):
   maxFileBytes        per-file size cap (default 819200)
   readMaxLines        full-file Read line cap (default 300; a huge value disables it)
   contextCapTokens    per-event savings cap for over-context files (default 1000000)
+  embedCpuThreads     ORT CPU thread cap for embeddings (default min(4,max(2,cores/4)); 0=all cores)
+  warmMinIntervalMs   minimum interval between self-healing model pulls (default 60000ms)
   chunk               chunking parameters (targetLines/maxLines/overlapLines/minTail)
   staleNonGitMs       non-git rebuild interval (default 24 hours)
   knownAnnotations    "project/relative-path" → one-line description
@@ -313,7 +344,8 @@ explicit values are preserved and only missing optional keys get default scaffol
     same-protocol; explicit-model requests may cross protocols.
 
   modelRouting fields (data/code-index.config.json):
-    enabled                    master switch (default true)
+    enabled                    prompt-guard gate (default true): off stops classification,
+                               the tier line, and routing-log; auto traffic routing is unaffected
     primaryModels              per-tier primary models {r1..r4:'model or brand'}:
                                one tried first per tier, falling back to the
                                default priority chain when unavailable; a brand
@@ -347,6 +379,11 @@ Cross-tool session memory (Memorix, on by default; key points):
   tools. Embedding reuses this repo's models, zero extra downloads; switching
   run modes syncs automatically. While the endpoint is temporarily unreachable,
   writes continue and retrieval degrades to lexical search, recovering by itself.
+  Status lamps: the data lamp is green when the global store ~/.memorix/data/memorix.db
+  exists and is non-empty with no confirmed corruption; non-git/no-project is no longer
+  permanently yellow. Yellow is for initial states such as no database yet, and red is
+  only for confirmed corruption. Graph freshness is text only and excluded from the
+  health lamps; parserErrors>0 still shows red text and forces the overall lamp to yellow.
 
   Cursor specifics (2026-11-26):
   - Only prompts containing a continuation keyword (继续/恢复/延续/接手/交接/
@@ -369,8 +406,14 @@ Local ports (split by form, 2026-12-03):
   receives POST /shutdown (graceful stop) before this side starts. Services that cannot
   be identified (third-party programs on the same port) are left untouched. Port numbers
   have a single source: portsFor() in code-index/config.mjs — do not write literals.
-  Readiness probe: GET /health (returns role/pid/port/packed/dataDir); graceful exit:
-  POST /shutdown.
+  Readiness probe: GET /health (returns role/pid/port/packed/shutdownAuth; dataDir is no
+  longer returned); graceful exit: POST /shutdown — since 2026-12-04 this control channel
+  is authenticated: the request must come from a loopback Host, carry no Origin header, and
+  include the custom header x-tokensaver-shutdown:<token> (per-port token file
+  tokensaver-shutdown-<port>.token in the OS temp dir; single source:
+  code-index/shutdownToken.mjs). Cleanup that cannot read the token skips the instance
+  (no-shutdown-token) and never falls back to unauthenticated shutdown; legacy instances
+  (no shutdownAuth field) are stopped via the old protocol with a warning — upgrading fixes them.
 
 ======================================================================
 4. Local model cleanup
