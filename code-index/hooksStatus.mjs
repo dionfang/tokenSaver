@@ -84,7 +84,7 @@ const lamp = (host, configPath, cfgRes, detail) => {
 };
 
 function assessZcode(home) {
-  const configPath = path.join(home, '.zcode', 'cli', 'config.json');
+  const configPath = HOSTS.zcode.configPathOf(home); // 与 init 写入同取(HostSpec 路径单源)
   const cfgRes = readJson(configPath);
   if (cfgRes.missing || cfgRes.broken) return lamp('zcode', configPath, cfgRes, {});
   const events = cfgRes.cfg?.hooks?.events && typeof cfgRes.cfg.hooks.events === 'object' ? cfgRes.cfg.hooks.events : {};

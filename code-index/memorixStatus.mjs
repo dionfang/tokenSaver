@@ -20,6 +20,7 @@ import { extractMemorixJson } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
 import { resolveLayout, PROXY_PORT } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
+import { HOSTS, HOST_IDS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):auto 灯支持方与入口探测单源(init 已传递加载,无环)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -294,11 +295,13 @@ export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(hom
  *    有条目与供应商但代理没跑 = 红(代理离线);缺可路由供应商 = 黄(未配置供应商)。
  *  返回 {zcode,qoder,cursor,trae} 各 green/yellow/red/absent。纯读快照+探活,fail-open。 */
 export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probeProxy = null, home = os.homedir() } = {}) {
-  // 支持 auto 档动态模型路由的宿主(单源,2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种
-  // auto 虚拟条目并由本地代理透传做难度定档与换模型。**不在此表的宿主(Cursor/TRAE)恒灰**:
-  // Cursor 本就不走 auto;TRAE 的模型清单在服务端、本地取不到 ⇒ 放弃该能力(与 Cursor 同档)。
-  const AUTO_SUPPORTED = ['zcode', 'qoder'];
-  const out = { zcode: 'absent', qoder: 'absent', cursor: 'absent', trae: 'absent' };
+  // 支持 auto 档动态模型路由的宿主:注册表派生(HostSpec.routing.supported,阶段三 2026-12-04;此前为手抄清单)。
+  // 准入(2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种 auto 虚拟条目并由本地代理透传做难度定档与换模型。
+  // **不在此表的宿主(Cursor/TRAE)恒灰**:Cursor 本就不走 auto;TRAE 的模型清单在服务端、本地取不到。
+  // 新增支持方=补 HostSpec.routing(readProviders 快照侧 + hasAutoEntry 灯侧),本函数零改动。
+  const AUTO_SUPPORTED = ROUTING_HOST_IDS;
+  // 各宿主初态:全宿主 absent(键序=注册表序);不支持方恒 absent(灰)=不支持 auto 档动态模型路由
+  const out = Object.fromEntries(HOST_IDS.map((h) => [h, 'absent']));
   // 兜底单源(20261126 修复):原硬编码 ~/.tokensaver/data 与 config.mjs resolveLayout 真实布局分裂——
   // dev 布局 data 在仓根 data/、packed 在 %LOCALAPPDATA%\TokenSaver\data,硬编码两处都读不到 → 恒 absent。
   // 现走 resolveLayout({moduleDir}) 单源推导(moduleDir 即本文件目录,packed 布局下 moduleDir 在
@@ -310,38 +313,19 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probe
   try {
     snap = JSON.parse(fs.readFileSync(path.join(dir, 'routing', 'proxy-upstreams.json'), 'utf8'));
   } catch { snap = null; }
-  const hostHas = { zcode: false, qoder: false };
+  // 快照里有「带 Key 且启用」的可路由供应商的宿主(仅支持方计入)
+  const hostHas = {};
   for (const p of Object.values(snap?.providers || {})) {
     if (p?.enabled === false || !p?.apiKey) continue;
     const h = p?.host;
-    if (h === 'zcode' || h === 'qoder') hostHas[h] = true;
+    if (AUTO_SUPPORTED.includes(h)) hostHas[h] = true;
   }
-  // auto 虚拟条目是否在位(用户口径:入口在位才算「接入了 auto」):ZCode=provider_config.json 的 providerRules,
-  // Qoder=settings.json 的 providers 里含 auto 模型名的条目。二者都读不到 ⇒ 视为未注入。
-  const autoEntry = { zcode: false, qoder: false };
-  try {
-    // ZCode v2 目录定位与 modelRouteProxy.snapshotUpstreams 同口径:显式 home(≠本机)时直接拼路径,
-    // 否则走 resolveZcodeV2Dir 探测(它读本机主目录,沙箱 home 下会读串)。
-    const zcodeV2Dir = (home && home !== os.homedir())
-      ? path.join(home, '.zcode', 'v2')
-      : resolveZcodeV2Dir({ dataDir: dir }).dir;
-    const pc = JSON.parse(fs.readFileSync(path.join(zcodeV2Dir, 'provider_config.json'), 'utf8'));
-    const rules = pc?.config?.providerConfigRules?.providerRules || [];
-    autoEntry.zcode = rules.some((r) => {
-      const ids = r?.config?.personalModelIds || [];
-      return ids.some((m) => isAutoModelName(m)) || isAutoModelName(r?.providerName);
-    });
-  } catch { /* ZCode 未装/读不到 ⇒ 未注入 */ }
-  for (const d of ['.qoder-cn', '.qoder']) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(path.join(home, d, 'settings.json'), 'utf8'));
-      for (const p of Object.values(cfg?.providers || {})) {
-        const ids = (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean);
-        if (ids.some(isAutoModelName) || isAutoModelName(p?.model)) { autoEntry.qoder = true; break; }
-      }
-      if (autoEntry.qoder) break;
-    } catch { /* 同上 */ }
-  }
+  // auto 虚拟入口是否在位(用户口径:入口在位才算「接入了 auto」):各宿主 HostSpec.routing.hasAutoEntry 判定
+  // (ZCode=provider_config.json 的 providerRules 含 auto 名;Qoder=settings.json 的 providers 含 auto 模型名),
+  // 核心能力经 ctx 注入;读不到 ⇒ 视为未注入。次序=注册表序(zcode 先于 qoder),与迁移前一致。
+  const entryCtx = { home, dataDir: dir, defaultHome: os.homedir(), resolveZcodeV2Dir, isAutoModelName };
+  const autoEntry = {};
+  for (const h of AUTO_SUPPORTED) autoEntry[h] = HOSTS[h].routing.hasAutoEntry(entryCtx) === true;
   // 代理可达性:注入 probeProxy 供单测;默认用 proxy.pid 判活(与 proxyKeepalive 同口径,pid 在且进程活≈可达)
   let proxyUp = false;
   if (typeof probeProxy === 'function') proxyUp = !!probeProxy(proxyPort);
@@ -356,8 +340,7 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probe
     if (!hostHas[h]) { out[h] = 'yellow'; continue; }          // 未配置可路由的供应商
     out[h] = proxyUp ? 'green' : 'red';                        // 代理离线=红
   }
-  // 不在 AUTO_SUPPORTED 的宿主(Cursor/TRAE)恒 absent(灰)=不支持 auto 档动态模型路由
-  return out;
+  return out; // 不在 AUTO_SUPPORTED 的宿主保持 absent(灰)=不支持 auto 档动态模型路由
 }
 
 /** 采集主流程:resolve CLI → spawn status/doctor --json(只取 stdout)→ 归一。fail-open。

@@ -15,6 +15,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DATA_DIR, PROXY_PORT } from './config.mjs'; // v2Dir 配置的读取来源(config 不反向依赖本模块,无循环)
 import { atomicWriteFileSync } from './proc.mjs';
+import zcodeSpec from './hosts/zcode.mjs'; // 协议标签真源(阶段三):规格文件是叶子模块,无环
+import qoderSpec from './hosts/qoder.mjs';
 
 const ok = (msg) => console.log(msg);
 
@@ -249,17 +251,15 @@ export function normalizeAutoProtocol(v) {
   return AUTO_PROTOCOLS.includes(s) ? s : null;
 }
 
-/** 协议 → 客户端条目协议标签(2026-11-29)。**两端标签域不同**(与快照 PROTOCOL_ALIASES 同一套取值):
- *  ZCode api.type:anthropic-messages / openai-chat-completions / openai-responses(内置模板真实取值集合);
- *  Qoder protocol:anthropic / openai(openai-responses 在 Qoder 端无对应形态,回落 openai 兼容标签)。 */
-const zcodeProtocolTag = (p) => (p === 'anthropic' ? 'anthropic-messages' : p === 'openai' ? 'openai-chat-completions' : p);
-/** Qoder 条目 protocol 标签(2026-11-29 实机校正):Qoder 真实取值域含三值
- *  anthropic / openai / openai-responses(用户机上的真实供应商条目即有用 openai-responses 的),
- *  故直接透传,不再折叠成 openai——折叠会让 openai-responses 的 auto 落进 chat-completions 池,协议不符。
- *  authType 与 protocol 配对(实机形态):anthropic→api-key(Anthropic Messages 用 x-api-key),
- *  其余两种(OpenAI 方言)→bearer。 */
-const qoderProtocolTag = (p) => (p === 'anthropic' ? 'anthropic' : p === 'openai' ? 'openai' : 'openai-responses');
-const qoderAuthType = (p) => (qoderProtocolTag(p) === 'anthropic' ? 'api-key' : 'bearer');
+/** 协议 → 客户端条目协议标签(2026-11-29):**两端标签域不同**。真源已迁 HostSpec(阶段三 2026-12-04):
+ *  hosts/zcode.mjs 的 routing.protocolTag(ZCode api.type:anthropic-messages / openai-chat-completions /
+ *  openai-responses)、hosts/qoder.mjs 的 routing.protocolTag / authType(Qoder 真实取值域含三值,直接透传不折叠;
+ *  authType 与 protocol 配对)。此处保留短别名,下方调用点零改动。
+ *  直接引规格文件而非注册表:本模块被 modelRoute 等核心模块 import,不经注册表连带拉入 cursor 规格的
+ *  memorix 依赖(规格文件是叶子,无环)。 */
+const zcodeProtocolTag = (p) => zcodeSpec.routing.protocolTag(p);
+const qoderProtocolTag = (p) => qoderSpec.routing.protocolTag(p);
+const qoderAuthType = (p) => qoderSpec.routing.authType(p);
 
 export function ensureVirtualProviderEntry({ home = os.homedir(), providerId = 'tokenSaverModel', baseUrl = `http://127.0.0.1:${PROXY_PORT}/apps/zcode`, qoder = false, autoName = null, zcodeV2Dir = null, autoProtocol = null } = {}) {
   const protocol = normalizeAutoProtocol(autoProtocol) || 'anthropic'; // 默认 anthropic(2026-11-29 用户裁定)

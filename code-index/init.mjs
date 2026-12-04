@@ -2045,7 +2045,7 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
   // 默认 null=node 直启(生产唯一路径)。hook-relay.cs 保留作兜底:显式传 exe 路径或 'auto'
   // 才会启用中继形(新版 ZCode 若回归闪窗/级联杀时用);'auto'=ensureHookRelay 按需现编。
   const relay = relayExe === 'auto' ? ensureHookRelay({ rebuild: rebuildRelay }).relay : relayExe;
-  const cfgPath = path.join(home, '.zcode', 'cli', 'config.json');
+  const cfgPath = zcodeSpec.configPathOf(home); // 路径单源在 HostSpec(与 hooksStatus 判定同取)
   let cfg = {};
   if (fs.existsSync(cfgPath)) {
     try {

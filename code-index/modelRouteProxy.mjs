@@ -66,6 +66,7 @@ import { promptKey } from './buildExemplars.mjs'; // v2 证据采集:proxy 账�
 import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS } from './decisionModel.mjs'; // v3 档案制(2026-11-09):rRef 本地路径门槛/窗口按被选模型档案标定
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
 import { isAutoModelName, normalizeAutoModel, resolveZcodeV2Dir } from './virtualProvider.mjs';
+import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):快照引擎按路由支持方读各宿主供应商清单;注册表与规格均为叶子,无环
 
 const self = fileURLToPath(import.meta.url);
 const here = path.dirname(self);
@@ -974,74 +975,48 @@ export function prunePhases(state, now = Date.now(), { idleMs = PHASE_IDLE_MS, m
 // ---------- upstream 快照与解析 ----------
 
 /**
- * 从 ZCode provider_config 抓真实 baseUrl/key/模型清单快照(切 baseUrl 前运行一次)。
+ * 从宿主自定义供应商清单抓真实 baseUrl/key/模型清单快照(切 baseUrl 前运行一次)。
  * 幂等合并:baseUrl 已指向本代理(127.0.0.1)的供应商 = 入口供应商,真实上游从**上一次快照**继承
- * (切 baseUrl 后 provider_config 里已无真实地址,不继承就会丢失转发目标)——此前直接跳过这类条目,
+ * (切 baseUrl 后客户端配置里已无真实地址,不继承就会丢失转发目标)——此前直接跳过这类条目,
  * 导致代理不知道自己是从哪个供应商进来的,sticky 请求只能按模型名"第一个持有者"乱发(H1/H4 根因)。
+ *
+ * 宿主差异(读哪份文件、字段形态、协议字段、enabled 语义、UI 优先序)单源在各宿主 HostSpec 的
+ * routing.readProviders(hosts/zcode.mjs、hosts/qoder.mjs,阶段三 2026-12-04 迁出;此前内联于本函数与
+ * readQoderProviders)。本函数只做宿主无关的引擎:按 ROUTING_HOST_IDS 序读各宿主 → 统一装配
+ * (入口继承 / auto 虚拟名过滤 / 单模型开关 / 协议归一)。**产物与迁移前逐字节一致**,由
+ * test/routing/hostRouting.test.mjs 的 golden 钉死(新增支持 auto 的宿主=补 HostSpec.routing,本函数零改动)。
+ * 核心能力经 ctx 注入规格文件(readJson/resolveZcodeV2Dir):规格是叶子模块,不反向 import 核心(防环)。
  */
-/** 供应商清单(2026-11-02 双端):Qoder 的自定义模型在 ~/.qoder-cn/settings.json 的 providers 键,形态不同——
- *  {baseUrl, apiKey, models:[{model,...}]}(对象数组、模型名在 .model 字段)。 */
-function readQoderProviders(home = HOME) {
-  const out = [];
-  for (const dir of ['.qoder-cn', '.qoder']) {
-    const j = readJson(path.join(home, dir, 'settings.json'));
-    if (!j?.providers) continue;
-    out.push(...Object.entries(j.providers).map(([id, p]) => ({
-      providerId: `qoder:${id}`,
-      baseUrl: String(p?.baseUrl || '').replace(/\/+$/, ''),
-      apiKey: p?.apiKey || '',
-      models: (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean),
-      enabled: true, // Qoder 无 enabled 键,存在即启用
-      // 协议真源=条目 protocol(2026-11-24);**勿取 p.type**——它恒为 'openai-compatible'(客户端分类,非报文协议)
-      protocols: normalizeProtocols({ protocol: p?.protocol }),
-      qoder: true,
-    })));
-  }
-  return out;
-}
 
 export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null } = {}) {
-  // v2 目录定位(2026-11-07 路径自适应,**仅 ZCode 分支**):zcodeV2Dir 显式优先;
-  // home 缺省(=主目录,生产)走 resolveZcodeV2Dir 探测;home 显式非默认(测试)用旧拼接。
-  // Qoder 分支(readQoderProviders(home))零接触——Qoder 不参与 v2 数据路径迁移。
-  const v2Dir = zcodeV2Dir
-    || (home && home !== HOME ? path.join(home, '.zcode', 'v2') : resolveZcodeV2Dir().dir);
-  const pc = readJson(path.join(v2Dir, 'provider_config.json'));
+  // 旧快照:入口供应商的继承源(生产路径=snapshot-refresh 先把旧快照拷到临时文件再调本函数;首装无快照 ⇒ 空表)
   const old = readJson(outFile) || { providers: {} };
   const providers = {};
   const ingress = [];
-  const zcodeRules = pc?.config?.providerConfigRules?.providerRules || [];
-  // 宿主 UI 供应商拖动序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
-  // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。代理按宿主取用:同名模型取序 =
-  // providerPriority(配置)优先,未进表者按此序——UI 把谁排前,冷却滑动就先耗谁的额度。
-  const qoderRules = readQoderProviders(home); // Qoder 端不参与 v2 数据路径迁移,恒用真实主目录(原样零改动)
-  const providerOrder = {
-    zcode: (Array.isArray(pc?.config?.providerOrder) ? pc.config.providerOrder : []).map(String).filter(Boolean),
-    qoder: qoderRules.map((r) => r.providerId),
-  };
-  // 单模型开关(2026-11-05):ZCode 关掉厂商下某个模型 = modelConfigRules.providerModelRules 里该条 enabled:false;
-  // personalModelIds 不随单模型开关变化 ⇒ 快照必须自己读这份表过滤,否则关掉的模型仍被 auto 路由调用。
-  // 键=providerId/modelId;Qoder 端无此表,维持"存在即启用"。
-  const modelEnabled = new Map();
-  for (const x of pc?.config?.modelConfigRules?.providerModelRules || []) {
-    if (x?.providerId && x?.modelId) modelEnabled.set(`${x.providerId}/${x.modelId}`, x.config?.enabled !== false);
+  const providerOrder = {};
+  // 核心能力注入宿主规格(规格文件是叶子模块,不 import 核心):readJson(对象|null)/resolveZcodeV2Dir(→{dir})/defaultHome
+  const ctx = { home, defaultHome: HOME, zcodeV2Dir, readJson, resolveZcodeV2Dir };
+  const entries = [];
+  for (const id of ROUTING_HOST_IDS) {
+    const routing = HOSTS[id].routing;
+    const res = routing.readProviders({ ...ctx, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
+    // 宿主 UI 供应商优先序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
+    // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。同名模型取序 = providerPriority(配置)
+    // 优先,未进表者按此序——UI 把谁排前,冷却滑动就先耗谁的额度。键序=ROUTING_HOST_IDS 序(zcode 先于 qoder)。
+    providerOrder[id] = res.providerOrder;
+    for (const e of res.providers) entries.push({ host: id, e });
   }
-  const zcodeModelEnabled = (pid, m) => modelEnabled.has(`${pid}/${m}`) ? modelEnabled.get(`${pid}/${m}`) : true;
-  // Qoder 条目:providerId 加 qoder: 前缀防与 ZCode 冲突;虚拟条目(tokenSaverModel/qoder auto 档)不重复快照
   // 双端隔离(2026-11-04 用户定档):每条供应商带 host 标签,代理按请求路径前缀
   // (/apps/qoder=Qoder,其余=ZCode)只在该宿主自己的清单里路由,互不混池。
-  const all = [
-    ...zcodeRules.map((r) => ({ rule: r, host: 'zcode' })),
-    ...qoderRules.map((r) => ({ rule: r, host: 'qoder' })),
-  ];
-  for (const { rule: r, host } of all) {
-    const raw = (r.config?.api?.baseUrl || r.baseUrl || '').replace(/\/+$/, '');
+  // 条目序=ROUTING_HOST_IDS 序 × 各宿主清单序 ⇒ providers 键序与 ingress 序均与迁移前一致。
+  for (const { host, e } of entries) {
+    const raw = e.baseUrl.replace(/\/+$/, '');
     if (!raw) continue;
-    const models = r.config?.personalModelIds || r.models || [];
-    const pid = r.providerId;
+    const models = e.models;
+    const pid = e.providerId;
     // auto 虚拟档(客户端只选它):不进快照的 models(它不是可转发模型),但仍是入口
     let base = raw;
-    let apiKey = r.config?.access?.apiKey || r.apiKey || '';
+    let apiKey = e.apiKey;
     let isIngress = false;
     if (raw.includes('127.0.0.1')) {
       const prev = old.providers?.[pid];
@@ -1054,14 +1029,14 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     providers[pid] = {
       baseUrl: base,
       apiKey,
-      // 协议标签(2026-11-24 用户定):客户端自定义条目的 API 格式字段是真源——
-      // ZCode 读 config.api.type;Qoder 条目已在 readQoderProviders 里按 protocol 归一。
+      // 协议标签(2026-11-24 用户定):客户端自定义条目的 API 格式字段是真源——规格以 protocolHint 指明读哪个
+      // 字段(ZCode=config.api.type;Qoder=条目 protocol),引擎统一归一。
       // 空数组 = 未知(宽松不筛,兼容旧快照/缺字段条目);旧死字段 anthropic:(URL 后缀启发式)已删。
-      protocols: host === 'zcode'
-        ? normalizeProtocols({ apiType: r.config?.api?.type })
-        : (Array.isArray(r.protocols) ? r.protocols : []),
-      models: host === 'zcode' ? listed.filter((m) => zcodeModelEnabled(pid, m)) : listed,
-      enabled: r.enabled !== false,
+      protocols: normalizeProtocols(e.protocolHint),
+      // 单模型开关(2026-11-05):ZCode 关掉厂商下某个模型 = enabled:false,清单不随开关变化 ⇒ 快照必须过滤,
+      // 否则关掉的模型仍被 auto 路由调用(规格以 modelEnabled 注入;Qoder 无此表,存在即启用)。
+      models: e.modelEnabled ? listed.filter((m) => e.modelEnabled(m)) : listed,
+      enabled: e.enabled,
       host, // 双端隔离:zcode|qoder(2026-11-04)
       ...(isIngress ? { ingress: true } : {}),
     };

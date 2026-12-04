@@ -49,4 +49,9 @@ export default {
 
   /** TRAE 直挂无转发器文件(命令直指 code-index/*.mjs)。 */
   forwarders: { current: [], legacy: [] },
+
+  /** auto 档动态模型路由:不支持(2026-11-28 用户裁定放弃)。TRAE 模型清单在服务端、本地取不到,无法做
+   *  「工具内自定义模型清单 → 难度定档 → 换模型」的路由,故不设 /apps/trae 入口前缀;与 Cursor 同档。
+   *  supported:false ⇒ 不进 ROUTING_HOST_IDS(快照引擎与 auto 灯自动跳过)。 */
+  routing: { supported: false },
 };

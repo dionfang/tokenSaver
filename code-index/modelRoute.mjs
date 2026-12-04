@@ -33,6 +33,15 @@ import { classifyDifficulty, loadTierCalibration, TIER_FROM_TYPE } from './tierC
 import { tierTruthFromAxes } from './tierTruth.mjs';
 import { promptKey, SEMANTIC_AXIS, INTENSITY_AXIS } from './buildExemplars.mjs'; // 双轴常量已下沉至 buildExemplars(不再反向依赖 autoLabel)
 import { resolveZcodeV2Dir } from './virtualProvider.mjs'; // doctor 库存走 v2Dir 配置制(与快照同源,无循环)
+import zcodeHostSpec from './hosts/zcode.mjs'; // 路由支持方(阶段三 2026-12-04):按 hosts/index.mjs ROUTING_HOST_IDS 的同一谓词(routing.supported)
+import qoderHostSpec from './hosts/qoder.mjs'; // 派生。此处直接取叶子规格而非 import 注册表整表(免连带加载 cursor 规格);两处须同步,由 hostSpec 契约测试断言。
+
+/** auto 档动态模型路由支持方(≡ hosts/index.mjs ROUTING_HOST_IDS;primaryOptions 的 host='all' 合并池)。
+ *  导出仅为 test/hooks/hostSpec.test.mjs 断言其与注册表派生值一致(局部镜像的同步守卫)。 */
+export const ROUTING_HOSTS = [
+  ...(zcodeHostSpec.routing?.supported ? ['zcode'] : []),
+  ...(qoderHostSpec.routing?.supported ? ['qoder'] : []),
+];
 
 const HOME = os.homedir();
 // 向量库分层(2026-11-10 分发架构):base=服务器下发整包(客户端**只读**),local=本地增量层。
@@ -644,7 +653,7 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode',
   const mr = c.modelRouting || {};
   const snap = readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json'));
   const merged = { providers: {}, ingress: [] };
-  for (const h of host === 'all' ? ['zcode', 'qoder'] : [host]) Object.assign(merged.providers, upstreamsForHost(snap, h).providers);
+  for (const h of host === 'all' ? ROUTING_HOSTS : [host]) Object.assign(merged.providers, upstreamsForHost(snap, h).providers);
   const tco = tierClassifyOptions(c, dataDir);
   const opts = {
     brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,

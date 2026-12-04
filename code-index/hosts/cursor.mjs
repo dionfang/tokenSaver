@@ -40,4 +40,9 @@ export default {
       'memorix-hook-cursor.mjs', 'cursor-turn-close.mjs', 'cursor-compact.mjs'],
     legacy: ['output-savings.mjs', 'memorix-hook-sessionStart.mjs', 'memorix-hook-beforeSubmitPrompt.mjs', 'memorix-hook-afterFileEdit.mjs', 'memorix-hook-beforeShellExecution.mjs', 'memorix-hook-stop.mjs'],
   },
+
+  /** auto 档动态模型路由:不支持(2026-11-28 用户裁定)。Cursor 的模型清单不满足「写入工具内自定义模型清单 →
+   *  本地代理透传」准入判据,不做 auto 虚拟条目导入,其 auto 灯恒灰(不支持);只保留输入端节约/记账与
+   *  memorix 跨会话记忆。supported:false ⇒ 不进 ROUTING_HOST_IDS(快照引擎与 auto 灯自动跳过)。 */
+  routing: { supported: false },
 };
