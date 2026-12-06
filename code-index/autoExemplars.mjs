@@ -34,6 +34,19 @@ const CONTESTED_FILE = 'contested-pool.jsonl';
 const LABEL_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 标签有效期 90 天(复核正常时每周期刷新 reviewedAt)
 const CONTESTED_CAP = 500;
 const ARB_REASK_MS = 30 * 24 * 60 * 60 * 1000; // 争议池仲裁重问间隔(2026-11-22):决策票免费但每 6h 重投整池是浪费
+/** 增长流程内部超时(2026-12-05 用户定档 60-120s):默认 120s。
+ *  为什么必须有:2026-12-05 线上——托盘「立即同步」→ --grow-now 在对齐/导出阶段卡死,
+ *  持路由锁 11 分钟不返回,面板一直 loading、进度条无数据。托盘 runner 的 6h 死线只兜极端挂死,
+ *  用户体感就是"转圈十分钟"。超时后返回 {state:'timeout'},锁由 finally 正常释放,下一次可重试。 */
+const GROW_TIMEOUT_MS = 120_000;
+/** 复核冷却期(2026-12-05 B 优化,用户批准 A+B)：同一 pkey 距上次复核不足该时长则跳过。
+ *  实测依据:golden-review.jsonl 里 872 个已签 pkey **全部**在 7 天内被复核过——每轮重投 880 次,
+ *  但标签实际极少变动(翻案率极低)。设 7 天冷却后每轮复核量 ≈ 0,而"标签 TTL 90 天"与
+ *  "翻案靠四票一致"两条纠错通道仍然完整:
+ *    - TTL(90 天)负责摘掉长期未复核的标签;
+ *    - 冷却到期后重新复核,保证每条至少每 7 天被看一次。
+ *  设 0 可关闭冷却(回到旧的全量复核行为)。 */
+const REVIEW_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** 标签 TTL 执行:autoSigned 行 reviewedAt 超期 → 摘签退池;缺失 reviewedAt(迁移期)盖戳保留。
  *  独立于 grow 分支(2026-11-10):长期无新对齐数据时也要能摘掉过期标签。返回 {stamped,demoted,entries}。 */
@@ -225,13 +238,37 @@ export function toContestedEntry(c) {
  * 自动增长一次:对齐 → 并池 → **四票自动代签黄金集** → 写 exemplars.json → 需要时后台重建向量。
  * 返回 {state:'skipped'|'grown'|'failed', ...}。
  */
-export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAULT_INTERVAL_MS, now = Date.now(), spawnVectors = true, label = true, exportFn = null, labelTtlMs = LABEL_TTL_MS, buildFn = null } = {}) {
+export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAULT_INTERVAL_MS, now = Date.now(), spawnVectors = true, label = true, exportFn = null, labelTtlMs = LABEL_TTL_MS, buildFn = null, timeoutMs = GROW_TIMEOUT_MS } = {}) {
   // 并发锁(2026-11-10 根治):prompt-guard --check 可能多进程同轮并发(09:41 实测两次 grow 叠跑),
   // 重复导出/签入会写坏状态,双双重试向量重建还会叠加常驻重启窗口的资源压力。锁按 pid 存活判定,进程崩溃自动过期。
   const lockPath = path.join(dataDir, 'routing', '.autoexemplars.lock');
   if (!takeJsonLock(lockPath)) return { state: 'skipped', reason: '并发锁占用' };
+  // 内部超时(2026-12-05 用户定档):超时返回 {state:'timeout'} 并**照常释放锁**(finally),
+  // 不让面板一直 loading、也不让锁挂死到 TTL。协作式:超时后置 aborted 标记,长循环检查后提前退出。
+  let timer = null;
+  const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const abort = { aborted: false, at: 0 };
   try {
-    try {
+    return await (budget > 0
+      ? Promise.race([
+          runGrowInner(abort),
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              abort.aborted = true;
+              abort.at = Date.now();
+              resolve({ state: 'timeout', reason: `增长流程超过 ${Math.round(budget / 1000)}s 未完成(已中止等待,锁已释放;可重试)`, timeoutMs: budget });
+            }, budget);
+            if (timer.unref) timer.unref();
+          }),
+        ])
+      : runGrowInner(abort));
+  } finally {
+    if (timer) clearTimeout(timer);
+    releaseJsonLock(lockPath);
+  }
+
+  async function runGrowInner(abortSignal) {
+  try {
     const statePath = path.join(dataDir, 'routing', STATE_FILE);
     const state = readJson(statePath) || {};
     // 节流(2026-11-08 时钟防御):负龄(上次时间戳在未来 = 机器时钟漂移过)不节流,立即放行并自愈——
@@ -251,17 +288,46 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
     // logFile 显式按 dataDir 推导(2026-11-03 R1 审查修):buildCandidates 不认 dataDir,缺省会静默落到
     // 全局 routing-log——注入临时 dataDir 的部署/测试隔离契约失效。dbPath 保持全局默认(ZCode 会话库
     // 是机器级资源,与 dataDir 无关;R3 待办:maybeGrowPool 开 dbPath 注入口,测试再密闭)。
+    // 协作式中止(2026-12-05):超时已返回 timeout 时不再往下走重活,避免后台继续烧 CPU/写文件。
+    // 每次主要步骤前检查一次;已完成的步骤结果保留(写盘是原子的,不会写坏)。
+    const checkpoint = (where) => {
+      if (abortSignal && abortSignal.aborted) {
+        const e = new Error(`超时中止于 ${where}`);
+        e.__timeoutAbort = true;
+        throw e;
+      }
+    };
+    checkpoint('对齐前');
+    // 增量/全量调度(2026-12-05 A 保守版,用户定档):手动触发(托盘「立即同步」/--grow-now,minIntervalMs=0)
+    // 走**增量**;6h 节流到点的周期轮走**全量重验**。判定依据 = 本轮是否因节流放行(age 检查在上面已过),
+    // 且 state.at 距今 >= 6h。逻辑:minIntervalMs>0(周期轮)且已过节流 → full;minIntervalMs===0(手动)→ incremental。
+    // 注意 buildCandidates 自己也按水位 + FULL_VERIFY_INTERVAL_MS 兜底(首装/水位缺失 → 自动 full 一次),
+    // 所以这里传 mode 只是"意图",最终以那边判定为准(双保险,不会漏全量也不会误触发全量)。
+    const alignMode = minIntervalMs > 0 ? 'full' : 'incremental';
     const built = await buildCandidates({
       logFile: path.join(dataDir, 'usage', 'routing-log.jsonl'),
       out: path.join(dataDir, 'routing', 'routinglog-labels.jsonl'),
+      mode: alignMode,
     });
     if (!built.aligned) {
-      // 无新数据也要执行 TTL(2026-11-10):标签不因"管线闲着"而永久有效
-      const ttl = enforceLabelTtl(dataDir, now, labelTtlMs);
-      if (ttl.entries.length) recordContested(dataDir, ttl.entries);
-      fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify({ at: now, result: built, ttl: { stamped: ttl.stamped, demoted: ttl.demoted } }) + '\n');
-      return { state: 'skipped', reason: '无新对齐数据', logRows: built.total, ttlDemoted: ttl.demoted };
+      // 2026-12-05 修正(配合 A 优化):旧判据"本轮 0 对齐"会把**池里积压的待投条目**一并跳过。
+      // A 优化后代签只投"未进黄金集的行",积压是常态(增量轮常常 0 新对齐,但池里仍有上百条没投过)。
+      // 新判据:只要池里还有"已标但未进集"或"未标"的行,就继续往下走代签;
+      // 只有当池里全部行都已进集(且没有 TTL 要处理)时才真 skip。
+      const poolNow = readJsonl(path.join(dataDir, 'routing', 'routinglog-labels.jsonl'));
+      const goldenNow = readJsonl(path.join(dataDir, 'routing', 'golden-set.jsonl'));
+      const inG = new Set(goldenNow.map((r) => r.pkey || promptKey(r.prompt || '')));
+      const pending = poolNow.filter((c) => !inG.has(c.promptKey || promptKey(c.prompt || ''))).length;
+      if (pending > 0) {
+        // 有积压 → 不返回,继续走代签(下方 readJsonl 会重新读同一个文件,语义一致)
+      } else {
+        // 无新数据且无积压也要执行 TTL(2026-11-10):标签不因"管线闲着"而永久有效
+        const ttl = enforceLabelTtl(dataDir, now, labelTtlMs);
+        if (ttl.entries.length) recordContested(dataDir, ttl.entries);
+        fs.mkdirSync(path.dirname(statePath), { recursive: true });
+        fs.writeFileSync(statePath, JSON.stringify({ at: now, result: built, ttl: { stamped: ttl.stamped, demoted: ttl.demoted } }) + '\n');
+        return { state: 'skipped', reason: '无新对齐数据且池内无待投条目', logRows: built.total, ttlDemoted: ttl.demoted };
+      }
     }
     const labels = readJsonl(path.join(dataDir, 'routing', 'routinglog-labels.jsonl'));
     // 四票合议代签:L1/L2/决策/行为,决策票按模型档案门槛加权(signing.min 起投/twoVote 记 2 票,反压制),
@@ -275,13 +341,16 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
       // (promptKey 对齐器不带端信息;宿主名从代理账本口径取,影子行缺 host 的旧记录按通配收进)
       const shadowHost = await detectShadowHost({ dataDir });
       const shadowEvidence = loadShadowEvidence({ dataDir, host: shadowHost });
+      checkpoint('代签前');
       const r = await autoSignGolden({ dataDir, labels, shadowEvidence });
       signStats = r;
       signedRows = r.signed || [];
       // 复核翻案(2026-11-04 全自动纠错通道):与代签同周期,同一套四票复核已签机器条目
+      checkpoint('复核前');
       try { reviewStats = await reviewGolden({ dataDir }); } catch { /* 复核 fail-open */ }
       // 争议池二轮仲裁(2026-11-22):tev1 对池内 quorum-not-met 条目带外重投一票,与已记的
       // l1/l2/behavior 票合议(voteLabel 同口径,1B 行为否决照旧);达成则签入黄金集并移出争议池。
+      checkpoint('仲裁前');
       try { arbStats = await arbitrateContested({ dataDir, now }); } catch { /* 仲裁 fail-open */ }
     }
     // ---------- 阶段①(2026-11-10):争议池 + 标签 TTL ----------
@@ -370,6 +439,11 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
     }
     return { state: 'grown', pool: merged.length, exemplars: exemplars.length, before: beforeN, changed, r3Seeds: r3SeedsAll.length, contestedPooled: contestedEntries.length, sign: signStats, review: reviewStats, arb: arbStats };
   } catch (e) {
+    // 超时中止(2026-12-05):不算失败——已完成的步骤都落盘了,不写 state.at(否则会把
+    // 本可重试的一轮节流掉 6h),返回 timeout 让调用方/面板知道是超时而非错误。
+    if (e && e.__timeoutAbort) {
+      return { state: 'timeout', reason: String(e.message || '超时中止'), timeoutMs: budget };
+    }
     // S5-F1(20261118):失败也回写 state.at——原 catch 直接 return,节流看旧 at 连续放行,
     // 黄金集空/报告写失败窗口每轮空转烧 CPU。回写 at 让节流在失败后同样生效。
     try {
@@ -379,8 +453,6 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
     } catch { /* 状态写失败不掩盖原错误 */ }
     return { state: 'failed', reason: String(e && e.message ? e.message : e) };
   }
-  } finally {
-    releaseJsonLock(lockPath);
   }
 }
 
@@ -394,6 +466,40 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
  * 唯一领先且 ≥2 票 ⇒ 签(reviewed=true, autoSigned=true);平票/单票 ⇒ 只留池。
  * 产出诊断报告(auto-label-report.md),**不需要人签字**。
  */
+/**
+ * 决策台账索引(2026-12-05 台账复用):读 data/routing/decision-ledger.jsonl,按 pkey 建
+ * 「最新一条 type 判定」映射。用于代签时跳过重投——决策模型确定性,同 pkey 结果不变。
+ *
+ * 口径要点:
+ *   - 只取 kind='type'(难度形态轴);tier 判定(R1-R4)是另一条轴,不参与代签投票。
+ *   - 后写覆盖=取最新(同一 pkey 有多个记录时,last-write-wins,与台账 append 顺序一致)。
+ *   - 台账行数可达 10 万级(实测 99,915 行);整文件读一遍约 100ms,远比逐条重投(124ms × N)划算。
+ *   - 文件缺失/损坏 → 空 Map(退化为全量实投,不影响正确性)。
+ *   - 抽出独立函数便于测试注入与观测。
+ */
+export function buildDecisionLedgerIndex(dataDir = DATA_DIR) {
+  const out = new Map();
+  let lines;
+  try {
+    lines = fs.readFileSync(path.join(dataDir, 'routing', 'decision-ledger.jsonl'), 'utf8').split('\n');
+  } catch { return out; }
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let r;
+    try { r = JSON.parse(line); } catch { continue; }
+    if (!r || r.kind !== 'type' || !r.pkey || !r.choice) continue;
+    out.set(String(r.pkey), {
+      choice: r.choice,
+      confidence: Number(r.confidence) || 0,
+      probabilities: r.probabilities || {},
+      model: r.model || null,
+      batchSize: Number(r.batchSize) || 1,
+      ts: Number(r.ts) || 0,
+    });
+  }
+  return out;
+}
+
 /**
  * 四票组装(代签与复核共用):L1 词法 / L2 向量(低置信弃权)/ 决策模型加权 / 行为形态。
  * 行为票默认取 row.label(代签候选=行为形态标签);复核场景传 behaviorFrom(row) 按 evidence 重放。
@@ -417,6 +523,7 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
   const decisionByRow = new Map();
   let decisionNote = null;
   let dmModel = null; // 决策模型血缘(2026-11-09):judgeBatch 返回的 backend,随决策票落盘 golden-set
+  let ledgerReused = 0; // 台账复用计数(2026-12-05),供 note 与日志观测
   if (decisionOn) {
     try {
       const batch = classifyBatchFn || dm.classifyBatch;
@@ -424,24 +531,48 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
       if (cand.length) {
         const prof = dm.resolveDecisionProfile ? dm.resolveDecisionProfile(cfgRaw, { dataDir }) : null;
         const maxLat = Number(prof?.arm1?.maxLatencyMs) > 0 ? Number(prof.arm1.maxLatencyMs) : 30000;
-        const dr = await batch(cand.map((x) => x.text), { config: cfgRaw, timeoutMs: maxLat }); // S2-2: honoring 档案 maxLatencyMs
-        if (dr.skipped) {
-          // 批量嵌入让行(2026-11-10):忙跳过 ≠ 故障——不跳闸,决策票本轮弃权,三票照常签
-          decisionNote = dr.error || '批量嵌入进行中,决策票本轮弃权';
-        } else if (dr.error) {
-          dm.tripBreaker(`代签加权失败:${dr.error}`, dataDir);
-          decisionNote = `决策模型失败已跳闸:${dr.error}`;
-        } else {
-          dmModel = dr.backend || null;
-          const byId = new Map(cand.map((x) => [x.id, x]));
-          for (const a of dr.answers) {
-            const src = byId.get(a.id);
-            if (src) decisionByRow.set(src.row, a);
+        // 台账复用(2026-12-05 用户裁定):决策模型是**确定性**的(实测同 prompt 同条件连跑 10 次,
+        // choice 与 confidence 六位小数逐位相同),所以同一 pkey 的既往判定结果可直接复用,不必重投。
+        // 实测本机:935 条待投里 891 条(95%)台账已有结果 → 只 44 条需实投,246s 段的决策调用几乎清零。
+        // 口径:pkey 取 promptKey(完整 prompt,400 字上限),与 appendDecisionLedger 落盘口径完全一致;
+        //       取该 pkey **最后一条** kind='type' 记录(后写覆盖=最新)。同名 pkey 既在会话阶段判过
+        //       又在代签轮判过时,最新的通常是代签轮(batchSize>1,不带 context),与本次判定条件同型。
+        // 边界(保留说明,不做判断):若某 prompt 只在会话阶段判过、从未进过代签池,其最新记录带 context,
+        //       复用会有偏差。当前数据 0 例;真出现时按"复用即可"处理(标签是独立难度近似,偏差可接受)。
+        const ledgerIdx = classifyBatchFn ? new Map() : buildDecisionLedgerIndex(dataDir);
+        const reuseRows = [];
+        const needRows = [];
+        for (const x of cand) {
+          const hit = ledgerIdx.get(promptKey(x.text));
+          if (hit) { decisionByRow.set(x.row, { type: hit.choice, confidence: hit.confidence, probabilities: hit.probabilities, reused: true }); reuseRows.push(hit); }
+          else needRows.push(x);
+        }
+        ledgerReused = reuseRows.length;
+        // 血缘:复用命中时优先取台账里的 model(与实投同源);否则下方实投结果覆盖。
+        if (reuseRows.length) dmModel = reuseRows[reuseRows.length - 1].model || dmModel;
+        if (needRows.length) {
+          const dr = await batch(needRows.map((x) => x.text), { config: cfgRaw, timeoutMs: maxLat }); // S2-2: honoring 档案 maxLatencyMs
+          if (dr.skipped) {
+            // 批量嵌入让行(2026-11-10):忙跳过 ≠ 故障——不跳闸,决策票本轮弃权,三票照常签
+            decisionNote = dr.error || '批量嵌入进行中,决策票本轮弃权';
+          } else if (dr.error) {
+            dm.tripBreaker(`代签加权失败:${dr.error}`, dataDir);
+            decisionNote = `决策模型失败已跳闸:${dr.error}`;
+          } else {
+            dmModel = dr.backend || dmModel;
+            const byId = new Map(needRows.map((x) => [x.id, x]));
+            for (const a of dr.answers) {
+              const src = byId.get(a.id);
+              if (src) decisionByRow.set(src.row, a);
+            }
+            if (dr.failedChunks) {
+              const retryInfo = dr.retriedChunks ? `,退避重试 ${dr.retriedChunks} 次` : '';
+              decisionNote = `决策模型 ${dr.failedChunks}/${dr.chunks} 个分片失败已跳过(其余照常计票${retryInfo})`;
+            }
           }
-          if (dr.failedChunks) {
-            const retryInfo = dr.retriedChunks ? `,退避重试 ${dr.retriedChunks} 次` : '';
-            decisionNote = `决策模型 ${dr.failedChunks}/${dr.chunks} 个分片失败已跳过(其余照常计票${retryInfo})`;
-          }
+        }
+        if (reuseRows.length && !decisionNote) {
+          decisionNote = `决策票台账复用 ${reuseRows.length} 条(实投 ${needRows.length} 条;模型确定性,同 pkey 结果不变)`;
         }
       }
     } catch (e) {
@@ -502,8 +633,23 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
   const rows = labels || readJsonl(path.join(dataDir, 'routing', 'routinglog-labels.jsonl'));
   const { autoSign, mergeAutoSigned, writeReport } = await import('./autoLabel.mjs');
   const { renumberGolden } = await import('./buildExemplars.mjs');
-  const { voters, decisionNote } = await gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVoteConf, classifyBatchFn });
-  const withVotes = rows.map((c) => ({ ...c, voters: voters.get(c) }));
+  const goldenFile = path.join(dataDir, 'routing', 'golden-set.jsonl');
+  const existing0 = readJsonl(goldenFile);
+  // A 优化(2026-12-05,用户批准 A+B):**已在黄金集的行不再重投四票**。
+  // 口径说明(实测校准):跳过的判据是"pkey 已在该黄金集",不是"已有 label"——
+  // 后者危险:1034 条有 label 的行里 537 条并不在黄金集(它们当初 quorum 不够落在争议池),
+  // 若按 label 跳过,这 537 条永远没机会进集,等于悄悄停掉代签闭环。
+  // 收益(本机实测):1614 条 → 1016 条需投,省 598 次(约 37%)。
+  // 语义代价:已在集行的 voters/agreement 不再每周刷新(标签本身不变;复核通道 reviewGolden
+  // 仍会按冷却期重算它们的票,审计信息不会永久僵死)。
+  const inGolden = new Set(existing0.map((r) => r.pkey || promptKey(r.prompt || '')));
+  // 只按"是否已在集"过滤,**不在这里做 signable 过滤**——gatherVoters 内部会 map+filter
+  // 并保持原始下标作为 decision id(S2-F1 契约),在这里提前筛掉会让 id 整体前移、决策票错贴。
+  const needsVote = rows.filter((c) => !inGolden.has(c.promptKey || promptKey(c.prompt || '')));
+  const { voters, decisionNote } = needsVote.length
+    ? await gatherVoters({ rows: needsVote, dataDir, l2MinConf, decisionMinConf, twoVoteConf, classifyBatchFn })
+    : { voters: new Map(), decisionNote: null };
+  const withVotes = needsVote.map((c) => ({ ...c, voters: voters.get(c) }));
   const { signed, contested, skipped } = autoSign(withVotes, (c) => c.voters, { minVotes });
   // 影子账本证据回流:promptKey 命中 → evidence 补 escalated/servedTier(P2 硬证据进行为真值,
   // 让 R2/R3 不再是"恒 0";"活多"证不了能力,这份证据才证"低档干不动")。只补不删。
@@ -543,9 +689,7 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
     if (!Object.keys(extra).length) return { ...s, signedAt };
     return { ...s, signedAt, evidence: { ...s.evidence, ...extra } };
   });
-  const goldenFile = path.join(dataDir, 'routing', 'golden-set.jsonl');
-  const existing = readJsonl(goldenFile);
-  const merged = renumberGolden(mergeAutoSigned(signedWithEvidence, existing));
+  const merged = renumberGolden(mergeAutoSigned(signedWithEvidence, existing0));
   atomicWriteFileSync(goldenFile, merged.map((r) => JSON.stringify(r)).join('\n') + '\n');
   const report = writeReport({ signed, contested, skipped }, { dataDir, decisionNote: decisionNote || '' });
   return { signed: signedWithEvidence, signedCount: signedWithEvidence.length, contested: contested.length, skipped: skipped.length, contestedRows: contested, skippedRows: skipped, golden: merged.length, report: report.out, decisionNote: decisionNote || null };
@@ -562,7 +706,7 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
  *   (stability 口径=历次复核"维持"占比,翻转率最高者即疑似错签排序列表),复核段追加进
  *   auto-label-report.md。全程 fail-open。
  */
-export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionMinConf = null, twoVoteConf = null, l2MinConf = null, classifyBatchFn = null, now = Date.now() } = {}) {
+export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionMinConf = null, twoVoteConf = null, l2MinConf = null, classifyBatchFn = null, now = Date.now(), cooldownMs = REVIEW_COOLDOWN_MS } = {}) {
   if (l2MinConf == null) l2MinConf = readL2MinConf(dataDir);
   // 决策票门槛缺省读模型判定档案(v3,与 autoSignGolden 同口径)
   if (decisionMinConf == null || twoVoteConf == null) {
@@ -575,7 +719,33 @@ export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionM
   const { labelFromShape } = await import('./importRoutingLog.mjs');
   const goldenFile = path.join(dataDir, 'routing', 'golden-set.jsonl');
   const rows = readJsonl(goldenFile);
-  const cand = rows.filter((r) => r.autoSigned === true && r.reviewed === true && signable(r.prompt));
+  const reviewFile = path.join(dataDir, 'routing', 'golden-review.jsonl');
+  // B 优化(2026-12-05,用户批准 A+B):复核冷却期——同一 pkey 距上次复核 < cooldownMs 则跳过。
+  // 实测 872 个已签 pkey 全在 7 天内复核过,每轮重投 880 次而标签几乎不变(翻案极罕见)。
+  // 冷却到期后自然回到复核队列;reviewedAt 每轮仍刷新(对 kept 行),所以 90 天 TTL 摘签不受影响。
+  const lastReviewByPkey = new Map();
+  if (cooldownMs > 0) {
+    try {
+      for (const h of readJsonl(reviewFile)) {
+        const k = h.pkey || h.promptHead;
+        if (!k) continue;
+        const t = Number(h.ts) || 0;
+        if (t > (lastReviewByPkey.get(k) || 0)) lastReviewByPkey.set(k, t);
+      }
+    } catch { /* 台账读不到 → 不设冷却(退化为全量复核) */ }
+  }
+  const cand0 = rows.filter((r) => r.autoSigned === true && r.reviewed === true && signable(r.prompt));
+  const cand = cooldownMs > 0
+    ? cand0.filter((r) => {
+        const k = r.pkey || r.promptKey || promptKey(String(r.prompt || ''));
+        const last = lastReviewByPkey.get(k) || Number(r.reviewedAt) || 0;
+        return !last || (now - last) >= cooldownMs;
+      })
+    : cand0;
+  const cooled = cand0.length - cand.length;
+  // 冷却跳过的行也要刷新 reviewedAt:否则它们的 reviewedAt 一直停在上次复核时刻,
+  // 一旦超过 90 天就会被 TTL 误摘(它们明明刚复核过,只是没到冷却期)。这条很关键。
+  const cooledStillStamped = cooled > 0 ? rows.filter((r) => r.autoSigned === true && r.reviewed === true && signable(r.prompt) && !cand.includes(r)) : [];
   const { voters, decisionNote } = await gatherVoters({
     rows: cand, dataDir, l2MinConf, decisionMinConf, twoVoteConf, classifyBatchFn,
     behaviorFrom: (r) => {
@@ -655,14 +825,16 @@ export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionM
   }
   // 复核时间戳(2026-11-10 阶段①):每条机器签入行盖 reviewedAt——TTL 判活的依据。
   // 复核正常时每周期刷新;复核失效(异常/断路器)时旧戳会超期,由 maybeGrowPool 的 TTL 摘签兜底。
+  // 2026-12-05(B 优化):**冷却跳过的行同样盖 reviewedAt**——它们刚复核过,只是没到冷却期;
+  // 不盖的话 reviewedAt 会停在上次复核时刻,一旦超过 90 天 TTL 就被误摘(明明刚验过)。
   const keptStamped = new Map();
   for (const r of cand) if (!demotedSet.has(r)) keptStamped.set(r, { ...r, reviewedAt: now });
+  for (const r of cooledStillStamped) if (!demotedSet.has(r)) keptStamped.set(r, { ...r, reviewedAt: now });
   if (demotedSet.size || keptStamped.size) {
     const next = rows.map((r) => demotedSet.get(r) || keptStamped.get(r) || r);
     atomicWriteFileSync(goldenFile, next.map((r) => JSON.stringify(r)).join('\n') + '\n');
   }
   // stability 台账(只增;超 2MB 截尾保留最近 2000 条,防单调膨胀)
-  const reviewFile = path.join(dataDir, 'routing', 'golden-review.jsonl');
   try {
     let hist = readJsonl(reviewFile).concat(reviewRows);
     let blob = hist.map((r) => JSON.stringify(r)).join('\n') + '\n';
@@ -804,13 +976,15 @@ function readJsonl(f) {
 async function detectShadowHost() { return null; }
 
 /** 只重写黄金集与样本库,不嵌向量。托盘先等这一步结束并刷新进度条,再另起 --build-vectors。 */
-export async function growDecisionNow({ dataDir = DATA_DIR } = {}) {
-  return maybeGrowPool({ dataDir, minIntervalMs: 0, spawnVectors: false });
+export async function growDecisionNow({ dataDir = DATA_DIR, timeoutMs = GROW_TIMEOUT_MS } = {}) {
+  return maybeGrowPool({ dataDir, minIntervalMs: 0, spawnVectors: false, timeoutMs });
 }
 
-/** 命令行一步做完:无视 6 小时节流,先更新黄金集与样本库,再重嵌决策向量。对齐失败不改样本库,仍重嵌现有库。 */
-export async function syncDecisionNow({ dataDir = DATA_DIR } = {}) {
-  const grown = await growDecisionNow({ dataDir });
+/** 命令行一步做完:无视 6 小时节流,先更新黄金集与样本库,再重嵌决策向量。对齐失败不改样本库,仍重嵌现有库。
+ *  timeoutMs 只约束增长阶段(grow);向量重建另按自身节奏(有进度文件与托盘超时兜底)。
+ *  增长超时 → grown.state='timeout',此时**仍然**重嵌现有库(样本没变但库可能缺向量)。 */
+export async function syncDecisionNow({ dataDir = DATA_DIR, timeoutMs = GROW_TIMEOUT_MS } = {}) {
+  const grown = await growDecisionNow({ dataDir, timeoutMs });
   const { buildVectors } = await import('./modelRoute.mjs');
   const vectors = await buildVectors({ dataDir });
   return { grown, vectors };

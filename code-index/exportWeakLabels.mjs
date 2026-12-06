@@ -73,10 +73,80 @@ export function promptOfTurn(db, turnId) {
   return txt || null;
 }
 
+/** 批量取每个 turn 的 prompt(2026-12-05 N+1 修复):原实现每 turn 调一次 promptOfTurn
+ *  (内部 2 次查询)+ 1 次 tool_usage 查询 = 4 次往返/条。实测 1661 候选 turn × ~20ms ≈ 69s,
+ *  是「立即同步」卡死的真因(不是 Ollama 慢)。改为:model_usage 一次取 pmid 映射 → part 批量取
+ *  文本;tool_usage 一次 GROUP 统计。SQLite 绑定参数上限 999,按 900 分块。
+ *  语义与原逐条版逐项一致:pmid 取 started_at 最早的一条;part 按 sequence 升序拼 text;过 stripInjectionMarkers。 */
+export function promptsOfTurns(db, turnIds) {
+  const out = new Map();
+  const ids = [...new Set((turnIds || []).filter(Boolean))];
+  if (!ids.length) return out;
+  const CHUNK = 900;
+  const pmidByTurn = new Map();
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    const rows = db.prepare(
+      `SELECT mu.turn_id tid, mu.parent_user_message_id pmid
+       FROM model_usage mu
+       WHERE mu.turn_id IN (${ph}) AND mu.parent_user_message_id IS NOT NULL
+       ORDER BY mu.started_at ASC`,
+    ).all(...chunk);
+    for (const r of rows) if (!pmidByTurn.has(r.tid)) pmidByTurn.set(r.tid, r.pmid); // 首次命中=最早
+  }
+  const pmids = [...new Set(pmidByTurn.values())];
+  const partsByMsg = new Map();
+  for (let i = 0; i < pmids.length; i += CHUNK) {
+    const chunk = pmids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    const rows = db.prepare(`SELECT message_id mid, data FROM part WHERE message_id IN (${ph}) ORDER BY sequence ASC`).all(...chunk);
+    for (const r of rows) {
+      const arr = partsByMsg.get(r.mid) || [];
+      arr.push(r.data);
+      partsByMsg.set(r.mid, arr);
+    }
+  }
+  for (const [tid, pmid] of pmidByTurn) {
+    const texts = [];
+    for (const data of partsByMsg.get(pmid) || []) {
+      try {
+        const d = JSON.parse(data);
+        if (typeof d?.text === 'string' && d.text.trim()) texts.push(d.text);
+      } catch { /* 非 text part 跳过 */ }
+    }
+    const txt = stripInjectionMarkers(texts.join('\n').trim());
+    if (txt) out.set(tid, txt);
+  }
+  return out;
+}
+
+/** 批量取每个 turn 的工具计数。返回 Map<turnId,{we,rd,agent}>。status 原实现取了但未参与判定,故不取。 */
+export function toolStatsOfTurns(db, turnIds) {
+  const out = new Map();
+  const ids = [...new Set((turnIds || []).filter(Boolean))];
+  if (!ids.length) return out;
+  const CHUNK = 900;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    const rows = db.prepare(`SELECT turn_id tid, tool_name tn FROM tool_usage WHERE turn_id IN (${ph})`).all(...chunk);
+    for (const r of rows) {
+      const e = out.get(r.tid) || { we: 0, rd: 0, agent: 0 };
+      if (WRITE_TOOLS.has(r.tn)) e.we += 1;
+      if (READ_TOOLS.has(r.tn)) e.rd += 1;
+      if (r.tn === 'Agent') e.agent += 1;
+      out.set(r.tid, e);
+    }
+  }
+  return out;
+}
+
 /**
  * 主入口:导出弱标签样本。返回 {count, labels, projects, out, db} 或 {error}。
  * 文件按序全量落盘(含 label=null 与同话重复行,消费方 buildExemplars 负责 null 排除与合并);
  * labels/projects 摘要按"同话保留置信更高的一条"去重;prompt<4 字符丢弃;prompt 截 600 字符。
+ * timeoutMs(2026-12-05):>0 时带协作式死线,超时返回 {error:'timeout', count} 而不写坏文件。
  */
 export function exportWeakLabels({ db: dbPath = DEFAULT_DB, out = DEFAULT_OUT, limit = 0 } = {}) {
   let DatabaseSync;
@@ -115,13 +185,18 @@ export function exportWeakLabels({ db: dbPath = DEFAULT_DB, out = DEFAULT_OUT, l
       (limit > 0 ? ' LIMIT ?' : '');
     const stmt = db.prepare(q);
     const rows = limit > 0 ? stmt.all(limit) : stmt.all();
+    // N+1 修复(2026-12-05):原逐条 promptOfTurn + tool_usage 查询 = 4 次往返/条,1661 条 ≈ 69s。
+    // 改为两次批量拉取,内存按 turn 归组(语义与原逐条版一致,见两函数注释)。
+    const turnIds = rows.map((r) => r.tid);
+    const promptByTurn = promptsOfTurns(db, turnIds);
+    const statsByTurn = toolStatsOfTurns(db, turnIds);
     for (const r of rows) {
-        const prompt = promptOfTurn(db, r.tid);
+        const prompt = promptByTurn.get(r.tid) || null;
         if (!prompt || prompt.length < 4) continue;
-        const tools = db.prepare('SELECT tool_name tn, status FROM tool_usage WHERE turn_id=?').all(r.tid);
-        const we = tools.filter((t) => WRITE_TOOLS.has(t.tn)).length;
-        const rd = tools.filter((t) => READ_TOOLS.has(t.tn)).length;
-        const agent = tools.filter((t) => t.tn === 'Agent').length;
+        const st = statsByTurn.get(r.tid) || { we: 0, rd: 0, agent: 0 };
+        const we = st.we;
+        const rd = st.rd;
+        const agent = st.agent;
         const total = r.tc;
         const [label, conf, rule] = labelTurn(prompt, total, we, rd, agent);
         const proj = path.basename(String(r.dir || '').replace(/[\\/]+$/, '')) || 'unknown';

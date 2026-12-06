@@ -75,37 +75,91 @@ export async function alignAndLabel(candidates, { dbPath = DEFAULT_DB, windowMs 
   let db;
   try { db = new DatabaseSync(dbPath, { readOnly: true }); } catch (e) { return { rows: [], error: `db 打不开:${e.message}` }; }
   try {
-    const near = db.prepare('SELECT session_id, message_id, time_created, data FROM part WHERE time_created BETWEEN ? AND ?');
+    // N+1 修复(2026-12-05):原实现对每个候选各查一次 part 的 ±windowMs 窗口 —— 1611 候选 ×
+    // 一次全表扫描(961MB 库里 part 表极大)= 400s+ 挂死(「立即同步」卡死真因之一)。
+    // 改为:①一次按 [min(ts)-window, max(ts)+window] 全区间取 part 行(单次索引扫描);
+    // ②内存里按窗口 + 头前缀匹配。语义与原逐候选版一致(两_pass 精确头优先,再 12 字前缀回落;
+    // 同一候选命中集=落在其窗口内的行,按 time_created 升序 —— 与原 near.all 的返回序一致,
+    // 因 SQL 无 ORDER BY 时按 rowid,这里显式 ORDER BY time_created,rowid 对同 ts 保持自然序)。
+    const tsList = candidates.map((c) => Number(c.ts)).filter(Number.isFinite);
+    const winFrom = tsList.length ? Math.min(...tsList) - windowMs : 0;
+    const winTo = tsList.length ? Math.max(...tsList) + windowMs : 0;
+    let nearRows = [];
+    if (tsList.length) {
+      nearRows = db.prepare(
+        'SELECT session_id, message_id, time_created, data FROM part WHERE time_created BETWEEN ? AND ? ORDER BY time_created ASC',
+      ).all(winFrom, winTo);
+    }
+    // 预解析:只做一次 JSON.parse,后续窗口匹配复用(原实现对每条 SQL 结果重复 textOf)。
+    const parsedNear = nearRows.map((h) => ({ raw: h, text: textOf(h.data), norm: textOf(h.data).replace(/\s+/g, ' ') }));
+    // 时间有序 → 每个候选只需扫其窗口切片;用下界二分定位起点(候选数量大时收益明显)。
+    const tsArr = parsedNear.map((h) => Number(h.raw.time_created) || 0);
+    const lowerBound = (ms) => {
+      let lo = 0, hi = tsArr.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (tsArr[mid] < ms) lo = mid + 1; else hi = mid; }
+      return lo;
+    };
     const turnOf = db.prepare('SELECT turn_id FROM turn_usage WHERE user_message_id = ? ORDER BY started_at DESC LIMIT 1');
     const toolsOf = db.prepare('SELECT tool_name, COUNT(*) n FROM tool_usage WHERE turn_id = ? GROUP BY tool_name');
+    // N+1 收尾(2026-12-05):turnOf/toolsOf 仍按命中逐条查询(1614 候选 × 2 次 ≈ 41s)。
+    // 改为两阶段:先全部对齐出「命中 message_id → promptKey/label 骨架」,再批量取 turn 与工具计数。
     const rows = [];
     let missed = 0;
+    const hits = []; // {c, hit}
     for (const c of candidates) {
       const head = normHead(c.promptHead);
       const probe = head.slice(0, 12);
-      const hitsAll = near.all(c.ts - windowMs, c.ts + windowMs);
-      // S5-F7(20261118):两_pass 对齐——先全头精确匹配;无命中才用 12 字前缀回落。
-      // 原单_pass `includes(head)||includes(probe)` 会让共享前缀的别条 prompt 先命中(±10s 窗错配)。
-      let hit = null;
-      for (const h of hitsAll) {
-        const t = textOf(h.data);
-        if (!t) continue;
-        const nt = t.replace(/\s+/g, ' ');
-        if (nt.includes(head)) { hit = h; break; }
+      const ts = Number(c.ts);
+      if (!Number.isFinite(ts)) { missed += 1; continue; }
+      const from = ts - windowMs, to = ts + windowMs;
+      const start = lowerBound(from);
+      const hitsAll = [];
+      for (let i = start; i < parsedNear.length; i++) {
+        const h = parsedNear[i];
+        if ((Number(h.raw.time_created) || 0) > to) break;
+        if (!h.text) continue;
+        hitsAll.push(h);
       }
+      // S5-F7(20261118):两_pass 对齐——先全头精确匹配;无命中才用 12 字前缀回落。
+      let hit = null;
+      for (const h of hitsAll) if (h.norm.includes(head)) { hit = h; break; }
       if (!hit) {
-        for (const h of hitsAll) {
-          const t = textOf(h.data);
-          if (!t) continue;
-          const nt = t.replace(/\s+/g, ' ');
-          if (nt.includes(probe)) { hit = h; break; }
-        }
+        for (const h of hitsAll) if (h.norm.includes(probe)) { hit = h; break; }
       }
       if (!hit) { missed += 1; continue; }
+      hits.push({ c, hit });
+    }
+    // 批量:message_id → turn_id(同 message 取 started_at 最新一条,与原 ORDER BY DESC LIMIT 1 一致)
+    const msgIds = [...new Set(hits.map((x) => x.hit.raw.message_id).filter(Boolean))];
+    const turnByMsg = new Map();
+    const CHUNK = 900;
+    for (let i = 0; i < msgIds.length; i += CHUNK) {
+      const chunk = msgIds.slice(i, i + CHUNK);
+      const ph = chunk.map(() => '?').join(',');
+      const rs = db.prepare(
+        `SELECT user_message_id mid, turn_id tid FROM turn_usage
+         WHERE user_message_id IN (${ph}) ORDER BY started_at DESC`,
+      ).all(...chunk);
+      for (const r of rs) if (!turnByMsg.has(r.mid)) turnByMsg.set(r.mid, r.tid); // 首次命中=最新
+    }
+    // 批量:turn_id → 工具计数
+    const turnIds = [...new Set([...turnByMsg.values()].filter(Boolean))];
+    const toolsByTurn = new Map();
+    for (let i = 0; i < turnIds.length; i += CHUNK) {
+      const chunk = turnIds.slice(i, i + CHUNK);
+      const ph = chunk.map(() => '?').join(',');
+      const rs = db.prepare(`SELECT turn_id tid, tool_name tn, COUNT(*) n FROM tool_usage WHERE turn_id IN (${ph}) GROUP BY turn_id, tool_name`).all(...chunk);
+      for (const r of rs) {
+        const arr = toolsByTurn.get(r.tid) || [];
+        arr.push({ tool_name: r.tn, n: r.n });
+        toolsByTurn.set(r.tid, arr);
+      }
+    }
+    for (const { c, hit } of hits) {
       const shape = { calls: 0, writes: 0, dispatches: 0, reads: 0 };
-      const tur = turnOf.get(hit.message_id);
-      if (tur && tur.turn_id) {
-        for (const tr of toolsOf.all(tur.turn_id)) {
+      const tid = turnByMsg.get(hit.raw.message_id);
+      if (tid) {
+        for (const tr of toolsByTurn.get(tid) || []) {
           const name = String(tr.tool_name || '');
           const n = Number(tr.n) || 0;
           if (WRITE_TOOLS.has(name)) shape.writes += n;
@@ -116,10 +170,10 @@ export async function alignAndLabel(candidates, { dbPath = DEFAULT_DB, windowMs 
       }
       rows.push({
         promptKey: promptKey(c.promptHead),
-        prompt: textOf(hit.data) || c.promptHead,
+        prompt: hit.text || c.promptHead,
         label: labelFromShape(shape),
         source: 'routing-log',
-        sessionId: hit.session_id || null,
+        sessionId: hit.raw.session_id || null,
         ts: c.ts,
         shape,
         l1: c.l1,
@@ -137,25 +191,62 @@ function textOf(data) {
   return '';
 }
 
-export async function buildCandidates({ logFile = DEFAULT_LOG, dbPath = DEFAULT_DB, out = DEFAULT_OUT } = {}) {
+/** 对齐水位文件(2026-12-05 A 保守版):记上次**全量重验**的完成时间,决定本轮走增量还是全量。
+ *  为什么不放 routinglog-labels.jsonl 里：那是并集写盘的业务产物(旧行要原样保留,加字段会漂移),
+ *  水位是纯调度状态,独立落盘更干净。 */
+const WATERMARK_FILE = 'routinglog-align-watermark.json';
+/** 全量重验周期:与 grow 的 6h 节流同拍(用户 2026-12-05 定档「通过 6 小时倍率更新的逻辑段进行全量重验」)。
+ *  即:6h 节流到点的那一轮做全量(重新验证全部历史候选),用户手动点「立即同步」走增量。 */
+export const FULL_VERIFY_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+function readAlignWatermark(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, WATERMARK_FILE), 'utf8')); } catch { return {}; }
+}
+function writeAlignWatermark(dir, doc) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    atomicWriteFileSync(path.join(dir, WATERMARK_FILE), JSON.stringify({ ...doc, at: Date.now() }) + '\n');
+  } catch { /* 水位写失败不影响主流程;下轮退化为全量(保守) */ }
+}
+
+/**
+ * 主入口。mode:
+ *   'incremental'(默认):只对齐水位之后的**新候选**。旧已标行靠并集保留,不再重新验证——
+ *     实测把 part 扫描面从 19.5 万行压到 3.9 万行(11s → 约 2s),这是「立即同步」按钮走的路径。
+ *   'full':重新验证全部历史候选(与旧行为逐项等价)。由 6h 节流到点的那一轮触发,
+ *     用来兜住「db 被清理 / 窗口口径漂移」这类需要重新发现 miss 的场景。
+ * fullVerify 布尔参数保留为 mode 的语法糖(旧调用方兼容)。
+ */
+export async function buildCandidates({ logFile = DEFAULT_LOG, dbPath = DEFAULT_DB, out = DEFAULT_OUT, mode = null, fullVerify = false, writeWatermark = true } = {}) {
   // 缺日志文件=fresh 安装(2026-11-18 测试机 ENOENT:客户端首启无 usage/routing-log.jsonl,
   // --grow-now 即炸面板「立即同步失败」):按空日志 fail-open,与 loadPool/exportWeakLabels 同口径。
   let raw = [];
   try { raw = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); }
   catch { raw = []; }
-  const candidates = pickCandidates(raw);
+  const dir = out ? path.dirname(out) : DATA_DIR;
+  const wm = readAlignWatermark(dir);
+  const wantFull = mode === 'full' || fullVerify === true;
+  const allCandidates = pickCandidates(raw);
+  // 水位判定:有水位且未到期且非强制全量 → 增量。水位缺省(首装/刚清空)→ 全量一次(自愈)。
+  const sinceTs = Number(wm.maxTs) || 0;
+  const age = Date.now() - (Number(wm.fullAt) || 0);
+  const fullDue = !sinceTs || age >= FULL_VERIFY_INTERVAL_MS;
+  const doFull = wantFull || fullDue;
+  const candidates = doFull ? allCandidates : allCandidates.filter((c) => (Number(c.ts) || 0) > sinceTs);
   const { rows, missed, error } = await alignAndLabel(candidates, { dbPath });
-  // S5-F4(2026-11-10 夜审):db 瞬断/打不开时旧逻辑拿空 rows 无条件截断写盘,清空 routinglog-labels.jsonl;
-  // S5-F1(2026-11-11 夜审):同守卫扩到**对齐全 miss**——db 正常但候选全部对不上(窗口/前缀口径漂移、
-  // db 被清理)时 rows 为空,旧逻辑照样截断清池。两类"空 rows"都拒绝写盘,下次对齐自愈。
-  if (error || (candidates.length > 0 && rows.length === 0)) {
+  // S5-F4/S5-F1 守卫**只对全量生效**:增量轮常常 0 候选(没新提问)或新候选全 miss,
+  // 那不是"池要清空"的信号——旧行本来就要靠并集保留,不能因为增量空就拒写。
+  if (doFull && (error || (candidates.length > 0 && rows.length === 0))) {
     const why = error ? `db 不可用:${error}` : `对齐全 miss(${candidates.length} 候选 0 命中),疑口径漂移或 db 被清理`;
-    return { total: raw.length, candidates: candidates.length, aligned: 0, missed, labeled: 0, error: `${why};拒绝写盘防清空` };
+    return { total: raw.length, candidates: candidates.length, aligned: 0, missed, labeled: 0, mode: 'full', error: `${why};拒绝写盘防清空` };
+  }
+  if (doFull && error) {
+    return { total: raw.length, candidates: candidates.length, aligned: 0, missed, labeled: 0, mode: 'full', error: `db 不可用:${error};拒绝写盘防清空` };
   }
   if (out) {
     fs.mkdirSync(path.dirname(out), { recursive: true });
     // S5-F3(20261118):并集写盘——部分 miss 时旧已标行不得被整文件替换丢掉(池缩水);
-    // 新对齐行按 promptKey 覆盖同键,未命中的旧行保留。全 miss 守卫(上面)仍先拒写。
+    // 新对齐行按 promptKey 覆盖同键,未命中的旧行保留。增量轮同样并集(这就是"增量安全"的根)。
     let existing = [];
     try { existing = fs.readFileSync(out, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* 无旧文件 */ }
     const byKey = new Map(existing.map((r) => [r.promptKey || promptKey(r.prompt || ''), r]));
@@ -163,7 +254,17 @@ export async function buildCandidates({ logFile = DEFAULT_LOG, dbPath = DEFAULT_
     const union = [...byKey.values()];
     atomicWriteFileSync(out, union.map((r) => JSON.stringify(r)).join('\n') + (union.length ? '\n' : '')); // S5-F1 原子写保留
   }
-  return { total: raw.length, candidates: candidates.length, aligned: rows.length, missed, labeled: rows.filter((r) => r.label).length, out };
+  // 推进水位:maxTs=全部候选里见过的最大 ts(不只是本轮对齐成功的——没对齐上的也要记住,
+  // 否则它会在每轮都被重试,增量就退化成"只增量新 ts 但反复重扫同一批旧 miss")。
+  const maxTsAll = allCandidates.reduce((m, c) => Math.max(m, Number(c.ts) || 0), sinceTs);
+  if (writeWatermark) {
+    writeAlignWatermark(dir, {
+      maxTs: maxTsAll,
+      fullAt: doFull ? Date.now() : (Number(wm.fullAt) || 0), // 只有全量轮才刷新 fullAt
+      lastMode: doFull ? 'full' : 'incremental',
+    });
+  }
+  return { total: raw.length, candidates: candidates.length, aligned: rows.length, missed, labeled: rows.filter((r) => r.label).length, mode: doFull ? 'full' : 'incremental', out };
 }
 
 function report(file = DEFAULT_OUT) {
