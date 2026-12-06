@@ -95,7 +95,7 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   gpu                                             auto / cpu / gpu(注意:num_gpu 只对嵌入/精排
                                                   生效;ollama 路径的决策判定由 Ollama 自动放置、
                                                   local 路径为常驻 ONNX 进程,均忽略该选项)
-  OLLAMA_KEEP_ALIVE / OLLAMA_NUM_CTX              Ollama 保活时长 / 上下文长度
+  OLLAMA_KEEP_ALIVE / OLLAMA_NUM_CTX              Ollama 保活时长 / 上下文长度(2026-12-05 统一 8192)
 
 项目级字段(data/code-index.config.json):
   roots               要索引的目录列表
@@ -313,7 +313,7 @@ Model deployment fields (edit config.mjs):
                                                   decision judge is placed automatically by
                                                   Ollama, and the local path runs a resident
                                                   ONNX process — both ignore this option)
-  OLLAMA_KEEP_ALIVE / OLLAMA_NUM_CTX              Ollama keep-alive / context size
+  OLLAMA_KEEP_ALIVE / OLLAMA_NUM_CTX              Ollama keep-alive / context size (unified to 8192, 2026-12-05)
 
 Project-level fields (data/code-index.config.json):
   roots               directories to index

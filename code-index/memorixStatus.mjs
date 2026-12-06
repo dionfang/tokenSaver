@@ -2,6 +2,8 @@
 /**
  * Memorix 跨会话记忆状态判定(B2,2026-11-25;托盘状态面板接入点,照 hooksStatus.mjs 契约)。
  *   node memorixStatus.mjs [--home <dir>] [--project <root>]   # stdout JSON;exit 恒 0(只读,托盘解析 stdout)
+ *     --memory-llm-only  快通道:只读 [memory.llm] 段,输出 { memoryLlm }(配置页回显用;不 spawn CLI、不探活)
+ *     --maintain         维护通道:清 TTL 缓存 + 控制面重启 + codegraph 排队(见 runMemorixMaintenance)
  *
  * 采集:spawn memorix CLI `status --json` + `doctor --json`(只取 stdout,日志走 stderr;
  *   extractMemorixJson 防御性提取,B1 已实测闭环)。归一成面板灯契约:
@@ -14,11 +16,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { extractMemorixJson } from './init.mjs';
+import { extractMemorixJson, memorixMcpEntryStale, resolveMemorixCliForInit } from './init.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
-import { resolveLayout, PROXY_PORT, QODER_USER_DIR } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
+import { resolveLayout, PROXY_PORT, QODER_USER_DIR, OLLAMA_NUM_CTX } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
+import { resolveBase, gpuOptions } from './ollamaGuard.mjs'; // 探活请求的加载参数单源(2026-12-05):与 embed/search/warm 同组;ollamaGuard 不 import 本文件,无环
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 import { HOSTS, HOST_IDS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):auto 灯支持方与入口探测单源(init 已传递加载,无环)
 
@@ -97,6 +100,30 @@ export function memorixMemoryLlmConfig({ home = os.homedir() } = {}) {
   } catch { return null; }
 }
 
+/** 同一服务端点判定(探针专用):协议+端口一致且主机同为回环或同名字即同一端点(Memorix 模板写 127.0.0.1,
+ *  用户 config 可能把 ollamaBase 写成 localhost,不能因此判成两个服务)。解析失败=false。 */
+function sameEndpoint(a, b) {
+  try {
+    const ua = new URL(String(a)), ub = new URL(String(b));
+    const loop = (u) => (/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(u.hostname) ? 'loopback' : u.hostname.toLowerCase());
+    const port = (u) => u.port || (u.protocol === 'https:' ? '443' : '80');
+    return ua.protocol === ub.protocol && port(ua) === port(ub) && loop(ua) === loop(ub);
+  } catch { return false; }
+}
+
+/** 探活请求体(2026-12-05 重载抖动修复,纯函数):端点就是本工具在用的 Ollama 时,带上与 embed/search/warm 同一组
+ *  加载参数(config 单源 num_ctx + 落位)。Ollama 按 options 判定 runner 可否复用——裸请求按默认 ctx(0.40 实测 8192)
+ *  加载,与本工具的请求互踢:托盘每分钟一探 ⇒ 模型每分钟被整载重载一次,之后首个嵌入请求白等 3~5s
+ *  (server.log 两天 514 次 reloading model,其中每 85s 一次的等差序列即本探针)。其他端点(本地常驻进程/第三方 API)
+ *  保持 Memorix 原样裸请求——第三方 API 不认 options,带上会 400 假红;ollamaBase 取不到同样退回裸请求(fail-open)。 */
+export function memorixProbeBody(ep, { ollamaBase, numCtx = OLLAMA_NUM_CTX, gpu = null } = {}) {
+  const body = { model: ep?.model || 'probe', input: 'probe' };
+  let base = ollamaBase; // 不传=自己解析;显式传 null=视为取不到(单测与调用方注入用)
+  if (base === undefined) { try { base = resolveBase(); } catch { base = null; } } // 坏配置不抛:探活不是硬失败点
+  if (base && sameEndpoint(ep?.baseUrl, base)) body.options = { num_ctx: numCtx, ...(gpu || gpuOptions()) };
+  return body;
+}
+
 /** 端点真探活(2026-11-25 审查修复):doctor/status 的 ready 可由维度缓存判出(loadCachedDims 命中即建 provider,
  *  不发网络请求),端点死了灯仍绿=假绿。这里对 base_url 发一次真实 /embeddings 微请求兜底。
  *  2026-11-25 二修(自咬循环):4s 超时 × 冷加载窗口(加载+排队可达 4s+)必撞 → 499 断开 → Ollama 记
@@ -111,7 +138,7 @@ export async function probeMemorixEndpoint({ home = os.homedir(), timeoutMs = 12
   try {
     const r = await fetchFn(`${ep.baseUrl.replace(/\/+$/, '')}/embeddings`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer none' },
-      body: JSON.stringify({ model: ep.model || 'probe', input: 'probe' }),
+      body: JSON.stringify(memorixProbeBody(ep)),
       signal: AbortSignal.timeout(timeoutMs),
     });
     return r.ok;
@@ -261,27 +288,37 @@ export function memorixMcpRegistered({ home = os.homedir() } = {}) {
   return per.zcode || per.qoder || per.cursor || per.trae;
 }
 
+/** 读四宿主已注册的 memorix MCP 条目(未装/未配/非法 JSON=null)。在位判定与漂移判定共用这一次读取;
+ *  Qoder 只看国内版 ~/.qoder-cn(2026-12-04 裁定,国际版目录不参与判定)。 */
+function readHostMcpEntries({ home, appData }) {
+  const read = (file, pick) => {
+    try { const cfg = JSON.parse(fs.readFileSync(file, 'utf8')); return pick(cfg) || null; } catch { return null; }
+  };
+  return {
+    zcode: read(path.join(home, '.zcode', 'cli', 'config.json'), (c) => c?.mcp?.servers?.memorix),
+    qoder: read(path.join(home, QODER_USER_DIR, 'settings.json'), (c) => c?.mcpServers?.memorix),
+    cursor: read(path.join(home, '.cursor', 'mcp.json'), (c) => c?.mcpServers?.memorix),
+    trae: read(path.join(appData, 'Trae CN', 'User', 'mcp.json'), (c) => c?.mcpServers?.memorix),
+  };
+}
+
 /** per-host MCP 在位判定(阶段C 面板「工具接入状态」用):各宿主独立判,供 per-tool 记忆灯。 */
 export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming') } = {}) {
-  const out = { zcode: false, qoder: false, cursor: false, trae: false };
-  try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, '.zcode', 'cli', 'config.json'), 'utf8'));
-    out.zcode = !!cfg?.mcp?.servers?.memorix;
-  } catch { /* 宿主未装/非法 JSON */ }
-  // 2026-12-04 用户裁定:只看国内版 ~/.qoder-cn(国际版目录不参与判定)
-  try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, QODER_USER_DIR, 'settings.json'), 'utf8'));
-    out.qoder = !!cfg?.mcpServers?.memorix;
-  } catch { /* 同上 */ }
-  try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8'));
-    out.cursor = !!cfg?.mcpServers?.memorix;
-  } catch { /* 未配/非法 JSON */ }
-  try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(appData, 'Trae CN', 'User', 'mcp.json'), 'utf8'));
-    out.trae = !!cfg?.mcpServers?.memorix;
-  } catch { /* 未配/非法 JSON */ }
-  return out;
+  const e = readHostMcpEntries({ home, appData });
+  return { zcode: !!e.zcode, qoder: !!e.qoder, cursor: !!e.cursor, trae: !!e.trae };
+}
+
+/** per-host MCP 入口漂移(2026-12-05 用户裁定 B 方案):条目在位、但 JS 入口与「修复」将写入的入口不同
+ *  (升级装新版 / CLI↔客户端切换后,旧条目仍指另一布局副本)。面板「记忆MCP」子灯据此出黄,点「修复」收敛。
+ *  期望入口必须取**写入侧同一解析器** init.resolveMemorixCliForInit——本文件自用的 resolveMemorixCli
+ *  在开发布局优先 staged,与 init(local 优先)不同步,拿它比会出现「点修复也灭不掉」的假黄。
+ *  漂移判定单源=init.memorixMcpEntryStale(恒重接口径)。解析不出 CLI / 条目无 .js 入口(用户自装形态)
+ *  ⇒ 不判漂移(fail-open)。resolved 可注入供单测;纯读,不写宿主配置(tray 修复仍走 init.mjs CLI)。 */
+export function memorixMcpStalePerHost({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming'), moduleDir = here, resolved = null } = {}) {
+  const entries = readHostMcpEntries({ home, appData });
+  const cur = resolved || resolveMemorixCliForInit({ moduleDir });
+  const stale = (entry) => !!(entry && cur && memorixMcpEntryStale(entry, cur));
+  return { zcode: stale(entries.zcode), qoder: stale(entries.qoder), cursor: stale(entries.cursor), trae: stale(entries.trae) };
 }
 
 /** per-host 动态路由 auto 灯(2026-11-28 用户裁定口径重定):
@@ -346,9 +383,19 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probe
  *  project 解析(20261127 修:托盘 cwd 固定在安装目录,非 git 目录 → Memorix 判 no-project,
  *  数据后端灯误红、记忆量恒 0):--project 显式 > env CODE_INDEX_MEMORIX_PROJECT > 配置 roots 首个
  *  在盘目录 > cwd。roots 均不在盘/未配置时回落 cwd(保持旧行为,灯由 no-project 黄灯口径兜底)。 */
-export function resolveMemorixProject({ project = null, moduleDir = here } = {}) {
+export function resolveMemorixProject({ project = null, moduleDir = here, home = os.homedir() } = {}) {
   if (project) return project;
   if (process.env.CODE_INDEX_MEMORIX_PROJECT) return process.env.CODE_INDEX_MEMORIX_PROJECT;
+  // 2026-12-05 修「面板记忆 1/1、代码图谱 0」:多仓 roots 下「配置 roots 首个 git 目录」只是
+  // roots 字典序,不是用户正在工作的项目——实弹:客户端配置 roots[0]=foodfocus,面板统计的是
+  // foodfocus 的记忆(1/1),而当前工作项目 TokenSaver 实有 5308/1367。memorix 自维护
+  // ~/.memorix/last-project-root(每次会话更新),在 env 之后、roots 之前插它作锚:
+  // 文件存在且指向的目录在盘上即用;锚缺失/目录已删走原退化链(roots 首个 git > cwd)。
+  try {
+    const anchor = path.join(home, '.memorix', 'last-project-root');
+    const p = fs.readFileSync(anchor, 'utf8').trim();
+    if (p && fs.existsSync(p)) return p;
+  } catch { /* 锚缺失/读不了 → 走原链 */ }
   try {
     for (const r of memorixConfigRoots(moduleDir)) {
       try { if (fs.existsSync(r) && isGitRoot(r)) return r; } catch { /* 下一候选 */ }
@@ -371,6 +418,108 @@ function isGitRoot(dir) {
   try { return fs.existsSync(path.join(dir, '.git')); } catch { return false; }
 }
 
+/** 每项目记忆统计(2026-12-05 用户需求:面板记忆卡右侧滚动区按 roots 项目目录列活跃记忆)。
+ *  数据源=全局库 observations.projectId(Memorix 全项目共用一个库,项目归属是它自己的 slug,
+ *  如 dionfang/TokenSaver);映射:slug 末段 ≡ roots 目录 basename(大小写不敏感,实弹 foodfocus≡foodFocus),
+ *  匹配不上的 slug(含无项目主体记忆)归「其他」桶。readOnly 直读、fail-open:读不出返回 null(面板隐藏该区)。 */
+export async function memorixPerProjectStats({ home = os.homedir(), roots = [] } = {}) {
+  let rows;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(home, '.memorix', 'data', 'memorix.db'), { readOnly: true });
+    try {
+      rows = db.prepare("SELECT projectId, COUNT(*) AS total, SUM(status = 'active') AS active FROM observations GROUP BY projectId").all();
+    } finally { try { db.close(); } catch { /* 已关 */ } }
+  } catch { return null; }
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const byBase = new Map();
+  for (const r of roots) {
+    try { const b = path.basename(String(r)).toLowerCase(); if (b && !byBase.has(b)) byBase.set(b, path.basename(String(r))); } catch { /* 坏路径跳过 */ }
+  }
+  const proj = new Map(); // roots basename(原大小写) -> {active,total}
+  const other = { active: 0, total: 0 };
+  for (const r of rows) {
+    const last = String(r.projectId || '').split('/').pop().toLowerCase();
+    const name = byBase.get(last) || null;
+    const bucket = name ? (proj.get(name) || proj.set(name, { active: 0, total: 0 }).get(name)) : other;
+    bucket.total += Number(r.total) || 0;
+    bucket.active += Number(r.active) || 0;
+  }
+  const projects = [...proj.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.total - a.total);
+  return { projects, other };
+}
+
+/** [memory.llm] 明文读取(仅进程内探活用,2026-12-05):与 memorixMemoryLlmConfig 同解析,
+ *  但 apiKey 回明文串——探活请求必须带真 key(假 key 恒 401 假黄)。**禁止进 stdout 快照**:
+ *  collectMemorixStatus 对外仍只暴露 memorixMemoryLlmConfig 的布尔位。 */
+export function memorixMemoryLlmRaw({ home = os.homedir() } = {}) {
+  try {
+    const text = fs.readFileSync(path.join(home, '.memorix', 'config.toml'), 'utf8');
+    const lines = text.split('\n');
+    const s = lines.findIndex((l) => l.trim() === '[memory.llm]');
+    if (s < 0) return null;
+    const out = { provider: null, model: null, baseUrl: null, apiKey: null };
+    for (let i = s + 1; i < lines.length; i++) {
+      if (/^\s*\[/.test(lines[i])) break;
+      const m = /^\s*(provider|model|base_url|api_key)\s*=\s*"([^"]*)"/.exec(lines[i]);
+      if (!m) continue;
+      if (m[1] === 'provider') out.provider = m[2];
+      if (m[1] === 'model') out.model = m[2];
+      if (m[1] === 'base_url') out.baseUrl = m[2];
+      if (m[1] === 'api_key') out.apiKey = m[2];
+    }
+    return out.provider || out.model || out.baseUrl ? out : null;
+  } catch { return null; }
+}
+
+/** 蒸馏 LLM 端点探活(2026-12-05 假绿修复):配置齐全 ≠ 端点可用。
+ *  实弹:千帆端点月配额耗尽(429 credit_quota_exceeded),formation 管道零运行、蒸馏从未成功,
+ *  灯却按「四项配置齐全」恒绿——用户看到「未配置」与绿灯并存的矛盾。现补第二判据:
+ *  发 max_tokens=1 最小请求:2xx=通;401/403=鉴权坏;402/429 或配额类文本=配额墙;连不上/超时=不可达。
+ *  后三者 up=false(灯黄),2xx/400/404(端点在、只是请求形态不对)up=true。
+ *  30 分钟 TTL 缓存(与 doctor 缓存同思路;「立即同步」清缓存强制重探)。fail-open:探测自身抛错按 null(不降级灯)。 */
+export const DISTILL_PROBE_CACHE_TTL_MS = 30 * 60 * 1000;
+const QUOTA_RE = /quota|credit|balance|billing|429|402/i;
+export async function probeDistillEndpoint(memoryLlm, { cachePath = null, timeoutMs = 15_000, fetchFn = null, now = Date.now() } = {}) {
+  const provider = String(memoryLlm?.provider || '').trim().toLowerCase();
+  const configured = (provider === 'openai' || provider === 'anthropic' || provider === 'response')
+    && !!String(memoryLlm?.model || '').trim() && !!String(memoryLlm?.baseUrl || '').trim();
+  if (!configured) return null; // 配置不齐=灯本灰,不浪费请求
+  if (cachePath) {
+    try {
+      const j = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (j && Number.isFinite(j.at) && now - j.at < DISTILL_PROBE_CACHE_TTL_MS && j.probe) return j.probe;
+    } catch { /* 无缓存/坏缓存 → 真探 */ }
+  }
+  // 路径按协议拼:openai=/chat/completions,anthropic/response=/v1/messages;
+  // baseUrl 已带 /v1 时只补尾段,防双重 /v1(openai 风格 base 常以 /v1 结尾)
+  const base = String(memoryLlm.baseUrl).replace(/\/+$/, '');
+  const tail = provider === 'openai' ? 'chat/completions' : 'messages';
+  const url = /\/v1$/.test(base) ? `${base}/${tail}` : `${base}/v1/${tail}`;
+  const doFetch = fetchFn || globalThis.fetch;
+  let probe;
+  try {
+    const res = await doFetch(url, {
+      method: 'POST',
+      // 真 key 进程内直读(memorixMemoryLlmRaw):假 key 恒 401 会把可用端点判成假黄
+      headers: { 'content-type': 'application/json', 'x-api-key': String(memoryLlm.apiKey || ''), 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: memoryLlm.model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text().catch(() => '');
+    const quota = res.status === 402 || res.status === 429 || QUOTA_RE.test(text.slice(0, 400));
+    probe = quota
+      ? { up: false, reason: 'quota', status: res.status }
+      : { up: !(res.status === 401 || res.status === 403 || res.status >= 500), reason: res.status === 401 || res.status === 403 ? 'auth' : (res.status >= 500 ? 'server' : null), status: res.status };
+  } catch {
+    probe = { up: false, reason: 'unreachable', status: null };
+  }
+  if (cachePath) {
+    try { fs.mkdirSync(path.dirname(cachePath), { recursive: true }); fs.writeFileSync(cachePath, JSON.stringify({ at: now, probe })); } catch { /* 缓存失败不影响主流程 */ }
+  }
+  return probe;
+}
+
 /** 全局记忆库真实探测(2026-12-03 用户裁定:存储灯按「沉淀通道活着」判,不强制 git 仓):
  *  ~/.memorix/data/memorix.db 在盘且非空(>0 字节)⇒ true;不在/空 ⇒ false。
  *  Memoriix 全项目共用这一个库,doctor 的 no-project/backend=unknown 只代表「项目归属绑不定」,
@@ -390,25 +539,88 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   const mcpRegistered = memorixMcpRegistered({ home });
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
   const mcpPerHost = memorixMcpPerHost({ home });
+  // 入口漂移(2026-12-05 B 方案):期望入口与「修复」写入侧同解析器 ⇒ 灯黄 ⇔ 点修复会改写条目
+  const stalePerHost = memorixMcpStalePerHost({ home });
   const autoPerHost = autoRoutePerHost({ dataDir });
   // [memory.llm] 蒸馏 LLM 配置回显(2026-11-30 起单源;托盘面板回显用,平铺只读无 key)
   const memoryLlm = memorixMemoryLlmConfig({ home });
+  // 蒸馏端点探活(2026-12-05 假绿修复):配置齐才探,30min 缓存;结果只进快照 distillProbe 位。
+  // 入参用明文版(探活必须带真 key);快照对外仍只暴露布尔位 memoryLlm
+  const distillProbe = await probeDistillEndpoint(memorixMemoryLlmRaw({ home }), {
+    cachePath: dataDir ? path.join(dataDir, 'memorix-distill-probe-cache.json') : null,
+  });
+  // 每项目记忆统计(2026-12-05 用户需求:记忆卡右侧滚动区);roots 取配置表,读库失败 null
+  let perProject = null;
+  try { perProject = await memorixPerProjectStats({ home, roots: memorixConfigRoots(here) }); } catch { perProject = null; }
   // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
   const endpointUp = await probeMemorixEndpoint({ home });
   const storeReady = probeMemorixStore({ home });
-  const extra = { mcpPerHost, autoPerHost, ...(memoryLlm ? { memoryLlm } : {}) };
+  const extra = { mcpPerHost, autoPerHost, stalePerHost, ...(memoryLlm ? { memoryLlm } : {}), ...(distillProbe ? { distillProbe } : {}), ...(perProject ? { perProject } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
-  const run = (sub) => {
+  // 2026-12-05 锁竞争治理(实弹:maintenance 任务因 database is locked 8/8 耗尽):
+  // ①status/doctor 并行 spawn——两个独立子进程同时起,墙钟 ≈ max(2.1s,3.2s)≈3.2s,原串行 ≈5.3s;
+  // ②doctor 结果 TTL 缓存——doctor 字段(backend/issues/conflicts)变化慢,10 分钟内复用上次结果,
+  //   每分钟轮询的 memorix CLI 占用从「2 次串行≈5.3s」降到「1 次 status≈2.1s + 每 10 分钟一次 doctor」。
+  const DOCTOR_CACHE_TTL_MS = 10 * 60 * 1000;
+  const doctorCachePath = dataDir ? path.join(dataDir, 'memorix-doctor-cache.json') : null;
+  const readDoctorCache = () => {
     try {
-      // 跳过 memorix CLI 自重启 wrapper(与 memorix-hook.mjs 同源):托盘每分钟轮询这两个 spawn,
-      // 实测 status 3992→2105ms、doctor 5238→3237ms,少一半的后台 CPU 占用
-      const r = spawnSync(cli.command, [...cli.args, sub, '--json', '--cwd', proj], { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, cwd: proj, env: { ...process.env, __MEMORIX_HEAP: '1' } });
-      return extractMemorixJson(r.stdout); // 只取 stdout;日志在 stderr,extractMemorixJson 防御兜底
-    } catch { return null; }
+      const j = JSON.parse(fs.readFileSync(doctorCachePath, 'utf8'));
+      return j && typeof j === 'object' && Number.isFinite(j.at) && (Date.now() - j.at < DOCTOR_CACHE_TTL_MS) && j.doctor ? j.doctor : null;
+      } catch { return null; }
   };
-  const status = run('status');
-  const doctor = run('doctor');
+  const writeDoctorCache = (doc) => {
+    if (!doctorCachePath) return;
+    try { fs.mkdirSync(path.dirname(doctorCachePath), { recursive: true }); fs.writeFileSync(doctorCachePath, JSON.stringify({ at: Date.now(), doctor: doc })); } catch { /* 缓存失败不影响主流程 */ }
+  };
+  const cachedDoctor = readDoctorCache();
+  const [status, doctor] = await Promise.all([
+    runAsync(cli, 'status', proj, timeoutMs),
+    cachedDoctor ? Promise.resolve(cachedDoctor) : runAsync(cli, 'doctor', proj, timeoutMs).then((d) => { if (d) writeDoctorCache(d); return d; }),
+  ]);
   return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady }), ...extra };
+}
+
+/** run 的异步版(2026-12-05 并行化):spawn 事件模型与 spawnSync 相同,Promise 包装供 Promise.all。 */
+function runAsync(cli, sub, proj, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(cli.command, [...cli.args, sub, '--json', '--cwd', proj], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: timeoutMs, cwd: proj, env: { ...process.env, __MEMORIX_HEAP: '1' } });
+      let out = '';
+      child.stdout.on('data', (c) => { out += c; });
+      child.on('error', () => resolve(null));
+      child.on('close', (code) => resolve(code === 0 ? extractMemorixJson(out) : null));
+    } catch { resolve(null); }
+  });
+}
+
+/** 「立即同步」维护通道(2026-12-05 用户需求:对 memorix 状态做维护)。三步:
+ *  ①清 doctor/蒸馏探活 TTL 缓存——下一次轮询立即重采(否则维护效果最长 10/30min 才上灯);
+ *  ②memorix background restart——维护 worker 跑在 serve 控制面里,实弹 201 条 database-is-locked
+ *    失败把 worker 打疲,重启即重建 worker 队列;无守护(未受管/健康探测失败)时跳过不报错;
+ *  ③codegraph refresh 排队(当前 project)——图谱刷新任务显式补一发。
+ *  只读探测+受管重启,不碰用户数据;exit 恒 0,结果走 stdout JSON。 */
+export async function runMemorixMaintenance({ home = os.homedir(), dataDir = null, project = null, resourcesPath = null, spawnFn = null } = {}) {
+  const steps = [];
+  for (const f of ['memorix-doctor-cache.json', 'memorix-distill-probe-cache.json']) {
+    if (!dataDir) continue;
+    try { fs.rmSync(path.join(dataDir, f), { force: true }); steps.push({ step: `cache:${f}`, ok: true }); } catch (e) { steps.push({ step: `cache:${f}`, ok: false, error: e.message }); }
+  }
+  const cli = resolveMemorixCli({ resourcesPath, home });
+  // 异步 spawn(托盘 IPC 里跑,spawnSync 会冻 Electron 主进程);spawnFn 注入供单测
+  const runStep = (name, args, opts, timeoutMs) => new Promise((resolve) => {
+    if (spawnFn) { try { resolve({ step: name, ...spawnFn(args, opts) }); } catch (e) { resolve({ step: name, ok: false, error: e.message }); } return; }
+    try {
+      const child = spawn(cli.command, [...cli.args, ...args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: timeoutMs, ...opts });
+      child.on('error', () => resolve({ step: name, ok: false, error: 'spawn failed' }));
+      child.on('close', (code) => resolve({ step: name, ok: code === 0, detail: `rc=${code}` }));
+    } catch (e) { resolve({ step: name, ok: false, error: e.message }); }
+  });
+  if (cli) steps.push(await runStep('background-restart', ['background', 'restart'], {}, 90_000));
+  else steps.push({ step: 'background-restart', ok: false, detail: 'memorix cli not found' });
+  const proj = resolveMemorixProject({ project, home });
+  if (cli) steps.push(await runStep('codegraph-refresh', ['codegraph', 'refresh', '--cwd', proj], { cwd: proj }, 60_000));
+  return { ok: steps.every((s) => s.ok), steps };
 }
 
 // ---------- CLI 入口 ----------
@@ -416,7 +628,21 @@ const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.reso
 if (directRun) {
   const argv = process.argv.slice(2);
   const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
-  const out = await collectMemorixStatus({ home: opt('--home', os.homedir()), project: opt('--project', null), resourcesPath: opt('--resources', null) });
+  // 快通道(2026-12-06 修「配置页打开未加载已配置参数」):只读 [memory.llm] 段,不 spawn memorix CLI、
+  // 不探端点。此前配置页回显走全量采集(spawn status/doctor 两路 CLI + 嵌入探活),实弹 5.3~7s 才回显,
+  // 期间页面是空表单;memorix CLI 慢/卡时 30s 超时后被页面静默吞错 ⇒ 用户看到的就是「没加载」。
+  // 输出恒 { memoryLlm }(无段=null),单源仍是 memorixMemoryLlmConfig(api_key 只回布尔)。
+  if (argv.includes('--memory-llm-only')) {
+    process.stdout.write(JSON.stringify({ memoryLlm: memorixMemoryLlmConfig({ home: opt('--home', os.homedir()) }) }) + '\n');
+    process.exit(0);
+  }
+  const dataDir = opt('--data-dir', null) || process.env.CODE_INDEX_DATA_DIR || null;
+  if (argv.includes('--maintain')) {
+    const out = await runMemorixMaintenance({ home: opt('--home', os.homedir()), dataDir, project: opt('--project', null), resourcesPath: opt('--resources', null) });
+    process.stdout.write(JSON.stringify(out) + '\n');
+    process.exit(0);
+  }
+  const out = await collectMemorixStatus({ home: opt('--home', os.homedir()), project: opt('--project', null), resourcesPath: opt('--resources', null), dataDir });
   process.stdout.write(JSON.stringify(out) + '\n');
   process.exit(0); // 恒 0(只读,托盘解析 stdout)
 }
