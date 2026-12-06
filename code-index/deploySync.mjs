@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findGitRoot, DATA_DIR } from './config.mjs';
+import { findGitRoot, DATA_DIR, PACKED_INSTALL } from './config.mjs';
 import { disciplineBlock, DIET_MARK, dietBlock, USER_FORWARDER_FILES, traeHookPlan, rewriteTraeUserHooks, ensureTraeMemorixMcp, resolveMemorixCliForInit, memorixMcpServerEntry, isCodeIndexHookRef } from './init.mjs';
 import { CURSOR_FORWARDERS, QODER_FORWARDERS } from './uninit.mjs';
 
@@ -50,11 +50,11 @@ export function diffSection(name, expected, actual) {
   return issues;
 }
 
-/** 校验一段 AGENTS.md 全文;返回 { ok, issues }。 */
-export function checkAgents(content, { rel = 'code-index', dataRel = 'data', packed = false } = {}) {
+/** 校验一段 AGENTS.md 全文;返回 { ok, issues }。toolDir 供安装态复核(绝对路径模板)注入。 */
+export function checkAgents(content, { rel = 'code-index', dataRel = 'data', packed = false, toolDir = null } = {}) {
   const issues = [];
   const text = stringify(content);
-  const discExpected = disciplineBlock({ rel, dataRel, packed });
+  const discExpected = disciplineBlock({ rel, dataRel, packed, toolDir });
   const dietExpected = dietBlock(path.join(here));
   const discActual = text.match(DISC_RE)?.[0];
   const dietActual = text.match(DIET_RE)?.[0];
@@ -232,7 +232,7 @@ if (!fs.existsSync(agentsPath)) {
   console.error(`[err] 找不到 ${agentsPath}`);
   process.exit(1);
 }
-const result = checkAgents(fs.readFileSync(agentsPath, 'utf8'), { rel, dataRel });
+const result = checkAgents(fs.readFileSync(agentsPath, 'utf8'), { rel, dataRel, packed: PACKED_INSTALL, toolDir: here });
 result.issues.push(...checkForwarderSync({ initSource: fs.readFileSync(path.join(here, 'init.mjs'), 'utf8') }));
 result.issues.push(...checkTraeConfig({}));
 result.ok = result.issues.length === 0;

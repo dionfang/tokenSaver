@@ -314,6 +314,16 @@ export function migrateKnownAnnotations(cfgOld, annFile = KNOWN_ANNOTATIONS_PATH
   return { migrated: added, removedKey: true, total: Object.keys(cur).length };
 }
 
+/** skipDirs 迁移(2026-12-06 用户裁定「客户端布局不跳 code-index 收进默认表」):剥掉存量配置里按名
+ *  'code-index' 的跳过项。理由:客户端布局工具在 Program Files(非 git 仓),build 的 hub 豁免失效,
+ *  按名跳会误伤用户开发仓里的工具源码(实证:84 条注解死链);工具自身排除由 build.mjs 路径判定兜底
+ *  (非 hub 时 isModuleDir 按真实路径排除)。只剥这一项,其余用户自定义项不动;幂等,无则零动作。 */
+export function migrateSkipDirsCodeIndex(cfgOld) {
+  if (!cfgOld || !Array.isArray(cfgOld.skipDirs) || !cfgOld.skipDirs.includes('code-index')) return { removed: false };
+  cfgOld.skipDirs = cfgOld.skipDirs.filter((d) => d !== 'code-index');
+  return { removed: true };
+}
+
 /** 播种默认路由价格表(P2,2026-11-24):data/routing/model-prices.json 是 gitignored 本地资产、不随包,
  *  全新安装(尤其复制部署不带 data/)缺它 → loadModelPrices 返回 null → auto 综合费率行与 rowCost/blendedRate
  *  成本统计静默缺失(路由定档本身不受影响)。仅在缺失时写一份默认 tiers 代表价(R3=1x 基准),
@@ -635,6 +645,7 @@ export function killStaleMemorixServe({
 import { patchMemorixCursorContinuation } from './memorixCursorPatch.mjs';
 import { patchMemorixAnthropicUrl } from './memorixAnthropicUrlPatch.mjs';
 import { patchMemorixResponseProtocol } from './memorixResponseProtocolPatch.mjs';
+import { patchMemorixEmbedTimeout } from './memorixEmbedTimeoutPatch.mjs';
 import { CURSOR_MEMORIX_EVENTS, cursorMemorixTimeoutSec } from './memorix-cursor-hook.mjs';
 export const MEMORIX_PINNED_VERSION = '1.10.4';
 export function memorixVendorDir(moduleDir = here) { return path.join(moduleDir, 'vendor', 'memorix'); }
@@ -655,6 +666,9 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
     const resp = patchMemorixResponseProtocol(entry);
     if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
     else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
+    const emb = patchMemorixEmbedTimeout(entry);
+    if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
+    else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
     onInfo('  [ok] memorix 已本地安装(校验过)');
     return { installed: true, already: true, entry };
   }
@@ -675,6 +689,9 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
     const resp = patchMemorixResponseProtocol(entry);
     if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
     else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
+    const emb = patchMemorixEmbedTimeout(entry);
+    if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
+    else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
     onInfo(`  [ok] memorix 已本地安装 v${MEMORIX_PINNED_VERSION}(vendor 隔离区,--omit=optional 裁剪,不占全局 npm)`);
     return { installed: true, entry };
   }
@@ -716,7 +733,8 @@ export function extractMemorixJson(stdout) {
 
 /** 注册 Memorix MCP 到 ZCode(B2,2026-11-25):写 ~/.zcode/cli/config.json 的 mcp.servers.memorix
  *  (照 OpenViking 范式 {command,args,env})。command=node 运行时,args=[memorix CLI, serve, --mode, micro]。
- *  已存在则不覆盖(用户改过则动);memorix 未安装/CLI 探不到则跳过(fail-open)。返回 {registered, note}。 */
+ *  同入口幂等不重写;入口漂移(含跨布局)恒刷新(2026-12-05 裁定,见 memorixMcpEntryStale);
+ *  memorix 未安装/CLI 探不到则跳过(fail-open)。返回 {registered, note}。 */
 export function ensureMemorixMcp({ home = os.homedir(), cli = null } = {}) {
   const file = path.join(home, '.zcode', 'cli', 'config.json');
   let cfg;
@@ -766,15 +784,20 @@ export function resolveMemorixCliForInit({ moduleDir = here } = {}) {
   return { command: 'memorix', args: [], source: 'path-shim' };
 }
 
-/** MCP 条目入口漂移判定(2026-11-25 本地化迁移):已注册条目的 JS 入口(args 首个 .js)与当前解析不一致
- *  且旧入口文件已不在(全局卸载/换布局)→ 须刷新;旧入口仍在(用户自装/自定义)→ 不动(N11)。
- *  返回 true=应刷新。纯函数供单测。 */
+/** MCP 条目入口漂移判定(2026-11-25 本地化迁移;2026-12-05 用户裁定改恒重接):已注册条目的 JS 入口
+ *  (args 首个 .js)与当前解析不一致 → 一律须刷新,**不再因旧入口文件仍在盘上就保留**(旧 N11 作废)。
+ *  为什么改:CLI 模式与客户端安装态是两套布局(开发仓 vendor vs 安装目录随包 memorix),切换后旧入口
+ *  往往仍活(开发仓没删)——N11 把「旧入口活着」当用户自装证据不覆盖,于是四端 MCP 条目长期指向
+ *  另一布局的副本,「旧入口与新入口混用不被感知」(2026-12-04 客户端切换实弹:条目恒指开发仓)。
+ *  我们写的条目形态本就唯一(command=node 绝对路径 + args 首项 memorix CLI js + serve --mode micro),
+ *  用户自装 memorix 不会长成这样;真自装形态(裸命令/不同 args)解析不出 .js 入口,仍走 false 不碰。
+ *  返回 true=应刷新。纯函数供单测;existsSync 形参保留(测试注入用,语义已不参与判定)。 */
 export function memorixMcpEntryStale(entry, resolved, existsSync = fs.existsSync) {
   if (!entry || !resolved) return false;
   const oldJs = Array.isArray(entry.args) ? entry.args.find((a) => typeof a === 'string' && /\.js$/i.test(a)) : null;
   const newJs = resolved.args.find((a) => typeof a === 'string' && /\.js$/i.test(a));
   if (!oldJs || !newJs) return false;
-  return path.resolve(oldJs) !== path.resolve(newJs) && !existsSync(oldJs);
+  return path.resolve(oldJs) !== path.resolve(newJs);
 }
 
 /** 三宿主共用的 Memorix MCP stdio 条目。command/args 前缀由 CLI 解析决定,这里只追加 serve。 */
@@ -802,7 +825,8 @@ export function removeMemorixMcp({ home = os.homedir() } = {}) {
  *  真源是 settings.json 顶层 mcpServers(官方 settings-reference 缺省 {};connectors 也写这个键)。
  *  宿主从未加过自定义 MCP 时该键不存在,首次注册补建;mcp-router.json 是运行时路由状态,不写。
  *  其余键与既有他牌 MCP 条目原样保留。settings.json 是宿主活跃文件,
- *  照 virtualProvider 惯例写前备份 .bak-tokensaver + 原子写。已存在不覆盖;宿主未装/CLI 探不到跳过(fail-open)。 */
+ *  照 virtualProvider 惯例写前备份 .bak-tokensaver + 原子写。同入口幂等、入口漂移恒刷新
+ *  (2026-12-05 裁定);宿主未装/CLI 探不到跳过(fail-open)。 */
 export function ensureQoderMemorixMcp({ home = os.homedir(), cli = null } = {}) {
   const file = path.join(qoderUserDir(home), 'settings.json');
   let raw;
@@ -896,7 +920,7 @@ export function removeTraeMemorixMcp({ home = os.homedir(), appData = path.join(
  *  (标准形态 {mcpServers:{<name>:{command,args,env}}},与 ZCode 的 mcp.servers 不同)。
  *  宿主装了但从没配过 MCP 时文件不存在——~/.cursor 目录在则新建;目录都不在则当宿主未装跳过。
  *  已有文件:他牌条目与其余顶层键保留,写前备份 .bak-tokensaver + 原子写;非法 JSON 不动。
- *  已存在不覆盖;CLI 探不到跳过(fail-open)。 */
+ *  同入口幂等、入口漂移恒刷新(2026-12-05 裁定);CLI 探不到跳过(fail-open)。 */
 export function ensureCursorMemorixMcp({ home = os.homedir(), cli = null } = {}) {
   const dir = path.join(home, '.cursor');
   if (!fs.existsSync(dir)) return { registered: false, note: '无 ~/.cursor(宿主未装)' };
@@ -1293,6 +1317,13 @@ if (configExisted) {
     dirty = true;
     ok(`knownAnnotations 已迁出 config → data/known-annotations.json(并入 ${annMig.migrated} 条,库内共 ${annMig.total ?? 0} 条)`);
   }
+  // skipDirs 迁移(2026-12-06 用户裁定「客户端布局不跳 code-index 收进默认表」):存量配置剥按名
+  // 'code-index' 跳过项(幂等;理由见 migrateSkipDirsCodeIndex 注释)。只剥这一项,其余自定义项不动。
+  const skipMig = migrateSkipDirsCodeIndex(cfgOld);
+  if (skipMig.removed) {
+    dirty = true;
+    ok('skipDirs 已剥除按名 "code-index" 跳过项(2026-12-06 裁定;工具自身由 build 路径判定排除,开发仓源码不再被误伤)');
+  }
   if (setRootsArg != null) {
     // 替换语义(2026-11-16 用户需求:向导二次运行换目录/移除目录):最终 roots = 本次集合
     const next = takeExistingRoots(setRootsArg);
@@ -1442,7 +1473,11 @@ if (configExisted) {
     ok('未传 --roots:roots 置空完成安装(钩子与配置已就位);请在 data/code-index.config.json 的 roots 填入项目目录后重跑 node init.mjs(见下方提示框)');
   }
   const desc = '项目配置。数据在 TokenSaver 自己的 data/。改 roots 后重新 node init.mjs(不必带参)即纳入新目录并挂钩子。未写的键用 config.mjs 默认值。模型名、ollamaBase、gpu、OLLAMA_KEEP_ALIVE、OLLAMA_NUM_CTX 只写 config.mjs。roots: 本文件为清单;init --roots 并入;CODE_INDEX_ROOTS 运行时可临时盖掉。modelIn: --model-in > 本文件 > local。autoProtocol(2026-11-29): auto 档入站协议 anthropic|openai|openai-responses,--auto-protocol 显式传值才改;播种虚拟条目读 本键>默认 anthropic;日常切换也可用状态面板「参数配置」菜单。skipDirs 整表替换。v2Dir: ZCode 数据存储路径迁移后填实际路径(带/不带 .zcode/v2 均可,空=默认 ~/.zcode/v2)。staleNonGitMs: 非git root 的重建回退时钟(毫秒,默认 86400000=24h;git root 走 HEAD 指纹,不受此值影响)。knownAnnotations 已拆出本文件(2026-11-07):独立存 data/known-annotations.json,首装为空;init --roots 使 roots 变化时整表重置,未变则原样保留,由深挖后手工追加。';
-  const skipDirs = [...new Set([...DEFAULT_CONFIG.skipDirs, path.basename(here), 'code-index', '.cursor', '.zcode', '.qoder'])];
+  // 2026-12-06 用户裁定:默认表不再按名跳 'code-index'——客户端布局下工具在 Program Files(非 git 仓),
+  // build 的 hub 豁免失效,按名跳会误伤用户开发仓里的工具源码(实证:84 条注解死链+检索命中不了核心)。
+  // 工具自身的排除改由 build.mjs 的路径判定兜底(非 hub 时 isModuleDir 按真实路径排除,不按名字误伤);
+  // path.basename(here) 保留(复制部署形态目录名可能不叫 code-index)。
+  const skipDirs = [...new Set([...DEFAULT_CONFIG.skipDirs, path.basename(here), '.cursor', '.zcode', '.qoder'])];
   fs.writeFileSync(configPath, JSON.stringify({
     $说明: desc,
     // v2Dir/staleNonGitMs 落盘(2026-11-08):结果框指引与实物对齐——用户直接改值即可,不必自建键
@@ -1463,7 +1498,7 @@ if (configExisted) {
     fs.mkdirSync(path.dirname(KNOWN_ANNOTATIONS_PATH), { recursive: true });
     fs.writeFileSync(KNOWN_ANNOTATIONS_PATH, '{}\n');
   }
-  ok(`已生成,roots = ${JSON.stringify(roots)},嵌入路径 = ${chosenBackend};skipDirs 含内置默认 + "code-index"(hub 模式下由 build 放行工具目录)`);
+  ok(`已生成,roots = ${JSON.stringify(roots)},嵌入路径 = ${chosenBackend};skipDirs 含内置默认(2026-12-06 起不按名跳 code-index,工具自身由 build 路径判定排除)`);
 }
 if (!configExisted || modelInArg) {
   if (chosenBackend === 'local') {
@@ -1617,7 +1652,10 @@ function ensureGitignore(root, entries) {
 
 /** 只认本模块的脚本。项目里别的 auto.mjs / warm.mjs 不碰。目录名不限(复制部署常用 code-index)。 */
 export function isCodeIndexHookRef(value) {
-  const s = String(value || '').replace(/\\/g, '/');
+  // TRAE 存「整条命令串」(node "路径" 参数),脚本名后带收尾引号与参数——旧正则要求 .mjs 在串尾
+  // 全漏判 ⇒ rewrite 不把安装态条目当自己人,残留与本仓条目并存(deploySync 红,2026-12-05 实弹)。
+  // 归一:去引号 + 剥 node/bun/deno 启动器前缀,只留脚本路径+参数,与既有各形态同口径。
+  const s = String(value || '').replace(/\\/g, '/').replace(/["']/g, '').replace(/^(?:node|bun|deno)\s+(?=\S)/, '');
   // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
   if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact|probe-compact)\.mjs(?:\s+.*)?$/.test(s)) return true; // probe-compact=已下线 TEMP 探针(20261130),仍匹配以便 rewrite/uninit 摘掉旧部署条目
   // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
@@ -2279,22 +2317,30 @@ export function rewriteTraeUserHooks({ home = os.homedir() } = {}) {
 }
 
 /** AGENTS.md 检索纪律条目(纪律段的事实来源;init 与 deploySync 共用)。
- *  rel=本模块相对目标仓的路径;dataRel=data 相对路径;packed=npx 安装模式。 */
-export function disciplineItems({ rel, dataRel, packed = false }) {
+ *  rel=本模块相对目标仓的路径;dataRel=data 相对路径;packed=安装形态(客户端);
+ *  toolDir=安装形态的工具目录绝对路径(缺省=本模块目录,测试可注入)。
+ *  2026-12-05 方案 A:安装态一律用 `node "<工具目录>/xxx.mjs"` 绝对路径——
+ *  本包从未提供 `bin` 入口(包名 tokensaver-deploy 且无 bin 字段),`npx tokensaver` 会去
+ *  公共 registry 拉到同名占位包后报 "could not determine executable to run",agent 只能退回
+ *  开发副本、把账记进另一份 data(线上实测省耗统计分裂)。绝对路径与钩子现有的写法一致,
+ *  零 PATH 依赖。 */
+export function disciplineItems({ rel, dataRel, packed = false, toolDir = null }) {
+  const dir = packed ? String(toolDir || here).split(path.sep).join('/') : '';
+  const packedRun = (name, args = '') => `node "${dir}/${name}"${args ? ' ' + args : ''}`;
   const searchCmd = packed
-    ? 'npx tokensaver search <中英文关键词> --k 5'
+    ? packedRun('search.mjs', '<中英文关键词> --k 5')
     : 'cd ' + rel + ' && node search.mjs <中英文关键词> --k 5';
-  const statusCmd = packed ? 'npx tokensaver status' : 'node ' + rel + '/status.mjs';
-  const autoCmd = packed ? 'npx tokensaver auto' : 'cd ' + rel + ' && node auto.mjs';
+  const statusCmd = packed ? packedRun('status.mjs') : 'node ' + rel + '/status.mjs';
+  const autoCmd = packed ? packedRun('auto.mjs') : 'cd ' + rel + ' && node auto.mjs';
   const rebuildCmd = packed
-    ? 'npx tokensaver build && npx tokensaver embed'
+    ? packedRun('build.mjs') + ' && ' + packedRun('embed.mjs')
     : 'cd ' + rel + ' && node build.mjs && node embed.mjs';
-  const embedCmd = packed ? 'npx tokensaver embed' : 'node embed.mjs';
-  const annotationCmd = packed ? 'npx tokensaver annotationCheck' : 'cd ' + rel + ' && node annotationCheck.mjs';
+  const embedCmd = packed ? packedRun('embed.mjs') : 'node embed.mjs';
+  const annotationCmd = packed ? packedRun('annotationCheck.mjs') : 'cd ' + rel + ' && node annotationCheck.mjs';
   const pathHint = packed
-    ? '命令在仓库根执行(`npx tokensaver ...`),不要 cd 进 node_modules'
+    ? '命令在任意目录可用(工具目录绝对路径 `node ...`),不要 cd 进安装目录的 node_modules;写路径用正斜杠加引号'
     : '派单/命令里的路径必须用正斜杠+引号(`cd "' + rel + '"`):git bash 下不带引号的反斜杠路径会被转义吞掉';
-  const toolLabel = packed ? 'npx tokensaver' : rel;
+  const toolLabel = packed ? `node "${dir}/search.mjs"` : rel;
   const P = (n, t) => n + '. ' + t;
   const items = [
     P(1, '**全局背景**:先读 `' + dataRel + '/CODE_MAP.md`(架构速查模板,随使用逐步充实;或自行维护项目架构说明)'),
@@ -2306,7 +2352,7 @@ export function disciplineItems({ rel, dataRel, packed = false }) {
     P(7, '**提交后保鲜**:执行 `git commit` 后,运行 `' + autoCmd + '`(HEAD 没变秒级跳过;有变更时 build 内联约 10s+嵌入转后台)——有 PostToolUse hook 的环境已自动做,重复触发零成本'),
     P(8, '索引保鲜由会话 hook 自动判定(git 仓库按 HEAD,非 git 目录 24h 回退;嵌入路径或模型变更则重嵌)。手动重建:`' + rebuildCmd + '`。向量过期或切换嵌入模型时运行 `' + embedCmd + '`(只更新当前路径 data/vectors;维度不一致或 `--force` 时该目录全量),完成后以 `' + statusCmd + '` 验证。所选嵌入路径(init --model-in ollama|local)拉起失败时检索降级 bm25;显式 `--mode bm25` 可主动选用'),
     P(9, '**文档英文**:`README.md` 与 code-index 的 `部署使用说明.txt` 在中文正文后各有一段英文译文。修改时保留英文段,并按改过的中文改对应英文。禁止删掉英文只留中文。'),
-    P(10, '**部署产物同步**:改了 `init.mjs` 的纪律段/输出纪律段/hooks、`output-diet.md` 等部署模板或 AGENTS.md 段规则后,先让测试全绿,再运行 `' + (packed ? 'npx tokensaver sync' : 'cd ' + rel + ' && node deploySync.mjs') + '` 校验一致性;不一致就重新运行 `' + (packed ? 'npx tokensaver init' : 'node init.mjs') + '` 全盘部署(幂等,会重写 hooks 与各仓 AGENTS.md),再跑门禁确认。门禁未过不得声称部署已与代码库一致。**增删/改名用户级 hooks 转发器时,必须同步 `init.mjs` 与 `uninit.mjs` 两处部署/清理逻辑**:先登记 `init.mjs` 的 `USER_FORWARDER_FILES` 单源清单(uninit 清理与 deploySync 门禁都从这里取),漏登记会被 deploySync 拦下(安装⊆登记、卸载≡登记,卸载残留/手抄漂移都算不过)'),
+    P(10, '**部署产物同步**:改了 `init.mjs` 的纪律段/输出纪律段/hooks、`output-diet.md` 等部署模板或 AGENTS.md 段规则后,先让测试全绿,再运行 `' + (packed ? packedRun('deploySync.mjs') : 'cd ' + rel + ' && node deploySync.mjs') + '` 校验一致性;不一致就重新运行 `' + (packed ? packedRun('init.mjs') : 'node init.mjs') + '` 全盘部署(幂等,会重写 hooks 与各仓 AGENTS.md),再跑门禁确认。门禁未过不得声称部署已与代码库一致。**增删/改名用户级 hooks 转发器时,必须同步 `init.mjs` 与 `uninit.mjs` 两处部署/清理逻辑**:先登记 `init.mjs` 的 `USER_FORWARDER_FILES` 单源清单(uninit 清理与 deploySync 门禁都从这里取),漏登记会被 deploySync 拦下(安装⊆登记、卸载≡登记,卸载残留/手抄漂移都算不过)'),
     P(11, '**实验数据保护**:`agent_reports/`(A/B 实验结果 ab-logs 等,2026-11-07 自 data/ab 迁入、2026-11-11 自 test/ab/result 迁入;2026-11-14 用户定:全部本地资产不入 git)等实验目录里是唯一的原始证据,删了不可再生且**无版本控制兜底**(git 里已取消追踪):禁止 `git clean -x/-X`、`rm -rf agent_reports` 这类顺手清理;要重跑实验就直接覆盖写(`prepare` 只清任务工作目录),确需清理先征得用户同意'),
     P(12, '**缺陷文档回写**:按缺陷文档(如 `agent_reports/failures.md`)修完 bug 后,必须回写该文档——逐条标注已修/未修与修复位置,并把该文档标记为「已处理」;同一份文档不得再作为待修清单二次下发,重复下发时先核对文档内的已修标记,只处理仍未修的条目'),
     P(13, '**修复复盘自更新**:按缺陷文档修完 bug 后,除回写缺陷文档(第 12 条)与归档修复日志(第 14 条)外,还须复盘本轮踩到的问题(缺陷可能已在工作区修过/断言空跑/守卫没进门禁链/文档行号漂移/范围外的坑等),把可互鉴的教训写成「触发条件→下次先做什么」追加进本仓 `bugfix-sop.md` 的「注意事项」(定位顺序:仓根目录,无则 `tools/`;只增不删,失效条目标【已废】),并在同文件「复盘流水」追加本轮小结——小结必须写「本轮用上了哪几条既有 N」,至少一条真实复用。开工前先读该文件,避免重复犯同样的错;两处均无该文件时,首次修复时按「作业规程 / 注意事项 / 复盘流水」三段骨架创建(铺在仓根目录)。`bugfix-sop.md` 是可演进的作业细则,本纪律段是它的索引与强制入口'),
@@ -2319,10 +2365,11 @@ export function disciplineItems({ rel, dataRel, packed = false }) {
 }
 
 /** AGENTS.md 检索纪律段(纯函数,供 init 与 deploySync 共用;内容即部署产物的事实来源)。 */
-export function disciplineBlock({ rel, dataRel, packed = false }) {
+export function disciplineBlock({ rel, dataRel, packed = false, toolDir = null }) {
   const MARK_V2 = '<!-- code-index:v2 -->';
-  const toolLabel = packed ? 'npx tokensaver' : rel;
-  const items = disciplineItems({ rel, dataRel, packed });
+  const dir = packed ? String(toolDir || here).split(path.sep).join('/') : '';
+  const toolLabel = packed ? `node "${dir}/search.mjs"` : rel;
+  const items = disciplineItems({ rel, dataRel, packed, toolDir });
   const snippet = `\n${MARK_V2}\n## 代码检索纪律(节约 token)\n\n本项目已部署本地语义索引(工具在 \`${toolLabel}\`,项目资产在 \`${dataRel}\`):\n\n${items.join('\n\n')}\n`;
   return snippet.trim() + '\n';
 }
