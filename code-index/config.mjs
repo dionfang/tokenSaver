@@ -159,9 +159,9 @@ export function loadKnownAnnotations(file = KNOWN_ANNOTATIONS_PATH) {
  *  三模型常驻不因空闲消失,状态句不再反复"未拉起";显存恒占 ≈4.5GB,桌面上由 Ollama 按压力自行驱逐并自愈)。
  *  取值 'Nh'/'Nm'/'Ns';'-1' 不允许(常驻侧解析仅认数字单位),要近似永久用超大时长如 '168h'(一周)。 */
 export const OLLAMA_KEEP_ALIVE = '24h';
-export const OLLAMA_NUM_CTX = 4096;
-/** ollama 批量嵌入批间节流:已废并移除(2026-11-14 审查回退——死导出零消费;节流仅存于 embed.mjs --pace CLI,默认 0)。
- *  WHEA 复发时的应急旋钮仍是 embed.mjs --pace;历史见 agent_reports/fix-logs/fix-20261112-whea-mitigation.md */
+export const OLLAMA_NUM_CTX = 8192; // 2026-12-05 用户拍板:嵌入/精排/决策三路统一到 8192(由 4096 上调)。
+/** ollama 批量嵌入批间节流:已废并移除(2026-11-14 审查回退——死导出零消费;2026-12-05 连 embed.mjs 的 --pace CLI 一并删除,
+ *  WHEA 根因为显卡供电线材且已排除,该应急旋钮不再保留;历史见 agent_reports/fix-logs/fix-20261112-whea-mitigation.md) */
 
 /** 读取目录的 git HEAD;非 git 仓库/命令失败返回 null(保鲜判定与构建记录共用) */
 export function gitHeadOf(dir) {

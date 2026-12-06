@@ -25,7 +25,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, CONFIG_PATH, loadConfig, OLLAMA_KEEP_ALIVE } from './config.mjs';
+import { DATA_DIR, CONFIG_PATH, loadConfig, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX } from './config.mjs';
+import { gpuOptions } from './ollamaGuard.mjs'; // 嵌入请求落位参数单源(2026-12-05):与 embed/search/warm 同一组,防 Ollama 按 options 差异反复重载
 import { L2_LAYER_WEIGHTS as THRESHOLD_L2_LAYER_WEIGHTS } from './thresholds.mjs'; // S14-F4(20261118):层权重单源
 import { atomicWriteFileSync, takeJsonLock as procTakeJsonLock, releaseJsonLock as procReleaseJsonLock } from './proc.mjs';
 import { normalizeType, L1_TYPES, classifyPrompt } from './classify.mjs';
@@ -159,10 +160,11 @@ export async function buildVectors({ dataDir = DATA_DIR, embedFn, failFast = fal
   const overrides = {};
   const seen = new Set();
   let embedded = 0, reusedBase = 0, reusedLocal = 0, fail = 0, dim = 0;
-  // 托盘快通道 5 秒读一次。进度文件按同一间隔落盘,不按条写。
-  // covered 只计本地已复用+新嵌入。开头写一次 0,面板用 max(旧条数, covered),不会闪成 0。向量文件写完后删掉。
+  // 托盘快通道 5 秒读一次。进度文件按更快间隔落盘(2026-12-05 A 优化:5s → 1s)。
+  // 为什么改:向量大量复用(reusedLocal/reusedBase)时整轮构建可 < 5s,旧 5s 节流导致只有开头那次
+  // covered=0 被写出、随后文件删除 → 面板只闪一下 0% 就结束(用户实测"进度条刷新后又停住")。
   const progressFile = path.join(dataDir, 'routing', 'build-vectors.progress.json');
-  const PROGRESS_WRITE_MS = 5_000;
+  const PROGRESS_WRITE_MS = 1_000;
   let progressWrittenAt = 0;
   const noteProgress = (force = false) => {
     const t = Date.now();
@@ -170,6 +172,10 @@ export async function buildVectors({ dataDir = DATA_DIR, embedFn, failFast = fal
     progressWrittenAt = t;
     try {
       fs.mkdirSync(path.dirname(progressFile), { recursive: true });
+      // covered 口径(2026-12-05 复核后维持原样):**只算 reusedLocal + embedded,不含 reusedBase**。
+      // 托盘侧 lamps.mjs:299-303 的分母是「本地应嵌量 = exemplarCount − base 已覆盖」,本身就扣除了
+      // base;若这里再把 reusedBase 计进分子,分子会超出分母(如 base 480 + local 595 = 1075 vs 分母 595)
+      // → 进度瞬间 100%,反而失真。base 层复用的条目由公共包那一行独立显示。
       fs.writeFileSync(progressFile, JSON.stringify({ covered: reusedLocal + embedded, total: ex.exemplars.length, pid: process.pid }));
     } catch { /* 进度失败不影响嵌入 */ }
   };
@@ -189,7 +195,7 @@ export async function buildVectors({ dataDir = DATA_DIR, embedFn, failFast = fal
         try {
           const r = await fetch(`${ollamaBase}/api/embed`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: ollamaName, input: [t], keep_alive: OLLAMA_KEEP_ALIVE }), // S1-F4 家族(2026-11-13):原写死 '2h',调周期会漏这处——统一走 config 单源
+            body: JSON.stringify({ model: ollamaName, input: [t], options: { num_ctx: OLLAMA_NUM_CTX, ...gpuOptions() }, keep_alive: OLLAMA_KEEP_ALIVE }), // S1-F4 家族(2026-11-13):原写死 '2h',调周期会漏这处——统一走 config 单源;options 与 embed/search/warm 同组(2026-12-05):漏带即按默认 ctx 重载整模型
             signal: AbortSignal.timeout(120_000),
           });
           if (!r.ok) return null;
@@ -212,7 +218,7 @@ export async function buildVectors({ dataDir = DATA_DIR, embedFn, failFast = fal
     if (b && entryVector(b)) {
       reusedBase += 1;
       if (auth === 'local' && (b.label !== meta.label || b.rule !== meta.rule || b.pkey !== meta.pkey)) overrides[key] = meta;
-      continue; // 向量留在 base,本地不重复存
+      continue; // 向量留在 base,本地不重复存(不计进度分子,见 noteProgress 注释)
     }
     const old = oldOk && oldOk.vectors[key] ? oldOk.vectors[key] : null;
     const oldV = entryVector(old);
@@ -1369,8 +1375,7 @@ export function resolveL2Config(mr = {}) {
   const oldLive = mr.l2Live && typeof mr.l2Live === 'object' && !Array.isArray(mr.l2Live) ? mr.l2Live : {};
   const num = (v) => Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
   return {
-    // 总闸:**恒开**(2026-11-14 用户裁定:默认开启不支持关闭)——嵌入资源压力随 GPU 线材修复解除,
-    //   配置键 l2.shadow/旧 l2Shadow 不再读取
+    // 总闸:**恒开**(2026-11-14 用户裁定:默认开启不支持关闭),配置键 l2.shadow/旧 l2Shadow 不再读取
     shadow: true,
     // 代签投票阈值:新 l2.vote 优先;缺则回落旧 l2.minSim/minConf(同键名旧形态);标定域,用户配置面已回收
     voteMinSim: num(vote.minSim) ?? num(l2.minSim) ?? L2_MIN_SIM,

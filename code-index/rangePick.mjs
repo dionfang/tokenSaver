@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, OLLAMA_KEEP_ALIVE, HF_CACHE_DIR, loadConfig } from './config.mjs';
+import { DATA_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX, HF_CACHE_DIR, loadConfig } from './config.mjs';
 import { activeBackend, vectorPaths, readVectorMeta } from './vectorStore.mjs';
 import { resolveBase, gpuOptions } from './ollamaGuard.mjs';
 import { residentEmbed, residentScorePairs } from './localResident.mjs';
@@ -101,6 +101,9 @@ export async function embedIntent(text) {
       body: JSON.stringify({
         model: vmeta.model,
         input: [`Instruct: Given a search query, retrieve relevant code chunks from the codebase\nQuery: ${q}`],
+        // 加载参数与 embed/search/warm 同一组(config 单源,2026-12-05):Ollama 按 options 判定 runner 可否复用,
+        // 漏带 num_ctx 的请求按默认 ctx 触发整模型重载,与本工具其余请求来回互踢(server.log 两天 514 次重载)
+        options: { num_ctx: OLLAMA_NUM_CTX, ...gpuOptions() },
         keep_alive: OLLAMA_KEEP_ALIVE,
       }),
       signal: AbortSignal.timeout(6000),

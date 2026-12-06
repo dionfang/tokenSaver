@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, MODULE_DIR, PACKED_INSTALL } from './config.mjs';
+import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, MODULE_DIR } from './config.mjs';
 
 export const ALLOW = { permission: 'allow' };
 export const OVERRIDE_WINDOW_MS = 5 * 60 * 1000;
@@ -461,9 +461,10 @@ export function bytesOfLines(file, totalLines, s, e) {
 }
 
 function searchCmd() {
-  return PACKED_INSTALL
-    ? 'npx tokensaver search'
-    : `node "${MODULE_DIR.split(path.sep).join('/')}/search.mjs"`;
+  // 安装态与开发态同写法(2026-12-05 方案 A):本包无 `bin` 入口,`npx tokensaver` 会拉到
+  // 公共 registry 的同名占位包后报 "could not determine executable to run" → agent 退回开发副本、
+  // 账记进另一份 data。绝对路径零 PATH 依赖,两形态通用。
+  return `node "${MODULE_DIR.split(path.sep).join('/')}/search.mjs"`;
 }
 
 function statePath(convId) {

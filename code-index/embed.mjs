@@ -13,7 +13,9 @@
  * ollama 与 local 的向量分目录存放(data/vectors/ollama|local),切换时只增量更新当前目录。
  * 所选路径拉起失败则本进程退出,检索降级 bm25,不自动改换另一条路径。
  *
- * 用法: node embed.mjs [--batch 8] [--pace 500] [--force]
+ * 用法: node embed.mjs [--batch 8] [--batch-tokens 2560] [--force]
+ *   --batch         单批最多条数(ollama 默认 32;local 默认 16)
+ *   --batch-tokens  单批 token 预算(估算值;ollama 默认 2560,0=只按条数;仅 ollama 生效)——按算力切批,不按条数
  *   Ollama 地址只认 config.mjs 的 ollamaBase,命令行不填
  *   --force  忽略新鲜度短路与向量复用,全量重嵌入
  */
@@ -52,11 +54,16 @@ const { backend } = wantEmbedModel();
 const store = vectorPaths(backend);
 const PAIRED_PATH = store.paired;
 const EMB_PATH = store.emb;
-const BATCH_OPT = Number(getOpt('--batch', backend === 'ollama' ? 32 : 16)); // 2026-11-14 恢复 32(曾 8):WHEA 死机初步排查=显卡供电线材(非 GPU 满载本身),保守化解除;若复发先回 --batch 8 --pace 500 并查线材
+const BATCH_OPT = Number(getOpt('--batch', backend === 'ollama' ? 32 : 16)); // 2026-11-14 恢复 32(曾 8):WHEA 死机初步排查=显卡供电线材(非 GPU 满载本身),保守化解除
 const BATCH = Number.isFinite(BATCH_OPT) ? Math.max(1, Math.floor(BATCH_OPT)) : (backend === 'ollama' ? 32 : 16);
+// 单批 token 预算(2026-12-05):Ollama 的 /api/embed 把一批里的每条输入当独立 slot 任务**逐条串行**推理
+// (0.40 server.log 实证:32 条一批 = 32 个 task 首尾相接),"32 条/批"只是把 32 次推理塞进一个 HTTP 请求——
+// 请求时长 = 32 条之和(实测 60~90s),期间同模型的其他调用方(Memorix 嵌入、检索查询)只能在队列里等到超时;
+// 超过 180s 还要先赔满一次超时才触发拆批。按 token 组批让每个请求的算力有上界:实测 RX 6600(Vulkan)≈900 真实 token/s,
+// 2560 估算 token ≈ 5s/请求,远离超时墙、队列等待短;每请求固定开销是毫秒级,批多了不亏。0 = 关(只按条数切)。
+const BATCH_TOKENS_OPT = Number(getOpt('--batch-tokens', backend === 'ollama' ? 2560 : 0)); // 默认按 GPU 档定;CPU-only 机器单批约 1~2 分钟,仍远在 180s 内,再慢由超时拆批兜底
+const BATCH_TOKENS = Number.isFinite(BATCH_TOKENS_OPT) ? Math.max(0, Math.floor(BATCH_TOKENS_OPT)) : (backend === 'ollama' ? 2560 : 0);
 const FORCE = args.includes('--force');
-// 批间节流(2026-11-11 WHEA 缓解引入;2026-11-14 根因转向显卡供电线材后默认关,0=无限速;--pace 单次覆盖)
-const PACE_MS = Math.max(0, Number(getOpt('--pace', 0)) || 0);
 // CPU 线程上限(2026-11-14 用户定案:本地 transformers.js 嵌入默认"后台缓慢运行"不拉满 CPU):
 //   默认取 config embedCpuThreads(≈核数/4,0=全核=旧行为);--cpu-threads 单次覆盖,仅 local 后端生效。
 const EMBED_THREADS = Math.max(0, Number(getOpt('--cpu-threads', loadConfig().embedCpuThreads)) || 0);
@@ -78,6 +85,10 @@ function estTokens(s) {
   return cjk + Math.floor((s.length - cjk) / 4);
 }
 // 块最长约 120 行。2048 能装下整块,且低于 jina 上下文和 Ollama num_ctx。两条路径用同一个上限。
+// ⚠️ 这是「估算」token,不等于模型真实 token(2026-12-05 线上实测 1651 块:真实 ≈ 估算 × 1.9,估均 800 / 真均 1500;
+// 22% 的块真实 > 2048,最大 4095 已顶到 OLLAMA_NUM_CTX=4096 的上限)。两条结论因此成立:
+//   ① OLLAMA_NUM_CTX 不能往下调:降到 2048 = 截断两成多块的尾部,而算力并不减少(Ollama 逐条推理,算力只随真实 token 数变,与 ctx 无关);
+//   ② 本预算减半只省约 17% 的估算 token(要截断 22.6% 的块),不是数量级的提速手段,索引瘦身应走 skipDirs。
 const EMBED_TOKEN_BUDGET = 2048;
 function trimToBudget(text, budget = EMBED_TOKEN_BUDGET) {
   const lines = text.split('\n');
@@ -90,6 +101,28 @@ function trimToBudget(text, budget = EMBED_TOKEN_BUDGET) {
     used += cost;
   }
   return out.join('\n');
+}
+
+/** 按 token 预算组批(2026-12-05,纯函数):沿入参顺序贪心装箱——批内条数 ≤ maxItems、估算 token 之和 ≤ maxTokens
+ *  (0 = 不限);单条自身超预算的自成一批(由超时拆批兜底,这一层不丢数据)。返回「下标数组的数组」,原序覆盖全部入参。 */
+function planEmbedBatches(costs, { maxItems = BATCH, maxTokens = BATCH_TOKENS } = {}) {
+  const plan = [];
+  const limitItems = Math.max(1, Math.floor(Number(maxItems)) || 1);
+  const limitTokens = Math.max(0, Math.floor(Number(maxTokens)) || 0);
+  let cur = [];
+  let used = 0;
+  (costs || []).forEach((cost, i) => {
+    const c = Math.max(0, Number(cost) || 0);
+    if (cur.length && (cur.length >= limitItems || (limitTokens > 0 && used + c > limitTokens))) {
+      plan.push(cur);
+      cur = [];
+      used = 0;
+    }
+    cur.push(i);
+    used += c;
+  });
+  if (cur.length) plan.push(cur);
+  return plan;
 }
 
 // ---------- 新鲜度短路:签名一致且向量文件在且模型未变,直接返回 ----------
@@ -140,10 +173,22 @@ function buildReuse(expectedDim = null) { // S4-F1(20261118):expectedDim 传入�
 const OLLAMA_BASE = loadConfig().ollamaBase;
 const OLLAMA_MODEL = loadConfig().models.embedding;
 
-async function ollamaEmbed(texts) {
+// 超时识别(2026-12-05 拆批):精确枚举在前——AbortSignal.timeout 的 TimeoutError、undici 超时码,不依赖报错措辞;
+// 报错文本含 timeout/timed out 兜底在后——服务端把超时报成 HTTP 5xx 时也认得出。
+// UND_ERR_SOCKET 不是超时,但「对端中途断开」在嵌入路径上多见于大批次把 Ollama 挤爆,同样按体积嫌疑处理。
+function isEmbedTimeout(e) {
+  if (!e) return false;
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+  const code = String(e.cause?.code || e.code || '');
+  if (/TIMEOUT|ETIMEDOUT|UND_ERR_SOCKET/.test(code)) return true;
+  const c = e.cause || {};
+  return /timeout|timed out/i.test(`${e.name || ''} ${e.message || ''} ${c.code || ''} ${c.cause?.code || ''} ${c.message || ''}`);
+}
+
+// 单次请求 + 重试梯。韧性(2026-11-10):显式 180s 请求超时(替代 undici 300s 默认,且失败可重试而非整进程崩溃);
+// 5 次重试、指数回退——显存挤占/队列卡顿的瞬时 stall、5xx/拒连这类瞬时故障靠同尺寸重试恢复。
+async function ollamaEmbedOnce(texts) {
   let lastErr;
-  // 韧性(2026-11-10):显式 180s 请求超时(替代 undici 300s 默认,且失败可重试而非整进程崩溃);
-  // 5 次重试、指数回退——显存挤占/队列卡顿的瞬时 stall 不再打断整轮嵌入。
   for (let retry = 0; retry < 5; retry++) {
     try {
       const resp = await fetch(`${OLLAMA_BASE}/api/embed`, {
@@ -159,12 +204,37 @@ async function ollamaEmbed(texts) {
     } catch (e) {
       lastErr = e;
       if (retry === 4) break;
+      // 超时不原地重试(2026-12-05):同批重试批次不变,慢 GPU 上必然再超时,立即跳出交给外层对半拆批
+      if (isEmbedTimeout(e)) break;
       const wait = [5_000, 15_000, 45_000, 90_000][retry];
       console.log(`[warn] ollama embed 失败(${String(e && e.cause && e.cause.code || e.message).slice(0, 80)}),${wait / 1000}s 后重试 ${retry + 1}/4(批次 ${texts.length} 条)`);
       await new Promise(r => setTimeout(r, wait));
     }
   }
   throw lastErr;
+}
+
+// 自适应批上限(2026-12-05):本进程内一旦有批超时被拆,后续批直接按拆后的尺寸发,不再每批先赔一次 180s。
+// 只降不升:GPU 后半程变快只是批次偏小(略慢),不会再超时;下一轮嵌入是新进程,自动回到默认 batch。
+let ollamaBatchCap = BATCH;
+const ollamaBatchStep = () => Math.max(1, Math.min(BATCH, ollamaBatchCap));
+
+// 对半拆批(2026-12-05 慢 GPU 止血):超时类失败把当前批对半拆成两个子批递归重试,保证每批都能在 180s 内返回;
+// 子批只剩 1 条仍失败=真失败(模型/服务问题,不是批太大),直接抛出。两个子批按原序拼接,返回行与入参一一对应
+// (主循环有 rowsPart.length !== idxs.length 硬校验)。维度探针与批循环都调本函数,拆批单点生效。
+// 非超时类失败(拒连、HTTP 4xx/5xx 等)不拆:与批大小无关,拆了只会把一次失败拖成一串,重试梯走完原样抛出。
+async function ollamaEmbed(texts) {
+  try {
+    return await ollamaEmbedOnce(texts);
+  } catch (e) {
+    if (texts.length <= 1 || !isEmbedTimeout(e)) throw e;
+    const mid = Math.ceil(texts.length / 2);
+    ollamaBatchCap = Math.min(ollamaBatchCap, mid);
+    console.log(`[warn] ollama embed 批次 ${texts.length} 条超时类失败(${String(e && e.cause && e.cause.code || e.message).slice(0, 80)}),对半拆成 ${mid}+${texts.length - mid} 重试`);
+    const head = await ollamaEmbed(texts.slice(0, mid));
+    const tail = await ollamaEmbed(texts.slice(mid));
+    return head.concat(tail);
+  }
 }
 
 async function makeEmbedder() {
@@ -180,16 +250,18 @@ async function makeEmbedder() {
     await ensureModelPlacement([OLLAMA_MODEL], console.log); // 先同步驻留位置,探测请求才会按目标模式加载
     const probe = await ollamaEmbed(['dimension probe']);
     const dim = probe[0].length;
-    console.log(`[info] Ollama ${OLLAMA_MODEL} @ ${OLLAMA_BASE},dim=${dim},batch=${BATCH},pace=${PACE_MS}ms | [gpu] ${resolveGpuMode().reason}`);
+    console.log(`[info] Ollama ${OLLAMA_MODEL} @ ${OLLAMA_BASE},dim=${dim},batch=${BATCH},batchTokens=${BATCH_TOKENS || '不限'} | [gpu] ${resolveGpuMode().reason}`);
     return {
       model: OLLAMA_MODEL, dim,
       async embed(texts) {
         const rows = [];
-        for (let b = 0; b * BATCH < texts.length; b++) {
-          const slice = texts.slice(b * BATCH, (b + 1) * BATCH);
+        for (let off = 0; off < texts.length;) {
+          // 步长取自适应批上限(前面有批超时被拆过就按更小步长发);按实际切片长度推进,保证行与入参一一对应
+          const slice = texts.slice(off, off + ollamaBatchStep());
           // qwen3-embedding 文档侧不加指令前缀,直接嵌入原文
           rows.push(...await ollamaEmbed(slice.map(t => trimToBudget(t))));
-          console.log(`[progress] 嵌入 ${Math.min((b + 1) * BATCH, texts.length)}/${texts.length}`);
+          off += slice.length;
+          console.log(`[progress] 嵌入 ${off}/${texts.length}`);
         }
         return rows;
       },
@@ -366,6 +438,10 @@ if (misses.length) {
   // 重跑中断会把已复用的持久水位挤掉(掉回幅度从「丢尾巴」放大成「丢整个此前持久层」)。
   // EMB/PAIRED 两 rename 非原子窗仍由 buildReuse 字节数校验+代际守卫兜底(杀进窗口=判 null 全量重嵌,fail-safe)。
   const doneRows = []; const doneIdx = [];
+  // 落盘按行数(2026-12-05):原先「每 4 批」在批量变小后会把写盘放大数倍;改按新向量行数计,单次中断最多丢
+  // FLUSH_EVERY_ROWS 行新算力(= 原 ollama 档 4 批×32 条的口径),与批大小解耦。
+  const FLUSH_EVERY_ROWS = 128;
+  let flushedRows = 0;
   noteProgress(hit, true); // 开头先落一次:条停在「复用已覆盖」水位,不先掉回旧 meta 值
   const flushPartial = () => {
     fs.mkdirSync(store.dir, { recursive: true });
@@ -378,19 +454,34 @@ if (misses.length) {
     const pairedTxt = allIdx.map((i) => JSON.stringify(chunks[i])).join('\n') + '\n';
     fs.writeFileSync(PAIRED_PATH + '.' + process.pid + '.tmp', pairedTxt);
     fs.renameSync(PAIRED_PATH + '.' + process.pid + '.tmp', PAIRED_PATH);
+    flushedRows = doneRows.length;
     console.log(`[info] 部分进度已落盘(${doneRows.length}/${misses.length},崩溃可续)`);
   };
+  // 批边界由 planEmbedBatches 给出(2026-12-05):条数上限 BATCH + token 预算 BATCH_TOKENS,不再按固定条数切;
+  // local 后端 BATCH_TOKENS=0,仍是纯条数切批(行为不变)。
+  const batchCosts = misses.map((i) => estTokens(trimToBudget(chunks[i].t)));
+  const batches = planEmbedBatches(batchCosts);
+  const totalCost = batchCosts.reduce((s, c) => s + c, 0);
+  let doneCost = 0;
+  const tEmbed = Date.now();
   try {
-    for (let b = 0; b * BATCH < misses.length; b++) {
-      const idxs = misses.slice(b * BATCH, (b + 1) * BATCH);
+    for (let b = 0; b < batches.length; b++) {
+      const idxs = batches[b].map((i) => misses[i]); // 块下标(与旧写法 misses.slice(...) 同口径)
+      const cost = batches[b].reduce((s, i) => s + batchCosts[i], 0);
+      const tb = Date.now();
       const rowsPart = await emb.embed(idxs.map(i => chunks[i].t));
       if (rowsPart.length !== idxs.length) { console.error(`[err] 嵌入返回 ${rowsPart.length} 行,期望 ${idxs.length}`); clearProgress(); process.exit(1); }
       rowsPart.forEach((row, k) => { vec.set(row, idxs[k] * emb.dim); doneRows.push(row); });
       doneIdx.push(...idxs);
-      console.log(`[progress] 嵌入 ${doneRows.length}/${misses.length}`);
+      doneCost += cost;
+      const left = misses.length - doneRows.length;
+      // 进度行:面板/状态句按「[progress] 嵌入 X/Y」取值(后缀可追加);后缀给本批规模与耗时、估算 token 均速、剩余预估
+      const elapsedS = Math.max(1, (Date.now() - tEmbed) / 1000);
+      const rate = doneCost / elapsedS; // 估算 token / 秒(真实 token ≈ 估算 × 1.9)
+      const etaMin = rate > 0 ? Math.ceil((totalCost - doneCost) / rate / 60) : 0;
+      console.log(`[progress] 嵌入 ${doneRows.length}/${misses.length} | 批 ${b + 1}/${batches.length}:${idxs.length} 条 ≈${cost} tok ${((Date.now() - tb) / 1000).toFixed(1)}s | 均速 ${Math.round(rate)} 估算tok/s,剩余约 ${etaMin} 分`);
       noteProgress(hit + doneRows.length);
-      if ((b + 1) % 4 === 0 && b * BATCH + BATCH < misses.length) flushPartial();
-      if (PACE_MS && (b + 1) * BATCH < misses.length) await new Promise(r => setTimeout(r, PACE_MS)); // 批间喘息(WHEA 缓解)
+      if (doneRows.length - flushedRows >= FLUSH_EVERY_ROWS && left > 0) flushPartial();
     }
   } catch (e) {
     clearProgress(); // 中断不留半截进度(残留也有死 pid 门,删除只为不积脏)

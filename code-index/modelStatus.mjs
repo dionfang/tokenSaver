@@ -1416,14 +1416,21 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     // 加载窗口里"ps 拿不到"不等于"模型掉了"。改为:tags 活着而 ps 超时 → 视为 loading(不算 down),
     // 跳过本轮 warm 补拉与 heal(加载窗口判定已把 heal 挡住,双保险),状态句 embedRunning/rerankRunning
     // 维持上次缓存(读取方已按可得字段降级),不误报"未拉起"。
-    const [tagsRes, versionUp, psRes] = await Promise.all([
+    const [tagsRes, versionUp, psResRaw] = await Promise.all([
       getJson(`${base}/api/tags`, 2000).then(j => ({ ok: true, j })).catch(() => ({ ok: false })),
       getJson(`${base}/api/version`, 2000).then(() => true).catch(() => false),
       getJson(`${base}/api/ps`, 2000).then(j => ({ ok: true, j })).catch(() => ({ ok: false })),
     ]);
+    // 嵌入在途且 2s 窗超时(2026-12-05):Ollama 主线程被重嵌批占住时 ps 同样超时(空闲时仅毫秒级),
+    // 同轮放宽重试一次 8s(批间有短空闲窗)——缩短面板「加载中/黄」的滞后窗;失败仍按 loading 口径
+    let psRes = psResRaw;
+    if (!psRes.ok && (tagsRes.ok || versionUp) && readEmbedPid() != null) {
+      psRes = await getJson(`${base}/api/ps`, 8000).then(j => ({ ok: true, j })).catch(() => ({ ok: false }));
+    }
     if (tagsRes.ok || versionUp) ollama = 'up';
     else if (ollamaProcessesRunning()) ollama = 'process-only';
-    const psLoading = (tagsRes.ok || versionUp) && !psRes.ok; // 服务活而 ps 探针超时=极可能正冷加载
+    // 服务活而 ps 探针超时=极可能正冷加载/主线程忙;灯侧据此出 loading 态,不再把 null 当未驻留打黄
+    const psLoading = (tagsRes.ok || versionUp) && !psRes.ok;
     psLoadingWindow = psLoading;
     if (tagsRes.ok) {
       const names = installedSet(tagsRes.j);
@@ -1641,11 +1648,57 @@ export function ollamaLoadingWindow(logText, now = Date.now(), windowMs = 90 * 1
   return false;
 }
 
-/** runner 异常判定(纯函数):有期望模型缺驻留 且 日志近期 err ≥ minErr。
+/** 自尾向前分块找最近一次「重载发起/终态」事件(纯读,2026-12-05):返回 {kind:'reload'|'terminal'|'none', name, line}。
+ *  终态 = starting llama-server / llama-server started in / Load failed / loaded runners。自尾向前先遇到终态 = 最近一次
+ *  重载已收口;先遇到 reloading model = 该次重载至今没有终态;都没有(或超出 maxBytes)= none。行可跨块,块间留一行重叠。
+ *  分块而非一次大读:稳态(最近事件就在尾部)一块即返;只有真卡死且日志持续增长时才多读几块。 */
+export function ollamaLastReloadEvent(logPath, { maxBytes = 16 * 1024 * 1024, blockSize = 64 * 1024 } = {}) {
+  // 不要求短语后紧跟闭引号:实况行是 msg="llama-server started in 2.58 seconds"(短语后还有正文)
+  const EVENT = /msg="(reloading model|starting llama-server|llama-server started in|Load failed|loaded runners)/;
+  let st, fd;
+  try { st = fs.statSync(logPath); fd = fs.openSync(logPath, 'r'); } catch { return { kind: 'none' }; }
+  try {
+    let end = st.size;
+    let carry = ''; // 较新那块的首行不完整(头部在更早的块里),拼到下一块前面
+    let read = 0;
+    while (end > 0 && read < maxBytes) {
+      const len = Math.min(blockSize, end);
+      const start = end - len;
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, start);
+      read += n;
+      const lines = (buf.toString('utf8', 0, n) + carry).split('\n');
+      carry = start > 0 ? (lines.shift() || '') : ''; // 读到文件头(start=0)时首行是完整的
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const m = EVENT.exec(lines[i]);
+        if (m) return { kind: m[1] === 'reloading model' ? 'reload' : 'terminal', name: m[1], line: lines[i] };
+      }
+      end = start;
+    }
+    return { kind: 'none', read };
+  } finally { fs.closeSync(fd); }
+}
+
+/** 重载未收口判定(纯读,2026-12-05):最近一次 reloading model 之后 stuckMs 内没有任何终态事件 ⇒ Ollama 调度器卡在重载态。
+ *  实测(server.log 2026-12-03~05 共 514 次重载):正常重载自 reloading model 到 starting llama-server 要等在飞请求跑完,
+ *  中位 5s、合法最长 271s;卡死态三次分别挂了 12292s / 8545s / 至今未收口——其间**同参数请求照常服务**,但一切需要
+ *  加载/重载的请求(精排、决策 systemone、Memorix 嵌入)无限挂起且日志零报错,旧判据(llm server error ×2)看不见。
+ *  触发源是嵌入模型被不同 options 反复重载;本判据是兜底:卡住 6 分钟即按 runner 异常走既有连判+冷却重启。 */
+export function ollamaReloadStuck(logPath, now = Date.now(), stuckMs = 6 * 60 * 1000) {
+  const ev = ollamaLastReloadEvent(logPath);
+  if (ev.kind !== 'reload') return { stuck: false, kind: ev.kind };
+  const ts = ollamaLogTs(ev.line);
+  const ageMs = ts == null ? null : now - ts;
+  return { stuck: ageMs != null && ageMs >= stuckMs, kind: 'reload', ageMs };
+}
+
+/** runner 异常判定(纯函数):有期望模型缺驻留 且(日志近期 err ≥ minErr 或 重载未收口)。
  *  2026-11-25 修复:加载窗口内一律不判 unhealthy(缺驻留=正在加载,不是掉了)。 */
-export function ollamaRunnerUnhealthy({ missingModels = [], logText = '', now = Date.now(), errWindowMs = 5 * 60 * 1000, minErr = 2 } = {}) {
+export function ollamaRunnerUnhealthy({ missingModels = [], logText = '', now = Date.now(), errWindowMs = 5 * 60 * 1000, minErr = 2, reloadStuck = false } = {}) {
   if (!missingModels.length) return { unhealthy: false, reason: '驻留齐全', errCount: 0, missing: [] };
   if (ollamaLoadingWindow(logText, now)) return { unhealthy: false, reason: '加载窗口(冷加载中不判异常)', errCount: 0, missing: missingModels };
+  // 重载未收口(2026-12-05):不看 err 计数——卡死态日志零报错;加载窗口已在上方放过(真在加载不算卡)
+  if (reloadStuck) return { unhealthy: true, errCount: 0, missing: missingModels, reloadStuck: true, reason: '重载未收口(reloading model 后长期无终态:其后所有模型加载都被挡,精排/决策/Memorix 请求挂起)' };
   const errCount = ollamaLogErrCount(logText, now, errWindowMs);
   const unhealthy = errCount >= minErr;
   return { unhealthy, errCount, missing: missingModels, reason: unhealthy ? `runner 异常(近期 llm server error ×${errCount})` : '仅空闲卸载(无 runner 异常)' };
@@ -1702,8 +1755,18 @@ export function readFileTail(lp, maxBytes = 64 * 1024) {
 export function restartOllamaNow({ now = Date.now(), spawnFn = null, taskkillFn = null, dataDir = DATA_DIR } = {}) {
   if (process.platform !== 'win32') return { restarted: false, reason: '非 Windows,跳过(交系统服务管理)' };
   try {
-    const r = taskkillFn ? taskkillFn() : spawnSync('taskkill', ['//F', '//IM', 'ollama.exe'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-    logOllamaRestart({ at: now, status: r?.status === 0 || r?.status == null ? 'killed' : `taskkill rc=${r?.status}`, note: 'ollama runner 异常自愈(默认开)' }, dataDir);
+    // 2026-12-05 修:参数原写作 '//F' '//IM'(Git Bash 里手敲时防 MSYS 路径改写的转义写法),但这里是 Node 直接 spawn taskkill、
+    // 不经 bash——'//F' 原样传给 taskkill 被拒(rc=1「无效参数/选项」),自愈上线以来每次"重启"都是空转(留痕清一色 taskkill rc=1),
+    // 却照样记「已重启」并回拉模型。改为 /F /T /IM(/T 连同 llama-server 子进程一起收,防孤儿 runner 占着显存);
+    // 命令没执行成功就如实报失败:不记冷却、不回拉,交给下一轮重试(2026-12-05 实弹:卡死态下旧写法 rc=1,serve pid 不变)。
+    const r = taskkillFn ? taskkillFn() : spawnSync('taskkill', ['/F', '/T', '/IM', 'ollama.exe'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+    const rc = r?.status;
+    if (rc != null && rc !== 0 && rc !== 128) { // 128 = 没找到进程(serve 本来就不在,无需杀,照常回拉)
+      logOllamaRestart({ at: now, status: `taskkill rc=${rc}`, note: '重启未执行(命令失败,本轮不回拉)' }, dataDir);
+      console.error(`[ollama-heal] 重启 ollama serve 失败(taskkill rc=${rc}),本轮不回拉模型`);
+      return { restarted: false, reason: `taskkill rc=${rc}` };
+    }
+    logOllamaRestart({ at: now, status: rc === 128 ? 'not-running' : 'killed', note: 'ollama runner 异常自愈(默认开)' }, dataDir);
     writeOllamaHealthState({ unhealthyStreak: 0, lastRestartAt: now }, dataDir);
     console.error('[ollama-heal] 已重启 ollama serve(托盘自动拉回),随后后台回拉模型');
     const warmPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'warm.mjs');
@@ -1717,18 +1780,22 @@ export function restartOllamaNow({ now = Date.now(), spawnFn = null, taskkillFn 
 }
 
 /** 每轮健康评估触发(ollama=up 分支):读状态→检测→决策→执行。注入 spawnFn/taskkillFn 供测试密闭。 */
-export function ollamaRunnerSelfHeal({ running, models, decisionWanted, now = Date.now(), spawnFn = null, taskkillFn = null, dataDir = DATA_DIR } = {}) {
+export function ollamaRunnerSelfHeal({ running, models, decisionWanted, now = Date.now(), spawnFn = null, taskkillFn = null, dataDir = DATA_DIR, logPath = null } = {}) {
   // S3-N3(20261204 夜审):同在每轮状态链上,坏 config 走 soft 回默认,不得 exit 1 猝死钩子。
   const c = loadConfig({ soft: true });
   if (c.ollamaAutoRestart === false) return { action: 'off' };
   const want = decisionWanted ? [models.embedding, models.reranker, models.decision] : [models.embedding, models.reranker];
   const missing = want.filter((m) => !modelListed(running, m));
   let logText = '';
+  let reloadStuck = false;
+  const lp = logPath || ollamaServerLogPath(); // logPath 可注入(单测密闭);默认线上 server.log
   try {
-    const lp = ollamaServerLogPath();
+    // 重载未收口(2026-12-05):有模型缺驻留时自尾向前分块回扫——卡死态下旧 runner 仍在服务、日志持续增长,64KB 尾窗里
+    // 很快就看不到那条 reloading model,故不复用 logText。扫描失败按未卡死(fail-open,不影响状态句)。
+    if (missing.length) { try { reloadStuck = ollamaReloadStuck(lp, now).stuck; } catch { /* 读不到日志=无卡死证据 */ } }
     logText = readFileTail(lp, 64 * 1024); // S3-F3/S14-F2(20261118):定长尾读替代 readFileSync{start,end} 静默整读
   } catch { /* 无日志=无 runner 异常证据 */ }
-  const probe = ollamaRunnerUnhealthy({ missingModels: missing, logText, now, errWindowMs: 5 * 60 * 1000 });
+  const probe = ollamaRunnerUnhealthy({ missingModels: missing, logText, now, errWindowMs: 5 * 60 * 1000, reloadStuck });
   // S14-F3(20261118):读-判-写原为无锁 RMW——两路并发(代理自愈 + 托盘轮询)可各读到旧 streak,
   // 双双判 restart → 双重 taskkill 生产 ollama + 双预热。改为持锁(锁语义:wx 优先 + 陈旧接管 + 所有权释放)。
   const lockPath = `${ollamaHealthStatePath(dataDir)}.lock`;
@@ -1737,7 +1804,10 @@ export function ollamaRunnerSelfHeal({ running, models, decisionWanted, now = Da
     const prev = readOllamaHealthState(dataDir);
     const cooldown = Math.max(1000, Math.floor(Number(c.ollamaRestartCooldownMs) || 30 * 60 * 1000));
     const dec = decideOllamaRestart({ unhealthy: probe.unhealthy, streak: Number(prev.unhealthyStreak) || 0, lastRestartAt: Number(prev.lastRestartAt) || 0, now, cooldownMs: cooldown });
-    if (dec.restart) { restartOllamaNow({ now, spawnFn, taskkillFn, dataDir }); return { action: 'restarted', ...probe, decision: dec.reason }; }
+    if (dec.restart) { // 重启动作的成败如实透出(2026-12-05):以前无论 taskkill 成败都报 restarted
+      const done = restartOllamaNow({ now, spawnFn, taskkillFn, dataDir });
+      return { action: done.restarted ? 'restarted' : 'restart-failed', ...probe, decision: dec.reason, restart: done };
+    }
     if (dec.streak !== (Number(prev.unhealthyStreak) || 0)) writeOllamaHealthState({ unhealthyStreak: dec.streak, lastRestartAt: Number(prev.lastRestartAt) || 0 }, dataDir);
     if (probe.unhealthy) console.error(`[ollama-heal] runner 异常候选(缺 ${probe.missing.join(',')};${dec.reason})`);
     return { action: 'probe', ...probe, decision: dec.reason };

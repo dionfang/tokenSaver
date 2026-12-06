@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, MODULE_DIR, PACKED_INSTALL } from './config.mjs';
+import { DATA_DIR, MODULE_DIR } from './config.mjs';
 import { addReadInputTokens, appendReadEvent, findSearchEventRef, readReadEvents } from './modelStatus.mjs';
 import { resolveGuardExts } from './read-guard.mjs'; // S3-F1:与其共用的文本类型白名单——图片/二进制按 bytes/4 折账会记成天量虚账
 import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
@@ -45,7 +45,8 @@ function countLines(file, size) {
 }
 
 function searchCmd() {
-  return PACKED_INSTALL ? 'npx tokensaver search' : `node "${MODULE_DIR.split(path.sep).join('/')}/search.mjs"`;
+  // 与 read-guard 同口径(2026-12-05 方案 A):安装态不再给 `npx tokensaver`(本包无 bin 入口)。
+  return `node "${MODULE_DIR.split(path.sep).join('/')}/search.mjs"`;
 }
 
 /** 纯函数:依据历史与本次工具调用,决定是否注入。返回 {history, context?, accountTokens}。 */

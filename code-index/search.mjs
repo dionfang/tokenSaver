@@ -469,7 +469,7 @@ async function rerankCandidates(query, pool, firstStage, chunks) {
         process.stderr.write(`\r[rerank] ${done}/${pool.length}`);
       }
     }
-    await Promise.all(Array.from({ length: 4 }, worker)); // 并发 4(2026-11-14 回退 WHEA 保守化 4→2:根因=显卡供电线材已排除,恢复 v1.0.0 吞吐;ollama 服务端仍单队列)
+    await Promise.all(Array.from({ length: 4 }, worker)); // 并发 4(v1.0.0 原值;ollama 服务端单队列,并发只增加排队深度不增吞吐)
     process.stderr.write(`  模型:${rrModel}${failedCount ? `(失败${failedCount}已回退)` : ''}\n`);
     return results;
   } catch (e) {

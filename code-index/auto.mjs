@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 会话启动编排入口(各编辑器 hook 指向这里):
- *   保鲜判定(逐 root 的 git HEAD / 非 git 超 24h;当前路径向量缺失、模型不符或块签名过期)→ 需要时 build + 后台增量 embed(上次异常终止残留死 pid 锁时挂起自动续嵌,防 WHEA 再点火)→ 预热双模型。
+ *   保鲜判定(逐 root 的 git HEAD / 非 git 超 24h;当前路径向量缺失、模型不符或块签名过期)→ 需要时 build + 后台增量 embed(已有嵌入进程在跑则跳过)→ 预热双模型。
  * 项目无关:全部路径相对本文件;新项目由 init.mjs 生成指向此文件的 hook。
  * stdout 保持静默(hook 会按严格 JSON 校验 stdout),日志走 stderr;PID 锁防并发;失败不阻断会话。
  */
@@ -13,7 +13,7 @@ import { loadConfig, DATA_DIR, gitHeadOf } from './config.mjs';
 import { assessModelStatus } from './modelStatus.mjs';
 import { readVectorMeta, vectorStoreNeedsEmbed, wantEmbedModel } from './vectorStore.mjs';
 import { takeJsonLock, releaseJsonLock, spawnLogged } from './proc.mjs';
-import { embedBusy, embedCrashed, EMBED_CRASH_COOLDOWN_MS } from './embedGate.mjs'; // S4-F3 busy 判定单源化;embedCrashed=冷却期内的死 pid 锁(2026-11-16 起过期可接管)
+import { embedBusy } from './embedGate.mjs'; // S4-F3 busy 判定单源化(2026-12-05:崩溃冷却挡续嵌的 WHEA 纪律已删,根因为显卡供电线材且已排除)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const indexJson = path.join(DATA_DIR, 'index.json');
@@ -149,9 +149,6 @@ if (f.need) {
   if (buildCode === 0) {
     if (embedBusy()) {
       console.error('[index] 后台嵌入进程已在运行,跳过重复启动');
-    } else if (embedCrashed()) {
-      const min = Math.round(EMBED_CRASH_COOLDOWN_MS / 60000);
-      console.error(`[index] 上次嵌入异常终止且仍在 ${min} 分钟冷却期内,暂不自动续嵌;冷却结束后下次保鲜会接管。也可立即手动运行 node embed.mjs`);
     } else {
       const pid = spawnLogged(path.join(here, 'embed.mjs'), path.join(DATA_DIR, 'embed.log'), here).pid;
       console.error(`[index] 嵌入已转后台(pid ${pid},日志 data/embed.log;期间检索自动降级 bm25,完成后自动恢复)`);
