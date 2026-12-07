@@ -8,7 +8,7 @@
  * 采集:spawn memorix CLI `status --json` + `doctor --json`(只取 stdout,日志走 stderr;
  *   extractMemorixJson 防御性提取,B1 已实测闭环)。归一成面板灯契约:
  *   { installed, cliPath, embedding:{state,provider,dimensions}, observations:{total,active},
- *     data:{backend,healthy}, codeMemory:{files,symbols,edges,freshness,state}, maintenance:{pending,failed,state},
+ *     data:{backend,healthy}, codeMemory:{files,symbols,edges,freshness,state}, maintenance:{pending,failed,state,detail,workerAlive},
  *     conflicts:{found,state}, issues:[], mcp:{registered}, version }
  * 灯口径(照 hooksLamps):拿不到结果/未安装=absent 不判红;装了但嵌入 off=yellow(功能降级非故障)。
  * 纯函数 normalizeMemorixStatus 导出供单测(假 JSON 注入,不 spawn 真 CLI)。
@@ -177,8 +177,11 @@ export function memorixCliPackageVersion(cli, { readFile = (p) => JSON.parse(fs.
  *  storeReady(可选,true/false/null,2026-12-03 用户裁定):全局记忆库 ~/.memorix/data/memorix.db
  *  在盘且非空的真实探测结果。Memorix 全项目共用一个全局库,git 项目身份只是归属分区;
  *  非 git 目录绑不定项目时 doctor 报 backend=unknown,但只要全局库在且无确证损坏,
- *  记忆沉淀通道就是活的 ⇒ data 灯按「存储通道」判绿,不再恒黄(黄仅留给真没建过库的初始态)。 */
-export function normalizeMemorixStatus({ status = null, doctor = null, cli = null, mcpRegistered = false, endpointUp = null, storeReady = null } = {}) {
+ *  记忆沉淀通道就是活的 ⇒ data 灯按「存储通道」判绿,不再恒黄(黄仅留给真没建过库的初始态)。
+ *  workerAlive(可选,true/false/null,2026-12-06 用户裁定):后台维护 worker(serve 控制面)存活探测,
+ *  判据=~/.memorix/background.heartbeat 新鲜度(上游 30s 一写,进程退出自删)。null=探测不可得,
+ *  维护灯回落 doctor summary 可读性;workerHeartbeatAgeMs 供悬停文案(心跳距今毫秒)。 */
+export function normalizeMemorixStatus({ status = null, doctor = null, cli = null, mcpRegistered = false, endpointUp = null, storeReady = null, workerAlive = null, workerHeartbeatAgeMs = null } = {}) {
   const installed = !!(cli && (status || doctor));
   if (!installed) {
     return { installed: false, cliPath: cli ? `${cli.command} ${cli.args.join(' ')}`.trim() : null, mcp: { registered: mcpRegistered }, state: 'absent' };
@@ -240,22 +243,29 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
     affectsOverall: false, // 显式声明:新鲜度不参与健康聚合(供面板/单测断言,防后人又接回总灯)
     parserErrorState: parserErrors > 0 ? 'red' : 'green',
   };
-  // 维护任务:doctor.lifecycle.maintenance.summary + failedJobs[]
-  // 灯口径(2026-11-26 用户令修复,与 codeMemory stale 同理):上游对非 vector-backfill 的失败任务**没有重跑入口**
-  // (enqueue 里只有 vector-backfill 有 failed→pending 复活分支),失败记录按 DEFAULT_FAILED_HISTORY_RETENTION_MS
-  // 保留 30 天 → 任何一次瞬时失败(如人工并发写库撞 database is locked)都会让红灯常亮 30 天,而后继刷新早已成功。
-  // 故按「失败是否新鲜」判:24h 内有失败=red(真在出问题);更早的失败=red→yellow(未处置的历史残留,值得看一眼但不阻断);
-  // 无失败=green。failedJobs 缺失(老版本 CLI)时回落有失败即 red,不放宽。
+  // 维护任务灯(2026-12-06 用户裁定改口径):不再按 failed 历史判色——非 vector-backfill 失败任务无重跑入口、
+  // 记录留 30 天(上游 enqueue 前置 pruneCompletedHistory 自动老化),按失败判色只会让瞬时锁竞争的历史残渣
+  // 长期挂黄,而队列早已正常运转。改为**后台维护队列是否正常运行**:
+  //   workerAlive===true ⇒ green(维护 worker 跑在 serve 控制面里,心跳文件新鲜=进程活着、2s 轮询在消费队列);
+  //   workerAlive===false ⇒ red(心跳超期/缺失=worker 死了,pending 无人认领);
+  //   workerAlive===null(探测不可得,如老 CLI 无心跳文件且无进程信息)⇒ 回落 summary 可读性:
+  //     doctor 报得出 maintenance.summary=green,报不出=red(队列不可观测按异常处理)。
+  // failed/pending/completed/failedJobs 仍透传供悬停与排查,不参与判色。
   const maint = doctor?.lifecycle?.maintenance?.summary || {};
   const failedJobs = Array.isArray(doctor?.lifecycle?.maintenance?.failedJobs) ? doctor.lifecycle.maintenance.failedJobs : null;
-  const FRESH_FAILURE_MS = 24 * 60 * 60 * 1000;
-  let maintState = 'green';
-  if ((maint.failed ?? 0) > 0) {
-    const times = failedJobs ? failedJobs.map((j) => Number(j?.updatedAt)).filter(Number.isFinite) : [];
-    const fresh = times.some((t) => Number.isFinite(t) && Date.now() - t <= FRESH_FAILURE_MS);
-    maintState = !failedJobs ? 'red' : (fresh ? 'red' : 'yellow');
-  }
-  const maintenance = { pending: maint.pending ?? 0, failed: maint.failed ?? 0, completed: maint.completed ?? 0, state: maintState, ...failedJobs?.length ? { failedJobs: failedJobs.slice(0, 5) } : {} };
+  const hasSummary = !!doctor?.lifecycle?.maintenance?.summary;
+  const maintState = workerAlive === true ? 'green'
+    : workerAlive === false ? 'red'
+      : (hasSummary ? 'green' : 'red');
+  const maintDetail = workerAlive === true ? `后台维护进程运行中(心跳 ${Number.isFinite(workerHeartbeatAgeMs) ? Math.round(workerHeartbeatAgeMs / 1000) + 's 前' : '新鲜'})`
+    : workerAlive === false ? (workerHeartbeatAgeMs == null ? '后台维护进程心跳缺失(worker 未运行)' : `后台维护进程心跳超期(${Math.round(workerHeartbeatAgeMs / 1000)}s 前,worker 疑似死亡)`)
+      : (hasSummary ? '维护队列可读(无 worker 心跳探测)' : '维护队列不可观测(doctor 无 maintenance 数据)');
+  const maintenance = {
+    pending: maint.pending ?? 0, running: maint.running ?? 0, retrying: maint.retrying ?? 0,
+    failed: maint.failed ?? 0, completed: maint.completed ?? 0,
+    workerAlive, state: maintState, detail: maintDetail,
+    ...failedJobs?.length ? { failedJobs: failedJobs.slice(0, 5) } : {},
+  };
   // 冲突
   const conflictsFound = doctor?.conflicts?.found === true || (Array.isArray(status?.rules?.conflicts) && status.rules.conflicts.length > 0);
   const conflicts = { found: conflictsFound, state: conflictsFound ? 'red' : 'green' };
@@ -532,6 +542,34 @@ function probeMemorixStore({ home = os.homedir() } = {}) {
   } catch { return null; }
 }
 
+/** 后台维护 worker 存活探测(2026-12-06 用户裁定:维护灯改判「队列是否正常运行」)。
+ *  判据单源=~/.memorix/background.heartbeat:上游 serve 控制面每 30s 写一次
+ *  {pid,port,uptime,heartbeatAt},优雅退出时自删。维护 worker(MaintenanceJobWorker,2s 轮询
+ *  maintenance_jobs)就跑在这个进程里 ⇒ 心跳新鲜=worker 活着在消费队列。
+ *  阈值 90s=3 个心跳周期(容忍一次写失败/GC 停顿);文件缺失:background.json 存在(装过守护)⇒ false
+ *  (进程死了),连 background.json 都没有 ⇒ null(未部署守护,探测不可得,灯回落 summary 口径)。
+ *  返回 { alive: true/false/null, ageMs: number|null }。fail-open:读文件异常按 null。 */
+export const MEMORIX_WORKER_HEARTBEAT_STALE_MS = 90_000;
+export function probeMemorixWorker({ home = os.homedir(), now = Date.now() } = {}) {
+  try {
+    const hb = path.join(home, '.memorix', 'background.heartbeat');
+    let raw = null;
+    try { raw = fs.readFileSync(hb, 'utf8'); } catch { raw = null; }
+    if (raw != null) {
+      const j = JSON.parse(raw);
+      const t = Number(j?.heartbeatAt);
+      if (!Number.isFinite(t)) return { alive: null, ageMs: null };
+      const age = Math.max(0, now - t);
+      return { alive: age <= MEMORIX_WORKER_HEARTBEAT_STALE_MS, ageMs: age };
+    }
+    // 心跳缺失:装过守护(background.json 在)=进程死;从未部署=null 不可观测
+    try {
+      fs.statSync(path.join(home, '.memorix', 'background.json'));
+      return { alive: false, ageMs: null };
+    } catch { return { alive: null, ageMs: null }; }
+  } catch { return { alive: null, ageMs: null }; }
+}
+
 export async function collectMemorixStatus({ home = os.homedir(), resourcesPath = null, project = null, timeoutMs = 30_000, dataDir = null } = {}) {
   // project 解析单源(20261127):显式参数 > env > 配置 roots 首个 git 目录 > cwd。
   const proj = resolveMemorixProject({ project });
@@ -555,6 +593,8 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
   const endpointUp = await probeMemorixEndpoint({ home });
   const storeReady = probeMemorixStore({ home });
+  // 维护 worker 存活(2026-12-06):心跳文件直读,零 spawn;维护灯判据单源
+  const worker = probeMemorixWorker({ home });
   const extra = { mcpPerHost, autoPerHost, stalePerHost, ...(memoryLlm ? { memoryLlm } : {}), ...(distillProbe ? { distillProbe } : {}), ...(perProject ? { perProject } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
   // 2026-12-05 锁竞争治理(实弹:maintenance 任务因 database is locked 8/8 耗尽):
@@ -578,7 +618,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
     runAsync(cli, 'status', proj, timeoutMs),
     cachedDoctor ? Promise.resolve(cachedDoctor) : runAsync(cli, 'doctor', proj, timeoutMs).then((d) => { if (d) writeDoctorCache(d); return d; }),
   ]);
-  return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady }), ...extra };
+  return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady, workerAlive: worker.alive, workerHeartbeatAgeMs: worker.ageMs }), ...extra };
 }
 
 /** run 的异步版(2026-12-05 并行化):spawn 事件模型与 spawnSync 相同,Promise 包装供 Promise.all。 */

@@ -13,27 +13,27 @@
 <!-- code-index:v2 -->
 ## 代码检索纪律(节约 token)
 
-本项目已部署本地语义索引(工具在 `code-index`,项目资产在 `data`):
+本项目已部署本地语义索引(工具在 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/search.mjs"`,项目资产在 `C:/Users/Administrator/AppData/Local/TokenSaver/data`):
 
-1. **全局背景**:先读 `data/CODE_MAP.md`(架构速查模板,随使用逐步充实;或自行维护项目架构说明)
+1. **全局背景**:先读 `C:/Users/Administrator/AppData/Local/TokenSaver/data/CODE_MAP.md`(架构速查模板,随使用逐步充实;或自行维护项目架构说明)
 
-2. **无条件先走索引**:定位/阅读/修改代码前先执行至少一次 `cd code-index && node search.mjs <中英文关键词> --k 5`(默认混合检索,**不要加 --rerank**,精排要加载 reranker 会拖慢会话)。即使已有 file:行号也先检索核对;Grep 作补充。确需精排时再手动加 `--rerank`
+2. **无条件先走索引**:定位/阅读/修改代码前先执行至少一次 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/search.mjs" <中英文关键词> --k 5`(默认混合检索,**不要加 --rerank**,精排要加载 reranker 会拖慢会话)。即使已有 file:行号也先检索核对;Grep 作补充。确需精排时再手动加 `--rerank`
 
 3. 按返回的 `file:起-止行` 用 Read 精读目标区间(offset/limit);定位阶段禁止未检索就整文件通读 300 行以上的大文件。Cursor/ZCode/Qoder 下超上限的全量 Read 与 Bash 里 cat 整读大文件都会被钩子拦下:三端的全量 Read 都默认改写为语义最相关区间(按提问选段),选不出区间才拒绝(拒绝信息自带检索/区间读/grep 替代方案);改走检索+区间读;同一目标 5 分钟内重试一次即放行。**修改类任务改动完成后,对所涉及文件做一次较大范围复查**(捕捉跨中间件/跨函数的副作用)
 
-4. 派单/命令里的路径必须用正斜杠+引号(`cd "code-index"`):git bash 下不带引号的反斜杠路径会被转义吞掉
+4. 命令在任意目录可用(工具目录绝对路径 `node ...`),不要 cd 进安装目录的 node_modules;写路径用正斜杠加引号
 
 5. **模型状态提示(整句照抄,禁止截短)**:每轮 UserPromptSubmit 会注入一句以 `⚙ ` 开头的状态句——**注入的第一字符就是 ⚙,前面没有任何前缀文字**(2026-11-28 起早前缀已取消,不要在 ⚙ 前补任何字);轮内工具执行后可能再注入更新的一条(句首已是【本轮:…】,数字也已结算)。句首【】段按注入相位区分:**【上轮:模型名】**(UserPromptSubmit/会话开始注入——本轮请求尚未发出,取该会话最近完成轮实际服务的模型)与**【本轮:模型名】**(轮内工具后的注入——本轮实际路由到的真实模型);查无记录时该段省略。把 ⚙ 开头的**整句**原样附在每次回复末尾——从 ⚙ 一直到句末,包括句首【】段与"今日累计节约 … tokens，总计节约 … tokens"两段,一个字都不能省;只抄前半句、截掉数字段、或沿用前几轮数字都算违规。**以最新注入的那一条为准**,会话开始时注入的那句仅作首轮兜底。该句只含:句首【上轮/本轮:模型名】、是否启动成功、嵌入/精排/决策模型名、失败时的最可能原因,或成功时今日累计/总计两个 tokens 数(总计为全历史日求和)。不要加长、不要改写、不要拼接不同轮次的片段;没有这句输出时不得虚构
 
-6. **知识沉淀**:完成某文件的深挖/修复/排查后,若 `data/known-annotations.json` 无该文件条目,追加一条(格式:`"项目名/相对路径": "一句话职责+关键机制"`,≤50 字);仅真实读码理解后写入,禁止批量生成;写后必跑 `cd code-index && node annotationCheck.mjs` 体检——键必须命中索引路径(死链在 details.mjs 里永不显示,先改键名或删条),文本 ≤50 字,JSON 保持合法
+6. **知识沉淀**:完成某文件的深挖/修复/排查后,若 `C:/Users/Administrator/AppData/Local/TokenSaver/data/known-annotations.json` 无该文件条目,追加一条(格式:`"项目名/相对路径": "一句话职责+关键机制"`,≤50 字);仅真实读码理解后写入,禁止批量生成;写后必跑 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/annotationCheck.mjs"` 体检——键必须命中索引路径(死链在 details.mjs 里永不显示,先改键名或删条),文本 ≤50 字,JSON 保持合法
 
-7. **提交后保鲜**:执行 `git commit` 后,运行 `cd code-index && node auto.mjs`(HEAD 没变秒级跳过;有变更时 build 内联约 10s+嵌入转后台)——有 PostToolUse hook 的环境已自动做,重复触发零成本
+7. **提交后保鲜**:执行 `git commit` 后,运行 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/auto.mjs"`(HEAD 没变秒级跳过;有变更时 build 内联约 10s+嵌入转后台)——有 PostToolUse hook 的环境已自动做,重复触发零成本
 
-8. 索引保鲜由会话 hook 自动判定(git 仓库按 HEAD,非 git 目录 24h 回退;嵌入路径或模型变更则重嵌)。手动重建:`cd code-index && node build.mjs && node embed.mjs`。向量过期或切换嵌入模型时运行 `node embed.mjs`(只更新当前路径 data/vectors;维度不一致或 `--force` 时该目录全量),完成后以 `node code-index/status.mjs` 验证。所选嵌入路径(init --model-in ollama|local)拉起失败时检索降级 bm25;显式 `--mode bm25` 可主动选用
+8. 索引保鲜由会话 hook 自动判定(git 仓库按 HEAD,非 git 目录 24h 回退;嵌入路径或模型变更则重嵌)。手动重建:`node "C:/Program Files/TokenSaver/resources/node_modules/code-index/build.mjs" && node "C:/Program Files/TokenSaver/resources/node_modules/code-index/embed.mjs"`。向量过期或切换嵌入模型时运行 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/embed.mjs"`(只更新当前路径 data/vectors;维度不一致或 `--force` 时该目录全量),完成后以 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/status.mjs"` 验证。所选嵌入路径(init --model-in ollama|local)拉起失败时检索降级 bm25;显式 `--mode bm25` 可主动选用
 
 9. **文档英文**:`README.md` 与 code-index 的 `部署使用说明.txt` 在中文正文后各有一段英文译文。修改时保留英文段,并按改过的中文改对应英文。禁止删掉英文只留中文。
 
-10. **部署产物同步**:改了 `init.mjs` 的纪律段/输出纪律段/hooks、`output-diet.md` 等部署模板或 AGENTS.md 段规则后,先让测试全绿,再运行 `cd code-index && node deploySync.mjs` 校验一致性;不一致就重新运行 `node init.mjs` 全盘部署(幂等,会重写 hooks 与各仓 AGENTS.md),再跑门禁确认。门禁未过不得声称部署已与代码库一致。**增删/改名用户级 hooks 转发器时,必须同步 `init.mjs` 与 `uninit.mjs` 两处部署/清理逻辑**:先登记 `init.mjs` 的 `USER_FORWARDER_FILES` 单源清单(uninit 清理与 deploySync 门禁都从这里取),漏登记会被 deploySync 拦下(安装⊆登记、卸载≡登记,卸载残留/手抄漂移都算不过)
+10. **部署产物同步**:改了 `init.mjs` 的纪律段/输出纪律段/hooks、`output-diet.md` 等部署模板或 AGENTS.md 段规则后,先让测试全绿,再运行 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/deploySync.mjs"` 校验一致性;不一致就重新运行 `node "C:/Program Files/TokenSaver/resources/node_modules/code-index/init.mjs"` 全盘部署(幂等,会重写 hooks 与各仓 AGENTS.md),再跑门禁确认。门禁未过不得声称部署已与代码库一致。**增删/改名用户级 hooks 转发器时,必须同步 `init.mjs` 与 `uninit.mjs` 两处部署/清理逻辑**:先登记 `init.mjs` 的 `USER_FORWARDER_FILES` 单源清单(uninit 清理与 deploySync 门禁都从这里取),漏登记会被 deploySync 拦下(安装⊆登记、卸载≡登记,卸载残留/手抄漂移都算不过)
 
 11. **实验数据保护**:`agent_reports/`(A/B 实验结果 ab-logs 等,2026-11-07 自 data/ab 迁入、2026-11-11 自 test/ab/result 迁入;2026-11-14 用户定:全部本地资产不入 git)等实验目录里是唯一的原始证据,删了不可再生且**无版本控制兜底**(git 里已取消追踪):禁止 `git clean -x/-X`、`rm -rf agent_reports` 这类顺手清理;要重跑实验就直接覆盖写(`prepare` 只清任务工作目录),确需清理先征得用户同意
 
