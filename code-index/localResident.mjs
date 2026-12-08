@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted, RESIDENT_PORT, PACKED_INSTALL } from './config.mjs';
+import { DATA_DIR, HF_CACHE_DIR, loadConfig, OLLAMA_KEEP_ALIVE, decisionLocalWanted, RESIDENT_PORT, PACKED_INSTALL, SANDBOX } from './config.mjs';
 import { loadLocalReranker, scorePair } from './localRerank.mjs'; // loadLocalRerankerSafe 内部也用(动态 import 防 wasm 机提前触原生)
-import { pidAlive, spawnLogged } from './proc.mjs';
+import { pidAlive, spawnLogged, findNodeScriptProcesses } from './proc.mjs';
 import { createShutdownGuard, SHUTDOWN_AUTH_TOKEN, SHUTDOWN_TOKEN_HEADER, readShutdownToken } from './shutdownToken.mjs'; // 控制通道鉴权单源(2026-12-04 S1-N1)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -251,19 +251,44 @@ export async function stopLocalResident() {
     if (pidAlive(state.pid)) {
       try { process.kill(state.pid); } catch { /* 已退出 */ }
     }
+  } else {
+    // 状态 pid 死了/缺状态文件但可能有活进程(2026-12-08 修):昨晚实锤——启动器 pid(20924)与真正监听
+    // 端口的真身(10856)对不上,状态 pid 死后旧实现只删状态文件,真身留在端口上白占 ~1.7GB。
+    // 现按「本模块目录下的 localResident.mjs」枚举兜底杀(排除本进程自己),失败静默(fail-open)。
+    try {
+      const found = findNodeScriptProcesses({ scriptNames: ['localResident.mjs'], moduleDir: here });
+      for (const p of found) {
+        if (p.pid === process.pid) continue;
+        try { process.kill(p.pid); } catch { /* 已退出 */ }
+      }
+    } catch { /* 枚举失败:保持旧行为(fail-open) */ }
   }
   try { fs.unlinkSync(STATE_PATH); } catch { /* 没有状态文件 */ }
 }
 
 function startDetached() {
+  // 测试闸门(2026-12-07,测试卫生教训:链上套件曾无声拉起真实常驻进程各 ~1.7GB):
+  // 沙盒环境默认拒绝拉起;需真实拉起的测试/脚本必须显式授权(=CODE_INDEX_ALLOW_RESIDENT_START=1)。
+  // 沙盒外(生产/CLI/嵌入脚本)不受影响。
+  if (residentStartForbidden()) {
+    throw new Error('测试沙盒未授权拉起常驻(CODE_INDEX_ALLOW_RESIDENT_START=1 才可拉)');
+  }
   try { return spawnLogged(path.join(here, 'localResident.mjs'), LOG_PATH, here).pid; }
   catch (e) { console.error(`[warn] localResident 拉起失败:${e && e.message ? e.message : e}`); throw e; } // S7-9:拉起失败补告警
 }
 
+/** 测试闸门判定(纯函数,供单测):沙盒环境且未显式授权拉起 → true(禁止)。生产环境恒 false。 */
+export function residentStartForbidden(env = process.env, sandboxFlag = SANDBOX) {
+  if (!sandboxFlag) return false; // 非沙盒(生产/CLI/嵌入)不拦
+  return String(env.CODE_INDEX_ALLOW_RESIDENT_START || '').trim() !== '1';
+}
+
 /** 保证与当前 config 模型一致的常驻进程在跑。返回 /health;超时或失败为 null。
  *  retryDecision(2026-11-08,预热路径专用):常驻匹配但决策模型未就绪时,停旧拉新重试一次
- *  (决策模型只在常驻启动时加载,不重启就永远弃权);嵌入/精排正常时仅 warm 传 true,其余调用方默认不打断。 */
-export async function ensureLocalResident(onInfo = () => {}, { retryDecision = false } = {}) {
+ *  (决策模型只在常驻启动时加载,不重启就永远弃权);嵌入/精排正常时仅 warm 传 true,其余调用方默认不打断。
+ *  waitMs(2026-12-07):等待就绪上限,默认 180000(原行为不变);嵌入脚本传较短值,常驻拉不起时尽快
+ *  退回本进程加载,不让批量嵌入在启动阶段干等。 */
+export async function ensureLocalResident(onInfo = () => {}, { retryDecision = false, waitMs = 180000 } = {}) {
   const state = readStateFile();
   if (state && pidAlive(state.pid) && modelsMatch(state)) {
     const health = await waitReady(180000);
@@ -292,9 +317,14 @@ export async function ensureLocalResident(onInfo = () => {}, { retryDecision = f
   try {
     const pid = startDetached();
     onInfo(`[info] 已分离 local 常驻进程(pid ${pid}),模型留在该进程供后续检索复用。日志 data/local-resident.log`);
-    const health = await waitReady(180000, pid);
+    const health = await waitReady(waitMs, pid);
     if (!health?.ready) onInfo('[fail] local 常驻进程在时限内没有完成加载');
     return health;
+  } catch (e) {
+    // 拉起失败走契约(2026-12-07 闸门落地时补):「超时或失败为 null,不抛不挂」——含测试闸门的拒绝,
+    // 也含 spawn 环境级失败;调用方(warm/modelStatus/embed)本就按 null 判失败,不新增崩溃面。
+    if (e && /未授权拉起常驻/.test(String(e.message))) onInfo(`[info] ${e.message}`);
+    return null;
   } finally {
     releaseStart();
   }

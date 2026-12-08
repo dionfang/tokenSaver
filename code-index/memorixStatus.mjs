@@ -8,7 +8,8 @@
  * 采集:spawn memorix CLI `status --json` + `doctor --json`(只取 stdout,日志走 stderr;
  *   extractMemorixJson 防御性提取,B1 已实测闭环)。归一成面板灯契约:
  *   { installed, cliPath, embedding:{state,provider,dimensions}, observations:{total,active},
- *     data:{backend,healthy}, codeMemory:{files,symbols,edges,freshness,state}, maintenance:{pending,failed,state,detail,workerAlive},
+ *     data:{backend,healthy}, codeMemory:{files,symbols,edges,freshness}, codeGraph:{state,indexedAt,detail}(刷新图谱灯,不进总灯),
+ *     maintenance:{pending,failed,state,detail,workerAlive},
  *     conflicts:{found,state}, issues:[], mcp:{registered}, version }
  * 灯口径(照 hooksLamps):拿不到结果/未安装=absent 不判红;装了但嵌入 off=yellow(功能降级非故障)。
  * 纯函数 normalizeMemorixStatus 导出供单测(假 JSON 注入,不 spawn 真 CLI)。
@@ -243,6 +244,24 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
     affectsOverall: false, // 显式声明:新鲜度不参与健康聚合(供面板/单测断言,防后人又接回总灯)
     parserErrorState: parserErrors > 0 ? 'red' : 'green',
   };
+  // 「刷新图谱」灯(2026-12-07 用户需求:维护灯只判维护进程存活后,图谱刷新结果单列一盏)。
+  // 判据=doctor.codeMemory 的索引结果,**不读维护队列的 failed 计数**——那批 codegraph-refresh 失败是
+  // 瞬时锁竞争留下的历史残渣(记录 30 天老化),按它判色会重演维护灯「长期挂色」的老问题。
+  //   green:建过图谱(files>0)且无语义解析失败;
+  //   red:从未建过(files 缺失/为 0),或语义解析失败(parserErrors>0,注入的上下文不完整);
+  //   absent:未安装(memorixLamps 未安装分支给出)。
+  // **不设黄档**:上游没有周期性刷新——自动刷新只在 serve 启动时触发一次(索引超 10 分钟即入队),
+  // 之后代码再改图谱也不动,直到下次重启或点「立即同步」。按「超时变黄」判色会让这盏灯在每次重启
+  // 10 分钟后永久挂黄(同 2026-11-26 取消旧图谱灯的原因)。灯只答「图谱刷新功能是否正常」,
+  // 新鲜度只进悬停文案。
+  // 不进总灯聚合(同 parserErrorState 之外的图谱数据,2026-11-26 用户裁定)。
+  const graphIndexedAt = typeof cm.indexedAt === 'string' && cm.indexedAt ? cm.indexedAt : null;
+  const graphState = parserErrors > 0 || !cm.files ? 'red' : 'green';
+  const codeGraph = {
+    state: graphState, indexedAt: graphIndexedAt, parserErrors, affectsOverall: false,
+    detail: graphState === 'red' ? (parserErrors > 0 ? `语义解析失败 ${parserErrors} 个文件(注入上下文不完整)` : '图谱未建立')
+      : `图谱已建立(索引时间 ${formatClock(Date.parse(graphIndexedAt)) ?? '未知'})`,
+  };
   // 维护任务灯(2026-12-06 用户裁定改口径):不再按 failed 历史判色——非 vector-backfill 失败任务无重跑入口、
   // 记录留 30 天(上游 enqueue 前置 pruneCompletedHistory 自动老化),按失败判色只会让瞬时锁竞争的历史残渣
   // 长期挂黄,而队列早已正常运转。改为**后台维护队列是否正常运行**:
@@ -285,7 +304,7 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
     : (parts.includes('red') || parts.includes('yellow') ? 'yellow' : 'green');
   return {
     installed: true, cliPath: `${cli.command} ${cli.args.join(' ')}`.trim(), source: cli.source,
-    embedding, observations, data, codeMemory, maintenance, conflicts,
+    embedding, observations, data, codeMemory, codeGraph, maintenance, conflicts,
     issues: issues.slice(0, 10), mcp: { registered: mcpRegistered }, version, state,
   };
 }
@@ -340,7 +359,7 @@ export function memorixMcpStalePerHost({ home = os.homedir(), appData = path.joi
  *  支持端的口径(用户裁定):该工具有 auto 虚拟条目 + 快照里有带 Key 的路由供应商 + 代理在跑 = 绿;
  *    有条目与供应商但代理没跑 = 红(代理离线);缺可路由供应商 = 黄(未配置供应商)。
  *  返回 {zcode,qoder,cursor,trae} 各 green/yellow/red/absent。纯读快照+探活,fail-open。 */
-export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probeProxy = null, home = os.homedir() } = {}) {
+export async function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probeProxy = null, home = os.homedir(), healthFn = null } = {}) {
   // 支持 auto 档动态模型路由的宿主:注册表派生(HostSpec.routing.supported,阶段三 2026-12-04;此前为手抄清单)。
   // 准入(2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种 auto 虚拟条目并由本地代理透传做难度定档与换模型。
   // **不在此表的宿主(Cursor/TRAE)恒灰**:Cursor 本就不走 auto;TRAE 的模型清单在服务端、本地取不到。
@@ -372,14 +391,14 @@ export function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probe
   const entryCtx = { home, dataDir: dir, defaultHome: os.homedir(), resolveZcodeV2Dir, isAutoModelName };
   const autoEntry = {};
   for (const h of AUTO_SUPPORTED) autoEntry[h] = HOSTS[h].routing.hasAutoEntry(entryCtx) === true;
-  // 代理可达性:注入 probeProxy 供单测;默认用 proxy.pid 判活(与 proxyKeepalive 同口径,pid 在且进程活≈可达)
+  // 代理可达性:注入 probeProxy 供单测;默认走 proxyKeepalive 的身份对账单源(2026-12-08 修)——
+  // 原先此处裸读 proxy.pid 只判「pid 活着」且不校验 port,pid 被复用时会把无关进程认成代理而亮假绿灯。
+  // 三态:对账相符=绿;/health 回报的接入 pid ≠ 登记 pid(登记失真)=红;端口不通/身份不可辨=红(代理离线)。
   let proxyUp = false;
   if (typeof probeProxy === 'function') proxyUp = !!probeProxy(proxyPort);
   else {
-    try {
-      const pj = JSON.parse(fs.readFileSync(path.join(dir, 'usage', 'proxy.pid'), 'utf8'));
-      if (pj?.pid) { try { process.kill(pj.pid, 0); proxyUp = true; } catch { proxyUp = false; } }
-    } catch { proxyUp = false; }
+    const { proxyIdentityUp } = await import('./proxyKeepalive.mjs'); // 懒加载:proxyKeepalive 不反向依赖本文件,无环
+    proxyUp = (await proxyIdentityUp(dataDir, proxyPort, { healthFn })) === true;
   }
   for (const h of AUTO_SUPPORTED) {
     if (!autoEntry[h]) { out[h] = 'yellow'; continue; }        // 未注入 auto 入口(点「修复」可补)
@@ -579,7 +598,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   const mcpPerHost = memorixMcpPerHost({ home });
   // 入口漂移(2026-12-05 B 方案):期望入口与「修复」写入侧同解析器 ⇒ 灯黄 ⇔ 点修复会改写条目
   const stalePerHost = memorixMcpStalePerHost({ home });
-  const autoPerHost = autoRoutePerHost({ dataDir });
+  const autoPerHost = await autoRoutePerHost({ dataDir });
   // [memory.llm] 蒸馏 LLM 配置回显(2026-11-30 起单源;托盘面板回显用,平铺只读无 key)
   const memoryLlm = memorixMemoryLlmConfig({ home });
   // 蒸馏端点探活(2026-12-05 假绿修复):配置齐才探,30min 缓存;结果只进快照 distillProbe 位。
@@ -621,6 +640,11 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady, workerAlive: worker.alive, workerHeartbeatAgeMs: worker.ageMs }), ...extra };
 }
 
+/** ISO 时间串 → 本地 HH:MM(图谱灯悬停用);解析不出返回 null,调用方自兜底。 */
+function formatClock(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : null;
+}
+
 /** run 的异步版(2026-12-05 并行化):spawn 事件模型与 spawnSync 相同,Promise 包装供 Promise.all。 */
 function runAsync(cli, sub, proj, timeoutMs) {
   return new Promise((resolve) => {
@@ -640,7 +664,7 @@ function runAsync(cli, sub, proj, timeoutMs) {
  *    失败把 worker 打疲,重启即重建 worker 队列;无守护(未受管/健康探测失败)时跳过不报错;
  *  ③codegraph refresh 排队(当前 project)——图谱刷新任务显式补一发。
  *  只读探测+受管重启,不碰用户数据;exit 恒 0,结果走 stdout JSON。 */
-export async function runMemorixMaintenance({ home = os.homedir(), dataDir = null, project = null, resourcesPath = null, spawnFn = null } = {}) {
+export async function runMemorixMaintenance({ home = os.homedir(), dataDir = null, project = null, resourcesPath = null, spawnFn = null, collectFn = null } = {}) {
   const steps = [];
   for (const f of ['memorix-doctor-cache.json', 'memorix-distill-probe-cache.json']) {
     if (!dataDir) continue;
@@ -660,7 +684,42 @@ export async function runMemorixMaintenance({ home = os.homedir(), dataDir = nul
   else steps.push({ step: 'background-restart', ok: false, detail: 'memorix cli not found' });
   const proj = resolveMemorixProject({ project, home });
   if (cli) steps.push(await runStep('codegraph-refresh', ['codegraph', 'refresh', '--cwd', proj], { cwd: proj }, 60_000));
-  return { ok: steps.every((s) => s.ok), steps };
+  // 维护后健康判定(2026-12-08 用户裁定「文案安静,只异常提示」):
+  //   不再用 steps 的返回码定文案——codegraph-refresh 是「排队」动作,rc≠0 多为瞬时锁竞争(database is
+  //   locked),本体仍健康,按 rc 判会误报「部分失败」(20261208 实拍:灯全绿却红字)。改为维护后**重采一次**
+  //   状态(步骤①已清 doctor TTL 缓存,采到新鲜数据),用与卡片总灯**同源**的 state 客观反映运行状态。
+  //   steps 原样保留,降级为悬停排查信息(各步 rc 仍可见),不参与文案判定。
+  //   collectFn 注入供单测(默认 collectMemorixStatus,真 spawn,约 5-7s,在 180s 超时内)。
+  let health;
+  try {
+    const snap = collectFn
+      ? await collectFn({ home, dataDir, project: proj, resourcesPath })
+      : await collectMemorixStatus({ home, dataDir, project: proj, resourcesPath });
+    health = summarizeMaintenanceHealth(snap);
+  } catch (e) {
+    health = { state: 'err', headline: '记忆维护后状态采集失败', abnormal: [{ name: '状态采集', state: 'red', detail: String(e?.message || e) }] };
+  }
+  return { ok: health.state === 'ok', steps, health };
+}
+
+/** 把归一后的 memorix 状态快照压成「维护后健康」摘要(2026-12-08)。
+ *  state 直接取快照总灯 state(green→ok / yellow→warn / red·absent→err),**不另造判据**——与卡片总灯必然一致。
+ *  abnormal 列出非绿子灯(短名+detail,复用各灯单源文案),供面板异常时悬停定位;总灯 green 时面板不展示,
+ *  故 codeGraph/distill 这类不进总灯聚合的灯异常不会打扰(卡片自己亮红即可)。子灯名与面板 setLamp 短名对齐。 */
+export function summarizeMaintenanceHealth(snap) {
+  const s = snap?.state;
+  const state = s === 'green' ? 'ok' : s === 'yellow' ? 'warn' : 'err';
+  const headline = state === 'ok' ? '记忆维护完成' : state === 'warn' ? '记忆服务部分异常' : (s === 'absent' ? '未检测到 Memorix' : '记忆服务异常');
+  const abnormal = [];
+  if (!snap || s === 'absent') return { state, headline, abnormal };
+  const push = (name, st, detail) => { if (st && st !== 'green' && st !== 'absent') abnormal.push({ name, state: st, detail: detail || '' }); };
+  push('存储记忆', snap.data?.state, snap.data?.backend ? `后端 ${snap.data.backend}` : '');
+  push('嵌入端点', snap.embedding?.state, '');
+  push('维护', snap.maintenance?.state, snap.maintenance?.detail);
+  push('冲突', snap.conflicts?.state, snap.conflicts?.found ? '检测到冲突' : '');
+  push('刷新图谱', snap.codeGraph?.state, snap.codeGraph?.detail);
+  if (snap.codeMemory?.parserErrorState === 'red') push('语义解析', 'red', `解析失败 ${snap.codeMemory.parserErrors ?? 0} 个文件`);
+  return { state, headline, abnormal };
 }
 
 // ---------- CLI 入口 ----------

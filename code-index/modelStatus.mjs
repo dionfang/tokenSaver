@@ -1275,11 +1275,18 @@ function likelyReason(p, emb, rr) {
     const g = readEmbedProgress();
     return g ? `向量索引嵌入中 ${g.done}/${g.total}(${g.pct}%)` : '向量索引正在建立';
   };
+  // 嵌入进行中(有活着的嵌入进程且索引未完成):是后台任务在跑,不是坏点,原因链里不得抢占真正坏点的位置
+  const embedding = !!(p.embedPid && !p.indexOk);
   if (p.modelIn === 'local') {
-    if (p.embedPid && !p.indexOk) return embedProgress();
+    // 嵌入进行中不是坏点(2026-12-07 修「切 CPU 模式后常驻三模型已就绪仍报未启动」):旧实现把它排在
+    // 原因链首位,把真正的坏点(常驻未拉起/权重缺失/决策未就绪)全部盖住——常驻 ready 后状态句仍挂
+    // 「嵌入中 X/Y」直到跑完。现下移为兜底:下面的坏点全部排除后才报,且明示属正常后台任务。
     if (!p.chunks) return '代码块清单未建立';
     if (p.indexError) return 'index.json 无法解析';
-    if (!p.indexOk) return 'local 向量索引未建立,检索降级 bm25';
+    // 嵌入进行中索引必然未建立,这不是坏点(2026-12-07):旧实现在此直接返回「向量索引未建立」,
+    // 把常驻未拉起/权重缺失等真正坏点全部盖住——常驻 ready 后状态句仍挂这句直到嵌入跑完。
+    // 现嵌入在跑时继续往下找真正原因;无嵌入进程时索引缺失仍是真降级,照旧报出。
+    if (!p.indexOk && !embedding) return 'local 向量索引未建立,检索降级 bm25';
     if (p.backend !== 'local' || p.indexModel !== p.models.localEmbedding) return `索引仍是 ${p.indexModel || p.backend || '旧路径'},尚未切换到 local`;
     // 签名过期 ≠ 检索失败(2026-11-11):快照自洽时 search 用嵌入快照继续向量检索;
     // 只有快照也坏了(向量与块清单错位且无法切快照)才是真降级。嵌入进行中同理(部分快照自洽可用)。
@@ -1288,17 +1295,18 @@ function likelyReason(p, emb, rr) {
     if (!p.localRerankerReady) return `精排模型 ${p.models.localReranker} 的权重不在 hf-cache`;
     if (!p.residentReady) return 'local 常驻进程未拉起';
     if (p.decisionWanted === true && p.decisionOk !== true) return `决策模型 ${p.models.localDecision} 拉起失败(判定弃权 fail-open)`;
+    if (p.embedPid && !p.indexOk) return `${embedProgress()}(正常后台任务,模型已就绪)`;
     return 'local 嵌入模型未就绪';
   }
   if (p.ollama === 'down') return 'Ollama 未启动';
   if (p.ollama === 'process-only') return `Ollama 没有在 ${p.base} 响应`;
-  if (p.embedPid && !p.indexOk) return embedProgress();
+  // 嵌入进行中同样下移为兜底(2026-12-07,与 local 分支同序):模型掉线/未下载须先于「嵌入中」报出
   if (p.embedInstalled === null || p.rerankInstalled === null) return 'Ollama 未响应,无法确认模型是否已下载';
   if (p.embedInstalled === false) return `嵌入模型 ${emb} 未下载`;
   if (p.rerankInstalled === false) return `精排模型 ${rr} 未下载`;
   if (!p.chunks) return '代码块清单未建立';
   if (p.indexError) return 'index.json 无法解析';
-  if (!p.indexOk) return '向量索引未建立';
+  if (!p.indexOk && !embedding) return '向量索引未建立';
   if (p.backend === 'local') return `当前索引是 ${p.indexModel},与配置的 ollama 嵌入路径不一致`;
   if (p.indexModel !== emb) return `索引模型 ${p.indexModel} 与配置的嵌入模型不一致`;
   if (p.signatureStale && p.snapshotOk === false) return '向量与嵌入快照不一致,检索已降级 bm25';
@@ -1311,6 +1319,7 @@ function likelyReason(p, emb, rr) {
     if (p.decisionInstalled !== true) return `决策模型 ${p.models.decision} 未下载`;
     if (p.decisionRunning !== true) return `决策模型 ${p.models.decision} 未拉起`;
   }
+  if (p.embedPid && !p.indexOk) return `${embedProgress()}(正常后台任务,模型已就绪)`;
   return '模型未就绪';
 }
 

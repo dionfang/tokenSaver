@@ -269,6 +269,11 @@ async function makeEmbedder() {
   }
   if (backend === 'local') {
     const MODEL_ID = loadConfig().models.localEmbedding;
+    // 先拉常驻再选加载方式(2026-12-07 修「切换模式后常驻空档」):切模式会停掉旧常驻,而新常驻此前要等
+    // 「嵌入跑完」或「下次检索」才被拉起——嵌入期间面板三灯全黄。现在嵌入启动时顺带拉起(最多等 90s),
+    // 成功即走下方复用分支,全程只有常驻里一份模型;超时/失败照旧退回本进程加载,嵌入不因此失败。
+    // 并发安全:ensureLocalResident 自带「正在拉起」锁,与预热脚本同时拉也不会起两个常驻。
+    await ensureLocalResident((m) => console.log(`[info] ${m}`), { waitMs: 90_000 });
     const hostedProbe = await residentEmbed(['dim probe']);
     if (hostedProbe?.[0]?.length) {
       const dim = hostedProbe[0].length;

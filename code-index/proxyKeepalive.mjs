@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { DATA_DIR, PROXY_PORT, QODER_USER_DIR } from './config.mjs';
@@ -57,6 +58,37 @@ export function proxyPidAlive(dataDir = DATA_DIR, port = PROXY_PORT) {
   if (Number.isFinite(Number(rec.ts)) && Date.now() - Number(rec.ts) > 24 * 3600 * 1000) return false;
   if (Number(rec.port) !== port) return false;
   return true;
+}
+
+/** 登记记录与「此刻真正接入端口的进程」是否为同一个。
+ *  proxyPidAlive 只回答「登记的 pid 还活着」——pid 被别的进程复用时,活着的是顶替者而不是登记的那个代理。
+ *  真实代理的 GET /health 回报自己的 pid(环回 ~10ms),拿它对账才是「登记 pid = 真实接入进程」的硬证。
+ *  返回 true(对得上)/false(端口通但 pid 不符 = 登记失真)/null(端口不通或拿不到 /health,身份不可辨)。 */
+export async function proxyIdentityUp(dataDir = DATA_DIR, port = PROXY_PORT, { healthFn = null } = {}) {
+  const rec = readJson(proxyPidPath(dataDir));
+  if (!rec || !Number.isFinite(Number(rec.pid))) return null;
+  const health = healthFn ? await healthFn(port) : await proxyHealth(port);
+  return health ? Number(health.pid) === Number(rec.pid) : null;
+}
+
+/** 代理 /health(环回)。拿不到 JSON 返回 null。timeoutMs 为请求超时。 */
+export function proxyHealth(port = PROXY_PORT, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; resolve(v); };
+    let req;
+    try {
+      req = http.request({ host: '127.0.0.1', port, path: '/health', method: 'GET', timeout: timeoutMs }, (res) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { if (buf.length < 8192) buf += c; });
+        res.on('end', () => { try { finish(JSON.parse(buf)); } catch { finish(null); } });
+      });
+    } catch { finish(null); return; }
+    req.on('timeout', () => { try { req.destroy(); } catch { /* 已断 */ } finish(null); });
+    req.on('error', () => finish(null));
+    try { req.end(); } catch { finish(null); }
+  });
 }
 
 /** 端口探测:本地环回,连上/被拒都是毫秒级。 */
@@ -173,12 +205,22 @@ export async function ensureProxyRunning({
   models = null,
   probeTimeoutMs = 300,
   waitReadyMs = READY_WAIT_MS,
+  healthFn = null,
 } = {}) {
   try {
     const list = models || virtualProviderModels({});
     const judge = shouldEnsureProxy(payload || {}, { models: list });
     if (!judge.needed) return { state: 'skipped', reason: judge.reason };
-    if (proxyPidAlive(dataDir, port)) return { state: 'running', reason: 'pid 文件在且进程活着(端口相符)', via: 'pid' };
+    if (proxyPidAlive(dataDir, port)) {
+      // 身份对账(2026-12-08 修):pid 活着 ≠ 它就是登记的那个代理(pid 复用)。拿 /health 回报的真实监听 pid 对账,
+      // 对不上 = 登记失真:不认这条登记,删掉它再按端口实况走(端口通=有实例在服务,不通=重拉),不把失真登记当「在跑」。
+      const ident = await proxyIdentityUp(dataDir, port, { healthFn });
+      if (ident === false) {
+        try { fs.unlinkSync(proxyPidPath(dataDir)); } catch { /* 已被清 */ }
+      } else {
+        return { state: 'running', reason: ident === true ? 'pid 文件在且进程活着(身份对账相符)' : 'pid 文件在且进程活着(端口相符)', via: 'pid' };
+      }
+    }
     if (await probeProxy(port, probeTimeoutMs)) return { state: 'running', reason: '端口已在监听', via: 'probe' };
     const guard = readJson(respawnGuardPath(dataDir));
     if (guard && Date.now() - Number(guard.at || 0) < RESPAWN_COOLDOWN_MS) {
@@ -218,9 +260,15 @@ export function recordPayloadKeys(payload, { dataDir = DATA_DIR, file = null, mi
 // ---------- CLI:node proxyKeepalive.mjs --ensure(20261120 托盘死亡重拉看护配套) ----------
 // 托盘 60s 周期兜底调本入口(空载荷=无条件保活③),钩子链断(如 hook-relay 缺件)时保活不再依赖钩子。
 // fail-open:任何异常都输出 JSON 且 exit 0,绝不阻塞托盘周期。
+// --port <n>(2026-12-08):可选,仅供测试把保活指向临时端口。不传 = 本形态默认端口(托盘调用不传,行为不变)。
+// 由来:契约测试原先直接跑 `--ensure` 落在 dev 布局的 8117 上,端口无代理时会真的分离拉起一个 dev 代理
+// (N201 同类:套件无声拉起长驻进程)。
 const __directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (__directRun && process.argv.includes('--ensure')) {
-  ensureProxyRunning({})
+  const portArgIdx = process.argv.indexOf('--port');
+  const portArg = portArgIdx >= 0 ? Number(process.argv[portArgIdx + 1]) : NaN;
+  const ensurePort = Number.isInteger(portArg) && portArg > 0 && portArg < 65536 ? portArg : PROXY_PORT;
+  ensureProxyRunning({ port: ensurePort })
     .then((r) => process.stdout.write(JSON.stringify(r) + '\n'))
     .catch((e) => process.stdout.write(JSON.stringify({ state: 'failed', reason: String(e?.message || e) }) + '\n'))
     .finally(() => process.exit(0));

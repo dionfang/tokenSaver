@@ -93,7 +93,7 @@ export function resolveLayout({
   const hfCacheDir = packed
     ? path.join(homedir, '.tokensaver', 'hf-cache')
     : path.join(moduleAbs, 'hf-cache');
-  return { dataDir, hfCacheDir, packed, ignoredDataEnv };
+  return { dataDir, hfCacheDir, packed, ignoredDataEnv, sandbox };
 }
 
 const layout = resolveLayout({ moduleDir: MODULE_DIR, cwd: process.cwd() });
@@ -102,6 +102,9 @@ export const DATA_DIR = layout.dataDir;
 /** transformers.js 模型缓存。权重超过远程单文件限制,不入库。 */
 export const HF_CACHE_DIR = layout.hfCacheDir;
 export const PACKED_INSTALL = layout.packed;
+/** 沙盒双键制的一键(2026-12-07 导出,消费方 localResident 测试闸门):env 显式 CODE_INDEX_SANDBOX=1。
+ *  生产/安装态恒 false。真源仍是 layout() 里的同一次读取,不重算。 */
+export const SANDBOX = layout.sandbox;
 
 /**
  * 监听端口按形态固定分域(2026-12-03 用户裁定):CLI=8117/8118,客户端安装态=8119/8120。
