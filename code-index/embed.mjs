@@ -333,7 +333,14 @@ async function makeEmbedder() {
     const onnxProbe = await import('./onnxProbe.mjs');
     let useWasm = false; // 20261120:原生崩⇒纯 wasm 后路(wasmEmbed 接管);'cpu' 不是出路——transformers v4 node 的 cpu EP 仍走 onnxruntime-node 原生库,该机必崩(干净文件复锤)
     const pKey = onnxProbe.probeKey();
+    // 20261210-S14-N5:fail 结论(带原因)也在缓存里(TTL 30min)——residentProbe 先探 fail 落缓存后,
+    // embed 批嵌免重跑探针,但批嵌语义是「fail 即退出」不能照旧当 native 用:action=fail 单独分支。
     const pCache = onnxProbe.readProbeCache(DATA_DIR, pKey);
+    if (pCache && pCache.action === 'fail') {
+      console.error(`[err] onnx native 探针 fail(缓存,TTL 内):${pCache.reason || '无原因留痕'}`);
+      console.error('      本次嵌入失败,检索降级 bm25。不改换 Ollama 路径。');
+      process.exit(1);
+    }
     if (pCache) {
       if (pCache.action === 'wasm') { useWasm = true; console.log('[info] onnx 探针缓存:native 曾静默崩溃/超时 → 纯 wasm 后路(wasmEmbed 接管)'); }
       else console.log('[info] onnx 探针缓存:native 可用');

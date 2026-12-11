@@ -19,7 +19,7 @@ export function readConfigSummary() {
   return {
     roots: Array.isArray(cfg.roots) ? cfg.roots.filter((r) => typeof r === 'string' && r) : [],
     modelIn: cfg.modelIn === 'ollama' ? 'ollama' : 'local',
-    // auto 档入站协议(2026-11-30 V4):归一单源 virtualProvider.normalizeAutoProtocol(responses 别名/
+    // auto 动态路由协议(2026-11-30 V4):归一单源 virtualProvider.normalizeAutoProtocol(responses 别名/
     // 非法值回落 anthropic),面板回显不再直读 config 复述归一逻辑。
     autoProtocol: normalizeAutoProtocol(cfg.autoProtocol) || 'anthropic',
     models: cfg.models ?? {},

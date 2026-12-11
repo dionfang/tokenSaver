@@ -520,19 +520,28 @@ export async function probeDistillEndpoint(memoryLlm, { cachePath = null, timeou
       if (j && Number.isFinite(j.at) && now - j.at < DISTILL_PROBE_CACHE_TTL_MS && j.probe) return j.probe;
     } catch { /* 无缓存/坏缓存 → 真探 */ }
   }
-  // 路径按协议拼:openai=/chat/completions,anthropic/response=/v1/messages;
+  // 20261210-S14-N1:路径/头/body 三形态按协议分派——旧实现把 response 拼成 {base}/v1/messages +
+  // anthropic 头(x-api-key/anthropic-version)+ messages body,而 Responses API 实调 {base}/responses +
+  // Bearer 头 + input 形态;401/403 被误判 auth→up=false→蒸馏灯方向性假黄。
   // baseUrl 已带 /v1 时只补尾段,防双重 /v1(openai 风格 base 常以 /v1 结尾)
   const base = String(memoryLlm.baseUrl).replace(/\/+$/, '');
-  const tail = provider === 'openai' ? 'chat/completions' : 'messages';
+  const tail = provider === 'openai' ? 'chat/completions' : provider === 'response' ? 'responses' : 'messages';
   const url = /\/v1$/.test(base) ? `${base}/${tail}` : `${base}/v1/${tail}`;
+  const isAnthropic = provider === 'anthropic';
+  const headers = isAnthropic
+    ? { 'content-type': 'application/json', 'x-api-key': String(memoryLlm.apiKey || ''), 'anthropic-version': '2023-06-01' }
+    : { 'content-type': 'application/json', authorization: `Bearer ${String(memoryLlm.apiKey || '')}` };
+  const bodyObj = provider === 'response'
+    ? { model: memoryLlm.model, max_output_tokens: 1, input: 'ping' }
+    : { model: memoryLlm.model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] };
   const doFetch = fetchFn || globalThis.fetch;
   let probe;
   try {
     const res = await doFetch(url, {
       method: 'POST',
       // 真 key 进程内直读(memorixMemoryLlmRaw):假 key 恒 401 会把可用端点判成假黄
-      headers: { 'content-type': 'application/json', 'x-api-key': String(memoryLlm.apiKey || ''), 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model: memoryLlm.model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
+      headers,
+      body: JSON.stringify(bodyObj),
       signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text().catch(() => '');

@@ -219,11 +219,16 @@ function selftest() {
   console.log('[selftest] deploySync ok');
 }
 
+// directRun 守卫(init.mjs:1253 同惯例):import 只拿导出不跑主流程——gate.mjs ② 要 import
+// parseInitForwarders/checkForwarderSync,旧形态 import 即跑比对并 process.exit(1)(2026-12-10 抓出)。
+// selftest 分支也在守卫内:宿主 argv 恰好带 --selftest 时 import 本模块不得被 process.exit(0) 劫持(同日实证)。
+const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (directRun) {
+
 if (argv.includes('--selftest')) {
   selftest();
   process.exit(0);
 }
-
 const root = path.resolve(opt('--root', findGitRoot(here) || process.cwd()));
 const agentsPath = path.join(root, 'AGENTS.md');
 const rel = path.relative(root, here).split(path.sep).join('/') || '.';
@@ -246,3 +251,4 @@ if (argv.includes('--json')) {
   console.error(`\n修复:重新运行 node ${path.join(rel, 'init.mjs').split(path.sep).join('/')}(全盘部署,幂等:重写 hooks 与各仓 AGENTS.md),再跑本门禁`);
 }
 process.exit(result.ok ? 0 : 1);
+}

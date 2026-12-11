@@ -65,18 +65,27 @@ export function probeKey(dtype = 'q8') {
 
 export function probeCachePath(dataDir) { return path.join(dataDir, 'routing', 'onnx-native-probe.json'); }
 
-export function readProbeCache(dataDir, key) {
+export function readProbeCache(dataDir, key, { failTtlMs = 30 * 60 * 1000 } = {}) {
   try {
     const j = JSON.parse(fs.readFileSync(probeCachePath(dataDir), 'utf8'));
-    return j && j.key === key && (j.action === 'native' || j.action === 'wasm') ? j : null;
+    if (!j || j.key !== key) return null;
+    if (j.action === 'native' || j.action === 'wasm') return j;
+    // 20261210-S14-N5:fail 结论带短 TTL——fail 机器(探针自身故障)每次常驻拉起/检索都重跑
+    // 探针子进程,一次检索多次命中即多次白跑;TTL 内免重探(结论仍是「不改道」,不猜 wasm),
+    // TTL 过期返回 null 走重探,环境恢复后自动转正。
+    if (j.action === 'fail' && j.at && Date.now() - j.at < failTtlMs) return j;
+    return null;
   } catch { return null; }
 }
 
-export function writeProbeCache(dataDir, key, action) {
+export function writeProbeCache(dataDir, key, action, reason = null) {
   try {
     const p = probeCachePath(dataDir);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify({ key, action, at: Date.now() }) + '\n');
+    // 20261210-S14-N5:fail 带原因落缓存(TTL 免重探 + 诊断可溯;native/wasm 不带 reason 保持旧形态)
+    const j = { key, action, at: Date.now() };
+    if (action === 'fail' && reason) j.reason = reason;
+    fs.writeFileSync(p, JSON.stringify(j) + '\n');
   } catch { /* 缓存写失败不影响主流程 */ }
 }
 

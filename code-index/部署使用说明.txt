@@ -59,11 +59,11 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   --set-roots 逗号分隔目录**整表替换**(与 --roots 的合并语义相反;可重复传,传空=清空)。
               要删目录用它,或改 JSON 后重跑。
   --model-in  嵌入/决策判定模型来源:ollama 或 local(默认)。
-  --auto-protocol auto 档入站协议(2026-11-29 用户裁定:安装向导接线页可选,命令行同样可配):
+  --auto-protocol auto 动态路由协议(2026-11-29 用户裁定:安装向导接线页可选,命令行同样可配;2026-12-09 由「auto 档入站协议」改名):
               anthropic|openai|openai-responses,默认 anthropic;别名 responses 也认。
               决定 auto 虚拟条目的协议标签(客户端按它发对应协议报文,auto 档只在同协议池选上游)。
               显式传值才写 config 的 autoProtocol 键;日常切换也可用托盘状态面板
-              「参数配置 → auto 档入站协议」菜单(切换即重播种两端虚拟条目,幂等)。
+              「参数配置 → auto 动态路由协议」菜单(切换即重播种两端虚拟条目,幂等)。
   --hooks     all|detected|cursor|zcode|qoder|trae;只装指定客户端的钩子。省略时按兼容范围:
               省耗记账功能四端都装,动态模型路由只装 ZCode 与 Qoder。
   --routing-on 显式开路由记账闭环(写 modelRouting.enabled=true;向导完成步携带;
@@ -264,14 +264,15 @@ init options:
               --roots, which merges; repeatable; an empty value clears it). Use it to
               remove a directory, or edit the JSON and re-run.
   --model-in  Embedding / decision-judge model source: ollama or local (default).
-  --auto-protocol Inbound protocol of the auto virtual model (user decision, 2026-11-29;
-              selectable on the install wizard's wiring step and via this flag):
+  --auto-protocol Auto dynamic routing protocol (user decision, 2026-11-29; renamed
+              from "auto inbound protocol" on 2026-12-09; selectable on the install
+              wizard's wiring step and via this flag):
               anthropic|openai|openai-responses, defaulting to anthropic; the alias
               "responses" is also accepted. It sets the protocol tag on the seeded auto
               virtual entries (the client speaks that protocol, and auto picks upstreams
               only from the same-protocol pool). An explicit value writes the
               autoProtocol key in the config; day-to-day switching is also available
-              from the tray panel's Settings -> auto inbound protocol menu (switching
+              from the tray panel's Settings -> "auto dynamic routing protocol" menu (switching
               re-seeds both virtual entries, idempotently).
   --hooks     all|detected|cursor|zcode|qoder|trae; install hooks for the selected client
               only. When omitted, the Token Ledger installs on all four clients and

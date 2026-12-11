@@ -23,7 +23,7 @@
  * (次序 providerPriority→宿主UI拖动序→providerId),冷却/配额尽自然滑到下一家的同名模型。
  *
  * 策略(默认,保守;与协议无关;2026-11-03 用户终裁:role 两档制已废,tier 四档难度制唯一):
- *   - 四档难度路由:classifyDifficulty 定档(R1 日常主力/R2 增强能力/R3 最强=仅 P2 上梯/R4 奢侈=仅显式点名)→ resolveTier
+ *   - 四档难度路由:classifyDifficulty 定档(R1 轻量/R2 主力/R3 增强/R4 旗舰=仅显式点名)→ resolveTier
  *     从目标档沿 R4→R3→R2→R1 降档级联,档内按品牌优先序+档位序数滑动。
  *   - 新的人类 turn(最后一条消息是用户文本,非工具结果):
  *       难度 R2-R4 → resolveTier 解析该档模型并建立"阶段"(state Map 按会话驻留);
@@ -914,8 +914,26 @@ export function synthesizeStream(inboundAdapter, clientBody) {
 export function lastMessageKind(messages) { return anthropicAdapter.lastMessageKind(messages); }
 export function lastHumanText(messages) { return anthropicAdapter.lastHumanText(messages); }
 
-/** 会话键:协议材料串 → hash 入 2^24 桶。 */
-export function convKeyOf(bodyObj, reqUrl = '', adapter = anthropicAdapter) {
+/** 客户端会话 ID 提取单源(20261210-S1-N1 审查修:此前与 autoSegmentKeyOf 各持一份逐字重复实现,
+ *  加 header 名必双侧漏改——现收敛为本函数,convKeyOf 调用点与 autoSegmentKeyOf 共用)。
+ *  取值序:body 常见键(session_id/sessionId/conversation_id/conversationId 及 metadata 同名)
+ *  → 常见头(小写归一;Qoder 自定义供应商用无前缀 session-id,ZCode 用 x-session-id)。
+ *  无 ID 返回 ''(调用方各自回落材料键/启发式键)。 */
+function sessionIdOf(bodyObj, headers = {}) {
+  const h = Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [String(k).toLowerCase(), v]));
+  const headerId = ['session-id', 'x-session-id', 'x-conversation-id', 'x-qoder-session-id', 'x-zcode-session-id', 'x-code-index-session-id']
+    .map((k) => h[k]).find((v) => typeof v === 'string' && v.trim());
+  return [bodyObj?.session_id, bodyObj?.sessionId, bodyObj?.conversation_id, bodyObj?.conversationId,
+    bodyObj?.metadata?.session_id, bodyObj?.metadata?.sessionId, bodyObj?.metadata?.conversation_id, bodyObj?.metadata?.conversationId,
+    headerId].find((v) => typeof v === 'string' && v.trim()) || '';
+}
+
+/** 会话键:材料串 → hash 入 2^24 桶。会话 ID 优先入键(20261210-S1-N1:无 ID 时两会话同材料
+ *  碰撞共享阶段状态,r1Streak/errStreak/suppressedCount 互染);无 ID 回落材料键(旧口径)。 */
+export function convKeyOf(bodyObj, reqUrl = '', adapter = anthropicAdapter, sessionId = '') {
+  if (typeof sessionId === 'string' && sessionId.trim()) {
+    return Math.abs(hash(`conv:id|${reqUrl}|${sessionId.trim()}`)) % 0xffffff;
+  }
   return Math.abs(hash(adapter.convKeyMaterial(bodyObj, reqUrl))) % 0xffffff;
 }
 
@@ -925,13 +943,7 @@ export function convKeyOf(bodyObj, reqUrl = '', adapter = anthropicAdapter) {
  * 回退是启发式键,两个会话若首轮材料完全相同会碰撞;此时宁可拒绝换协议,也不静默桥接。
  */
 export function autoSegmentKeyOf(bodyObj, { host = '', adapter = anthropicAdapter, headers = {} } = {}) {
-  const h = Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [String(k).toLowerCase(), v]));
-  // Qoder 自定义供应商使用无前缀的 session-id;ZCode 使用 x-session-id。
-  const headerId = ['session-id', 'x-session-id', 'x-conversation-id', 'x-qoder-session-id', 'x-zcode-session-id', 'x-code-index-session-id']
-    .map((k) => h[k]).find((v) => typeof v === 'string' && v.trim());
-  const id = [bodyObj?.session_id, bodyObj?.sessionId, bodyObj?.conversation_id, bodyObj?.conversationId,
-    bodyObj?.metadata?.session_id, bodyObj?.metadata?.sessionId, bodyObj?.metadata?.conversation_id, bodyObj?.metadata?.conversationId,
-    headerId].find((v) => typeof v === 'string' && v.trim());
+  const id = sessionIdOf(bodyObj, headers); // 20261210-S1-N1 审查修:与 convKeyOf 共用提取单源,不再各持一份
   if (id) return `auto:${Math.abs(hash(`${host}|id|${id.trim()}`)) % 0xffffff}`;
   const msgs = typeof adapter?.messagesOf === 'function' ? adapter.messagesOf(bodyObj) || [] : [];
   const first = msgs.find((m) => m && m.role === 'user');
@@ -1938,7 +1950,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       // auto 永远同协议透传;只有显式模型保留无损请求跨协议桥接能力。
       const poolProtocols = isAutoRequest ? inboundProtocols : (hasLossy ? inboundProtocols : null);
       const routeUpstreams = isAutoRequest && adapter ? upstreamsForAutoProtocol(upstreams, adapter.name) : upstreams;
-      const convKey = convKeyOf(bodyObj, req.url, adapter || anthropicAdapter);
+      const convKey = convKeyOf(bodyObj, req.url, adapter || anthropicAdapter, sessionIdOf(bodyObj, req.headers));
       prunePhases(state); // 空闲超限/超量的阶段先回收(H6)
       prunePhases(autoProtocolLocks, Date.now(), { idleMs: AUTO_LOCK_IDLE_MS, max: AUTO_LOCK_MAX });
       let autoSegmentKey = null;

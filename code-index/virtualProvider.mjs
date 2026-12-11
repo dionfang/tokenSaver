@@ -237,13 +237,13 @@ function zcodeConfigFile({ home = os.homedir(), zcodeV2Dir = null } = {}) {
   return path.join(v2, 'provider_config.json');
 }
 
-/** auto 档入站协议取值域(2026-11-29 用户裁定:安装时可选,默认 anthropic)。
+/** auto 动态路由协议取值域(2026-11-29 用户裁定:安装时可选,默认 anthropic)。
  *  三个值 = 代理三协议适配器的一一对应:anthropic→/v1/messages、openai→/chat/completions、
  *  openai-responses→/responses。播种进客户端的入口协议标签与该取值同源,
  *  auto 档只在同协议池里选上游(同协议锁),见 modelRoute.mjs PROTOCOL_ALIASES。 */
 export const AUTO_PROTOCOLS = ['anthropic', 'openai', 'openai-responses'];
 
-/** 归一 auto 档入站协议参数(纯):接受 anthropic|openai|openai-responses|responses(别名);
+/** 归一 auto 动态路由协议参数(纯):接受 anthropic|openai|openai-responses|responses(别名);
  *  无效/缺省返回 null(调用方回落默认 anthropic)。 */
 export function normalizeAutoProtocol(v) {
   const s = String(v ?? '').trim().toLowerCase();

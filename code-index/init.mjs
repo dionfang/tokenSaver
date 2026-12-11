@@ -62,7 +62,7 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 档入站协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -199,7 +199,7 @@ export function parseInitArgs(argv) {
   if (out.modelIn && out.modelIn !== 'ollama' && out.modelIn !== 'local') {
     return { error: `--model-in 只能是 ollama 或 local,收到 ${out.modelIn}` };
   }
-  // auto 档入站协议(2026-11-29 用户裁定:安装时可配,默认 anthropic):取值域三协议,
+  // auto 动态路由协议(2026-11-29 用户裁定:安装时可配,默认 anthropic):取值域三协议,
   // 'responses' 作 'openai-responses' 的别名接受(用户口径「response 协议」)。
   if (out.autoProtocol != null) {
     const p = normalizeAutoProtocol(out.autoProtocol);
@@ -264,15 +264,22 @@ export async function interactiveCollect(initial = {}, { stream = process.stdin,
     if (hooksAns === 'all') hooks = 'all';
     else if (HOOK_TOOLS.includes(hooksAns)) hooks = hooksAns;
     else hooks = installed.length ? 'detected' : 'all';
-    const llmAns = (await ask('配置 memorix 蒸馏 LLM 吗?[y/N] 只支持独立 API(openai/anthropic):')).trim().toLowerCase();
+    const llmAns = (await ask('配置 memorix 蒸馏 LLM 吗?[y/N] 只支持独立 API(openai/anthropic/response):')).trim().toLowerCase();
     if (llmAns === 'y' || llmAns === 'yes') {
-      const prov = (await ask('协议(openai/anthropic):')).trim().toLowerCase() || 'openai';
+      const prov = (await ask('协议(openai/anthropic/response):')).trim().toLowerCase() || 'openai';
       const model = (await ask('模型名:')).trim();
       const baseUrl = (await ask('base_url:')).trim();
       const apiKey = (await ask('api_key:')).trim();
-      const llm = (prov === 'openai' || prov === 'anthropic') && model && baseUrl && apiKey
+      // 20261210-S14-N2:response 协议此前被三元判定静默丢弃(不报错不落盘不提示)——与
+      // parseInitArgs/面板/向导 fsm/wizard.html 四处已支持对齐;非法协议同样要出声,不得静默吞。
+      const llm = (prov === 'openai' || prov === 'anthropic' || prov === 'response') && model && baseUrl && apiKey
         ? { provider: prov, model, baseUrl, apiKey }
         : null;
+      if (!llm && (prov === 'openai' || prov === 'anthropic' || prov === 'response')) {
+        out.write(`[warn] memorix 蒸馏 LLM 配置不完整(模型名/base_url/api_key 缺项),已跳过。协议=${prov}\n`);
+      } else if (!['openai', 'anthropic', 'response'].includes(prov)) {
+        out.write(`[warn] 未知协议「${prov}」(支持 openai/anthropic/response),已跳过 memorix 蒸馏 LLM 配置。\n`);
+      }
       return { hooks, memorixLlm: llm };
     }
     return { hooks, memorixLlm: null };
@@ -1286,7 +1293,7 @@ if (parsedArgs.interactive) {
 const rootsArg = parsedArgs.roots;
 const setRootsArg = parsedArgs.setRootsGiven ? (parsedArgs.setRootsClear ? [] : (parsedArgs.setRoots || [])) : null;
 const modelInArg = parsedArgs.modelIn;
-// auto 档入站协议(2026-11-29 用户裁定):--auto-protocol 显式传值才改配置(N11 口径:人工改的值原样保留,
+// auto 动态路由协议(2026-11-29 用户裁定):--auto-protocol 显式传值才改配置(N11 口径:人工改的值原样保留,
 // 不传=保持现状);播种两端虚拟条目时带上,条目协议标签与该值同源
 const autoProtocolArg = normalizeAutoProtocol(parsedArgs.autoProtocol);
 log(`\n[1/5] 生成配置`);
@@ -1416,14 +1423,14 @@ if (configExisted) {
       ok(`嵌入路径已是 ${modelInArg}`);
     }
   }
-  // auto 档入站协议(2026-11-29):显式传值才写/改;播种读取的是 resolvedAutoProtocol(本键>已有值>默认)
+  // auto 动态路由协议(2026-11-29):显式传值才写/改;播种读取的是 resolvedAutoProtocol(本键>已有值>默认)
   if (autoProtocolArg) {
     if (cfgOld.autoProtocol !== autoProtocolArg) {
       cfgOld.autoProtocol = autoProtocolArg;
       dirty = true;
-      ok(`auto 档入站协议已设为 ${autoProtocolArg}`);
+      ok(`auto 动态路由协议已设为 ${autoProtocolArg}`);
     } else {
-      ok(`auto 档入站协议已是 ${autoProtocolArg}`);
+      ok(`auto 动态路由协议已是 ${autoProtocolArg}`);
     }
   }
   // modelRouting 骨架播种(#11):段缺失建整骨架,缺可选子键(tierOptimize/blendNotice/modelTiers/lightSuffixes)只补对应键(l2/decisionModel/l2Live 已回收不补,见 ensureModelRoutingSection);人工配置原样保留
@@ -1472,7 +1479,7 @@ if (configExisted) {
     roots = [];
     ok('未传 --roots:roots 置空完成安装(钩子与配置已就位);请在 data/code-index.config.json 的 roots 填入项目目录后重跑 node init.mjs(见下方提示框)');
   }
-  const desc = '项目配置。数据在 TokenSaver 自己的 data/。改 roots 后重新 node init.mjs(不必带参)即纳入新目录并挂钩子。未写的键用 config.mjs 默认值。模型名、ollamaBase、gpu、OLLAMA_KEEP_ALIVE、OLLAMA_NUM_CTX 只写 config.mjs。roots: 本文件为清单;init --roots 并入;CODE_INDEX_ROOTS 运行时可临时盖掉。modelIn: --model-in > 本文件 > local。autoProtocol(2026-11-29): auto 档入站协议 anthropic|openai|openai-responses,--auto-protocol 显式传值才改;播种虚拟条目读 本键>默认 anthropic;日常切换也可用状态面板「参数配置」菜单。skipDirs 整表替换。v2Dir: ZCode 数据存储路径迁移后填实际路径(带/不带 .zcode/v2 均可,空=默认 ~/.zcode/v2)。staleNonGitMs: 非git root 的重建回退时钟(毫秒,默认 86400000=24h;git root 走 HEAD 指纹,不受此值影响)。knownAnnotations 已拆出本文件(2026-11-07):独立存 data/known-annotations.json,首装为空;init --roots 使 roots 变化时整表重置,未变则原样保留,由深挖后手工追加。';
+  const desc = '项目配置。数据在 TokenSaver 自己的 data/。改 roots 后重新 node init.mjs(不必带参)即纳入新目录并挂钩子。未写的键用 config.mjs 默认值。模型名、ollamaBase、gpu、OLLAMA_KEEP_ALIVE、OLLAMA_NUM_CTX 只写 config.mjs。roots: 本文件为清单;init --roots 并入;CODE_INDEX_ROOTS 运行时可临时盖掉。modelIn: --model-in > 本文件 > local。autoProtocol(2026-11-29): auto 动态路由协议 anthropic|openai|openai-responses,--auto-protocol 显式传值才改;播种虚拟条目读 本键>默认 anthropic;日常切换也可用状态面板「参数配置 → auto 动态路由协议」菜单。skipDirs 整表替换。v2Dir: ZCode 数据存储路径迁移后填实际路径(带/不带 .zcode/v2 均可,空=默认 ~/.zcode/v2)。staleNonGitMs: 非git root 的重建回退时钟(毫秒,默认 86400000=24h;git root 走 HEAD 指纹,不受此值影响)。knownAnnotations 已拆出本文件(2026-11-07):独立存 data/known-annotations.json,首装为空;init --roots 使 roots 变化时整表重置,未变则原样保留,由深挖后手工追加。';
   // 2026-12-06 用户裁定:默认表不再按名跳 'code-index'——客户端布局下工具在 Program Files(非 git 仓),
   // build 的 hub 豁免失效,按名跳会误伤用户开发仓里的工具源码(实证:84 条注解死链+检索命中不了核心)。
   // 工具自身的排除改由 build.mjs 的路径判定兜底(非 hub 时 isModuleDir 按真实路径排除,不按名字误伤);
@@ -1484,7 +1491,7 @@ if (configExisted) {
     v2Dir: '',
     roots,
     modelIn: chosenBackend,
-    // auto 档入站协议(2026-11-29):首装落显式值或默认 anthropic;日常切换用 --auto-protocol 或状态面板菜单
+    // auto 动态路由协议(2026-11-29):首装落显式值或默认 anthropic;日常切换用 --auto-protocol 或状态面板菜单
     autoProtocol: autoProtocolArg || 'anthropic',
     skipDirs,
     staleNonGitMs: DEFAULT_CONFIG.staleNonGitMs,
@@ -1996,7 +2003,12 @@ export function cleanZcodeWorkspaceHooks(root) {
 
 function qoderWrapSource(hooksDir, scriptName, eventName, extraArgs = []) {
   const argsExpr = extraArgs.map((a) => `, ${JSON.stringify(a)}`).join('');
-  return hookScript(hooksDir, scriptName, `Qoder ${eventName}: 转发 ${scriptName},把 additionalContext 包成 hookSpecificOutput(argv[2] 可覆盖事件名)。`, `const child = spawn(process.execPath, [entry${argsExpr}], { stdio: ['inherit', 'pipe', 'inherit'], windowsHide: true })
+  // 20261210-S3-F1:全家族 fail-open 口径——entry 不存在时 spawn 出的子进程在 loader 阶段 MODULE_NOT_FOUND,
+  // 该错误是 fatal,连父进程 uncaughtException 都接不住(实测 runMain/_resolveFilename 直崩);
+  // 唯一可靠解法=spawn 前 fs.existsSync 预检,不存在即静默 exit 0(宿主无感)。
+  return hookScript(hooksDir, scriptName, `Qoder ${eventName}: 转发 ${scriptName},把 additionalContext 包成 hookSpecificOutput(argv[2] 可覆盖事件名)。`, `import fs from 'node:fs'
+if (!fs.existsSync(entry)) process.exit(0) // S3-F1:entry 失效 fail-open(loader 阶段 MODULE_NOT_FOUND 不可捕获,预检是唯一解)
+const child = spawn(process.execPath, [entry${argsExpr}], { stdio: ['inherit', 'pipe', 'inherit'], windowsHide: true })
 let out = ''
 child.stdout.on('data', (d) => { out += d })
 child.on('error', () => process.exit(0))
@@ -2013,7 +2025,10 @@ child.on('exit', (code) => {
 }
 
 function qoderPassthroughSource(hooksDir, scriptName) {
-  return hookScript(hooksDir, scriptName, `Qoder: 转发 ${scriptName}。stdout 保持空。`, `const child = spawn(process.execPath, [entry], { stdio: 'inherit', windowsHide: true })
+  // 20261210-S3-F1:同上 fail-open(预检形态)。
+  return hookScript(hooksDir, scriptName, `Qoder: 转发 ${scriptName}。stdout 保持空。`, `import fs from 'node:fs'
+if (!fs.existsSync(entry)) process.exit(0) // S3-F1:entry 失效 fail-open
+const child = spawn(process.execPath, [entry], { stdio: 'inherit', windowsHide: true })
 child.on('error', () => process.exit(0))
 child.on('exit', (code) => process.exit(code || 0))
 `);
@@ -2474,7 +2489,7 @@ wireRootsList(wireRoots, repoRoot);
 // 钩子本体统一装在用户级:所有工作区共享一份,绝对路径直指本模块,不依赖各仓的 workspace 信任审批
 currentStep = 'user-hooks(用户级钩子接线)';
 log(`\n[user] 用户级钩子接线(${hookTools.join(', ')})`);
-// auto 档入站协议(2026-11-29):播种/刷新两端虚拟条目统一按「--auto-protocol 显式值 > config 已有值 > 默认 anthropic」
+// auto 动态路由协议(2026-11-29):播种/刷新两端虚拟条目统一按「--auto-protocol 显式值 > config 已有值 > 默认 anthropic」
 // 取协议;条目协议标签即客户端发报文的协议(auto 档同协议锁的入站侧来源)。
 // 作用域说明:本段在第二个 if(directRun) 块内,「[1/5] 生成配置」段的 configPath/autoProtocolArg 互不可见,
 // 故直接以 DATA_DIR 拼路径读 config(parsedArgs 在模块顶层,两块都可见)。

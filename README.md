@@ -130,7 +130,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--model-in`:`ollama` 或 `local`,写入 `modelIn`,不改模型名。新建配置时不传则为 `local`,已有配置不传则保持原路径。
 
-`--auto-protocol`:`anthropic` | `openai` | `openai-responses`,auto 档入站协议,默认 `anthropic`。
+`--auto-protocol`:`anthropic` | `openai` | `openai-responses`,auto 动态路由协议,默认 `anthropic`。
 
 `--routing-on`:显式开启路由记账闭环(写入 `modelRouting.enabled=true`)。已有配置人工改的 false 原样保留。
 
@@ -328,7 +328,7 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--model-in`: `ollama` or `local`. It writes `modelIn` and does not change model names. Omitted on a new config, the path is `local`; omitted when a config already exists, the current path is kept.
 
-`--auto-protocol`: `anthropic` | `openai` | `openai-responses`, the inbound protocol of the `auto` tier; default `anthropic`.
+`--auto-protocol`: `anthropic` | `openai` | `openai-responses`, the protocol used by `auto` dynamic model routing; default `anthropic`.
 
 `--routing-on`: explicitly enable the routing-accounting loop (writes `modelRouting.enabled=true`). A manual `false` in an existing config is preserved.
 

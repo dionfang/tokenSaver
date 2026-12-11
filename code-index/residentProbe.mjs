@@ -21,15 +21,17 @@ export async function shouldUseWasm({ dataDir = DATA_DIR, probeKey, runOnnxProbe
   const onnxProbe = await import('./onnxProbe.mjs');
   const key = probeKey ? probeKey() : onnxProbe.probeKey(dtype);
   const cached = onnxProbe.readProbeCache(dataDir, key);
-  if (cached) return { useWasm: cached.action === 'wasm', reason: `探针缓存 action=${cached.action}` };
-  // 无缓存:主动探针一次(结论写缓存,embed.mjs 后续直接命中)
+  if (cached) return { useWasm: cached.action === 'wasm', reason: `探针缓存 action=${cached.action}${cached.reason ? `:${cached.reason}` : ''}` };
+  // 无缓存(或 fail TTL 过期):主动探针一次(结论写缓存,embed.mjs 后续直接命中)
   const pr = await (runOnnxProbe || onnxProbe.runOnnxProbe)({ modelId, cacheDir, threads, dtype });
   const dec = onnxProbe.decideProbeOutcome(pr);
   if (dec.action === 'native' || dec.action === 'wasm') {
     onnxProbe.writeProbeCache(dataDir, key, dec.action);
     return { useWasm: dec.action === 'wasm', reason: dec.reason };
   }
-  // fail(带错死/异常退出):不猜 wasm,按 native 走旧路径(加载失败行由各加载器 catch 留痕)
+  // fail(带错死/异常退出):不猜 wasm,按 native 走旧路径(加载失败行由各加载器 catch 留痕)。
+  // 20261210-S14-N5:fail 结论带原因落缓存(短 TTL)——fail 机器免每次拉起/检索重跑探针子进程。
+  onnxProbe.writeProbeCache(dataDir, key, 'fail', dec.reason);
   return { useWasm: false, reason: `探针 fail 不改道:${dec.reason}` };
 }
 
