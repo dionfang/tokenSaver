@@ -69,6 +69,7 @@ export default {
           const pid = rule.providerId;
           return {
             providerId: pid,
+            providerName: rule?.providerName != null ? rule.providerName : '', // 客户端显示名(2026-12-12 用户令);缺失空串
             baseUrl: rule.config?.api?.baseUrl || rule.baseUrl || '',
             apiKey: rule.config?.access?.apiKey || rule.apiKey || '',
             models: rule.config?.personalModelIds || rule.models || [],

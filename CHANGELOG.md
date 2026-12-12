@@ -3,6 +3,15 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.1.8(2026-12-12)
+
+### 变更
+
+**模型快照带 `providerName`,主力模型配置下拉改显客户端显示名**
+- `proxy-upstreams.json` 每供应商新增 `providerName` 字段:ZCode 取客户端配置里该供应商的 `providerName`(如「Volce Code」「Qwen2128」);Qoder 没有对应字段,按要求填空
+- 主力模型配置页各工具四档下拉的「厂商/模型」列,厂商改为显示 `providerName`——多个供应商显示名不再用易混的 `providerId`(如 new-provider-5);`providerName` 缺失(Qoder/旧快照)回落 providerId
+- 旧快照/旧客户端配置无此字段时自动空串,无需任何迁移
+
 ## v1.1.7(2026-12-12)
 
 ### 变更

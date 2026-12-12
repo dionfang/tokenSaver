@@ -1042,6 +1042,7 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     providers[pid] = {
       baseUrl: base,
       apiKey,
+      providerName: e.providerName || '', // 客户端显示名(2026-12-12 用户令);Qoder 无此字段=空串,消费端回落 providerId
       // 协议标签(2026-11-24 用户定):客户端自定义条目的 API 格式字段是真源——规格以 protocolHint 指明读哪个
       // 字段(ZCode=config.api.type;Qoder=条目 protocol),引擎统一归一。
       // 空数组 = 未知(宽松不筛,兼容旧快照/缺字段条目);旧死字段 anthropic:(URL 后缀启发式)已删。

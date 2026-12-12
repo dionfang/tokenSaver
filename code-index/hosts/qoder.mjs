@@ -62,6 +62,7 @@ export default {
       const providers = j?.providers
         ? Object.entries(j.providers).map(([id, p]) => ({
           providerId: `qoder:${id}`,
+          providerName: '', // Qoder 配置无显示名字段(2026-12-12 用户令),排版空串由上层回落
           baseUrl: String(p?.baseUrl || '').replace(/\/+$/, ''),
           apiKey: p?.apiKey || '',
           models: (Array.isArray(p?.models) ? p.models : []).map((m) => (typeof m === 'string' ? m : m?.model)).filter(Boolean),
