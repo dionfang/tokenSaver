@@ -88,7 +88,7 @@ ollama pull tev1:0.8b
 
 #### 客户端安装(托盘守护程序,推荐)
 
-安装包随 Release 发布:在线包 ≈225MB(三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
+安装包随 Release 发布:在线包 ≈260MB(1.1.x 实物口径;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
 首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
@@ -155,7 +155,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 | `ollamaBase` | `http://localhost:11434` |
 | `gpu` | `auto`(还可设 `cpu`、`gpu`;num_gpu 只对嵌入/精排生效) |
 | `OLLAMA_KEEP_ALIVE` | `24h`(模型常驻,显存恒占≈4.5GB) |
-| `OLLAMA_NUM_CTX` | `4096` |
+| `OLLAMA_NUM_CTX` | `8192`(2026-12-05 由 4096 上调,嵌入/精排/决策三路统一) |
 
 项目配置在与 `code-index/` 平级的 `data/code-index.config.json`。未写的键用 `config.mjs` 的默认值。
 
@@ -286,7 +286,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 #### Client install (tray guardian, recommended)
 
-The installer ships with the Release: the online package ≈225MB (three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
+The installer ships with the Release: the online package ≈260MB (1.1.x actual size; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
 First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 
@@ -353,7 +353,7 @@ Change model deployment only in `code-index/config.mjs`. The same keys in the da
 | `ollamaBase` | `http://localhost:11434` |
 | `gpu` | `auto` (also `cpu` or `gpu`; num_gpu only applies to embedding/reranker) |
 | `OLLAMA_KEEP_ALIVE` | `24h` (models stay resident; steady VRAM footprint ≈4.5GB) |
-| `OLLAMA_NUM_CTX` | `4096` |
+| `OLLAMA_NUM_CTX` | `8192` (raised from 4096 on 2026-12-05; embedding/reranker/decision unified) |
 
 Project settings live in `data/code-index.config.json`, beside `code-index/`. Keys you omit use the defaults in `config.mjs`.
 

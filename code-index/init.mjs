@@ -62,7 +62,7 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。

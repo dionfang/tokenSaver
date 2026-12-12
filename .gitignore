@@ -80,3 +80,6 @@ tray/build/memorix-staged/
 
 # code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
 /C:/Users/Administrator/AppData/Local/Temp/ap6-FXxwo6/data/
+
+# code-index(部署目录、data、.cursor/.zcode/.qoder 钩子不入库)
+/C:/Users/Administrator/AppData/Local/TokenSaver/data/

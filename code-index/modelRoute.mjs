@@ -682,7 +682,7 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode',
   const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
   const models = pool
     .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
-    .map((x) => ({ model: x.modelId, provider: x.providerId, tier: x.tier }));
+    .map((x) => ({ model: x.modelId, provider: x.providerId, tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
   const norm = normalizePrimaryModels(mr.primaryModels);
   const resolved = resolvePrimaryModels(merged, { ...opts, primaryModels: mr.primaryModels });
   const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
