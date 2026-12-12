@@ -3,6 +3,26 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.1.6(2026-12-12)
+
+### 变更
+
+**README 口径修正(中英同步)**
+- 在线安装包尺寸 ≈225MB → ≈260MB(按 1.1.x 实物口径)
+- `OLLAMA_NUM_CTX` 默认值表由 4096 改为 8192(2026-12-05 已上调,嵌入/精排/决策三路统一;文档滞后补齐)
+
+**记忆蒸馏 provider 增加 `response` 档**
+- `init.mjs --memorix-llm-provider` 与向导接线页新增 `response` 取值(Responses API 协议),与探活三协议分派(1.1.5)配套
+
+**主力模型选项补 `entry` 字段**
+- `modelRoute.primaryOptions()` 每个候选项增加 `model@provider` 形式的 `entry` 字段,供托盘下拉按「模型@供应商」唯一定位
+
+### 内部(不随安装包分发,本地实验设施)
+
+- S8 检索矩阵驱动与 S16 决策基准脚本增加**受控收尾**:跑完/致命错误只卸载本次运行新加载的 Ollama 模型、只终止本次显式授权拉起的常驻进程,释放显存/内存;夜审默认零拉起,收尾零操作
+- 夜审 playbook:S8 H4 假说改判为「两模式各自参数最优」(不做跨模式优劣推荐,ollama 模式有显存门槛);S8/S16 收尾口径写入正文
+- 门禁链:`code-index/package.json` test 链登记 `s8-matrix-guard`(S8 驱动守卫,9 组断言)
+
 ## v1.1.5(2026-12-11)
 
 ### 变更
