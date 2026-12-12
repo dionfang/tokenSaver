@@ -53,7 +53,7 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
                 [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model r1=模型|品牌 ...] [--ollama-tune] [--interactive]
+                [--primary-model [zcode:|qoder:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     要索引的目录,逗号分隔;再次运行会合并新增目录。
   --set-roots 逗号分隔目录**整表替换**(与 --roots 的合并语义相反;可重复传,传空=清空)。
@@ -70,7 +70,10 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
               已有配置人工改的 false 原样保留)。
   --memorix-llm-* 配置记忆蒸馏独立 LLM,provider/model/base-url/api-key 四参成组;provider 取
               openai(Chat Completions)/anthropic/response(Responses),不支持本地 Ollama 或复用代理。
-  --primary-model r1..r4=模型[@供应商]|品牌名,可重复并按档合并;传空值清该档。
+  --primary-model [zcode:|qoder:]r1..r4=模型[@供应商]|品牌名,可重复并按工具+档合并;
+              裸档位=各支持方同写;传空值清该档该工具(2026-12-12 按工具分表)。
+  --brand-priority glm,minimax,... 品牌优先序整表重排(须恰好含全部默认 9 品牌、无重复;
+              只改次序不增删);也可用托盘「参数配置 → 主力模型配置 → 默认模型优先级」tab。
   --ollama-tune 只写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出;--interactive 进入问答式配置。
 
 验证安装:node status.mjs
@@ -126,11 +129,16 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   modelRouting 可配置字段(data/code-index.config.json):
     enabled                    prompt-guard 门控(默认 true):关闭=停分类/难度行/routing-log;
                                auto 流量路由不受影响
-    primaryModels              四档主力模型 {r1..r4:'模型 或 品牌名'}:每档可配一个
-                               先调的主力,主力不可用(冷却/不在快照)自动走默认
-                               优先级链;写品牌名=本档该品牌整组先调;留空=不设。
+    primaryModels              按工具的四档主力模型 {zcode:{r1..r4:'模型 或 品牌名'},
+                               qoder:{...}}:每档可配一个先调的主力,主力不可用
+                               (冷却/不在快照)自动走默认优先级链;写品牌名=本档该
+                               品牌整组先调;留空=不设。各工具只读自己的子表,auto
+                               档不跨工具路由到其他工具的配置;旧全局形态 {r1..r4}
+                               仍可读(两工具同表回落)。
                                日常配置也可用托盘「参数配置 → 主力模型配置」页
-    brandPriority              同档品牌的调用优先序
+    brandPriority              同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,
+                               kimi,grok,claude,gpt,gemini;可用 --brand-priority 或
+                               托盘主力模型配置页的「默认模型优先级」tab 重排)
     providerPriority           同名模型挂多供应商时的取序
     retryOnRateLimit/maxRetries  上游失败时同轮换模型重试(默认 true/2)
     switchGuard                上下文过厚时不升档(默认开,阈值 20 万 tokens)
@@ -257,7 +265,7 @@ init options:
                 [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model r1=模型|品牌 ...] [--ollama-tune] [--interactive]
+                [--primary-model [zcode:|qoder:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     Directories to index, comma-separated; re-running merges new ones.
   --set-roots Comma-separated directories that **replace the whole list** (opposite of
@@ -283,8 +291,12 @@ init options:
   --memorix-llm-* Configure the standalone memory-distillation LLM as a group of four:
               provider/model/base-url/api-key. provider is openai (Chat Completions),
               anthropic, or response (Responses); local Ollama and the proxy are not supported.
-  --primary-model r1..r4=model[@provider]|brand, repeatable and merged per tier; an empty
-              value clears that tier.
+  --primary-model [zcode:|qoder:]r1..r4=model[@provider]|brand, repeatable and merged per
+              tool and tier; a bare tier writes the same value to both supported
+              tools; an empty value clears that tier for that tool (per-tool split, 2026-12-12).
+  --brand-priority glm,minimax,... reorders the whole brand call order list (must contain
+              exactly all 9 default brands, no duplicates; order only, no add/remove).
+              Same via the tray Settings -> primary models -> default priority tab.
   --ollama-tune only writes user-level OLLAMA_MAX_LOADED_MODELS=5 and exits;
               --interactive starts interactive Q&A setup.
 
@@ -347,14 +359,19 @@ explicit values are preserved and only missing optional keys get default scaffol
   modelRouting fields (data/code-index.config.json):
     enabled                    prompt-guard gate (default true): off stops classification,
                                the tier line, and routing-log; auto traffic routing is unaffected
-    primaryModels              per-tier primary models {r1..r4:'model or brand'}:
-                               one tried first per tier, falling back to the
+    primaryModels              per-tool primary models {zcode:{r1..r4:'model or brand'},
+                               qoder:{...}}: one tried first per tier, falling back to the
                                default priority chain when unavailable; a brand
                                name moves that brand's models of the tier to the
-                               head as a group; empty = none. Day-to-day
+                               head as a group; empty = none. Each tool only reads
+                               its own sub-table — auto routing never crosses tools;
+                               the legacy global shape {r1..r4} is still readable
+                               (same table for both tools). Day-to-day
                                configuration also via the tray's Settings ->
                                primary models page
-    brandPriority              brand call order within a tier
+    brandPriority              brand call order within a tier (default glm,deepseek,
+                               qwen,minimax,kimi,grok,claude,gpt,gemini; reorderable
+                               via --brand-priority or the tray's default priority tab)
     providerPriority           ordering when one model spans several providers
     retryOnRateLimit/maxRetries  same-turn model retry on upstream failures (true/2)
     switchGuard                no upgrades on very thick context (on by default,

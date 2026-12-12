@@ -61,7 +61,7 @@ import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
 import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122)
-import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol } from './modelRoute.mjs';
+import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForHost } from './modelRoute.mjs';
 import { promptKey } from './buildExemplars.mjs'; // v2 证据采集:proxy 账本行带 pkey,与影子/黄金集同口径 join
 import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS } from './decisionModel.mjs'; // v3 档案制(2026-11-09):rRef 本地路径门槛/窗口按被选模型档案标定
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
@@ -2013,7 +2013,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       // 决策内核(轮型/人类文本/工具报错/重复调用)只认这一份 messages(Chat/Responses 各自的 input 由适配器映射)。
       const routeMsgs = adapter && typeof adapter.messagesOf === 'function' ? adapter.messagesOf(bodyObj) : null;
       if (adapter && Array.isArray(routeMsgs)) {
-        const ro = mrRoutingOptions(configPath);
+        const ro = mrRoutingOptions(configPath, reqHost);
         // 同名取序(2026-11-05):快照采集的宿主 UI 拖动序(providerOrder[reqHost]),resolveRole 在
         // providerPriority 之后按它排同名供应商——UI 把谁排前,冷却滑动就先耗谁的额度。
         const providerOrder = Array.isArray(upstreams.providerOrder?.[reqHost]) ? upstreams.providerOrder[reqHost] : [];
@@ -2560,8 +2560,10 @@ export function l2LiveEnabled(configPath = path.join(DATA_DIR, 'code-index.confi
   } catch { return false; }
 }
 
-/** 代理改写端的解析输入:两个键一次取齐,缺省回落解析器默认。导出供测试核 l2Live 透传。 */
-export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.config.json')) {
+/** 代理改写端的解析输入:两个键一次取齐,缺省回落解析器默认。导出供测试核 l2Live 透传。
+ *  2026-12-12 主力模型按宿主分表:reqHost 只吃自己的子表(primaryModelsForHost,旧全局形态双宿主同表回落)。
+ *  blend 类只读费率键的调用点 host 无关,缺省 'zcode' 无行为影响。 */
+export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.config.json'), reqHost = 'zcode') {
   const mr = readJson(configPath)?.modelRouting || {};
   const l2c = resolveL2Config(mr); // L2 统一解析(嵌套收口,新结构优先旧键回落)
   return {
@@ -2571,8 +2573,9 @@ export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.co
     aliases: mr.aliases && typeof mr.aliases === 'object' && !Array.isArray(mr.aliases) ? mr.aliases : {},
     // 品牌优先序(2026-11-03):config.modelRouting.brandPriority 覆盖默认;只排四档链档内顺序,不改档位归属
     brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
-    // 主力模型(2026-11-30 用户需求):每档可配一个先调的主力({r1..r4:'模型[@供应商]'}),不可用再走默认优先级链;非对象=未配
-    primaryModels: mr.primaryModels && typeof mr.primaryModels === 'object' && !Array.isArray(mr.primaryModels) ? mr.primaryModels : {},
+    // 主力模型(2026-11-30 用户需求;2026-12-12 按宿主分表):每档可配一个先调的主力({r1..r4:'模型[@供应商]'}),不可用再走默认优先级链;
+    // 只吃本请求宿主(reqHost)的子表,auto 档不跨工具路由到其他工具的配置;非对象=未配(宿主无关的只读调用缺省 zcode)
+    primaryModels: primaryModelsForHost(mr.primaryModels, reqHost),
     // 档位分类配置(2026-11-06 v4):品牌三档表 + 轻量后缀,代理侧 tierOfModel/deriveTierChains 与 doctor/CLI 同口径
     modelTiers: mr.modelTiers && typeof mr.modelTiers === 'object' && !Array.isArray(mr.modelTiers) ? mr.modelTiers : DEFAULT_MODEL_TIERS,
     lightSuffixes: Array.isArray(mr.lightSuffixes) ? mr.lightSuffixes.map((s) => String(s).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES,

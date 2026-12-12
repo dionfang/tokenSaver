@@ -44,6 +44,9 @@ export const ROUTING_HOSTS = [
   ...(qoderHostSpec.routing?.supported ? ['qoder'] : []),
 ];
 
+/** 宿主显示名(2026-12-12 主力模型 tab 页用):取自宿主规格 label 叶子,不引注册表整表。 */
+const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label };
+
 const HOME = os.homedir();
 // 向量库分层(2026-11-10 分发架构):base=服务器下发整包(客户端**只读**),local=本地增量层。
 // 路径/slug 共享逻辑已抽到 vectorLayers.mjs(modelRoute 与 decisionModel 共用);此处只保留读写。
@@ -536,6 +539,21 @@ export function normalizePrimaryModels(primaryModels) {
   return out;
 }
 
+/**
+ * 按宿主取主力模型配置(2026-12-12 用户裁定:主力模型按 agent 工具各自独立,auto 档不跨工具路由)。
+ *  新形态:primaryModels = { zcode: {r1..r4}, qoder: {r1..r4}, ... }——每宿主只看自己的子表,互不可见。
+ *  旧全局形态:{r1..r4}(顶层键全 ∈ 档位键)视为双宿主同表回落(**只读兼容,不落盘迁移**)——
+ *  既有用户配置零行为变化;下一次任一宿主显式保存后自然切为新形态。
+ *  host 须 ∈ ROUTING_HOSTS(不支持路由的宿主无主力语义);未知 host 取空表。
+ */
+export function primaryModelsForHost(primaryModels, host) {
+  if (!primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return normalizePrimaryModels(null);
+  const keys = Object.keys(primaryModels);
+  const isPerHost = keys.some((k) => ROUTING_HOSTS.includes(k));
+  if (isPerHost) return normalizePrimaryModels(primaryModels[host]);
+  return normalizePrimaryModels(primaryModels); // 旧全局形态:双宿主同表回落
+}
+
 function tierOptsOf(modelTiers, lightSuffixes) {
   return {
     modelTiers: modelTiers && typeof modelTiers === 'object' ? modelTiers : DEFAULT_MODEL_TIERS,
@@ -647,53 +665,69 @@ export function resolvePrimaryModels(upstreams, { brandPriority = DEFAULT_BRAND_
 
 /**
  * 主力模型配置页数据(托盘「参数配置 → 主力模型配置」经 CLI `--primary-options` 消费;2026-11-30):只读,不改任何文件。
- *   primaries:{r1..r4}  config.modelRouting.primaryModels 归一后的现值(未配=null)
- *   tiers.{r1..r4}      本档**默认链**条目(模型@供应商,不含主力钉头)与本档出现的品牌——下拉的「本档模型 / 品牌」两组
- *   models              可路由候选池(全档,按 档位→modelId→供应商 排序)——下拉的「其他档的模型」(模型主力可跨档)
- *   resolved            resolvePrimaryModels 报告(只含配置过的档;配了没生效在这里看得见)
- *   chains              实际四档链(含主力钉头),展示「该档现在先调谁」
- * host='all' 时合并各宿主的可路由池(配置文件是各宿主共用的一份,候选也按并集给)。
+ *  2026-12-12 用户裁定改形:主力模型按 agent 工具各自独立配置——
+ *   host='all' → {host:'all', hosts:[{id,label,primaries,tiers,models,resolved,chains}…(按 ROUTING_HOSTS 序)],
+ *                 brandPriority, defaultBrandPriority}(页面 tab/品牌排序页数据);
+ *   host=<单宿主> → 该宿主自己的 {host, primaries,tiers,models,resolved,chains, brandPriority}(primaries/models 都只含该宿主)。
+ *   brandPriority=生效数组(配置误配时回落默认),defaultBrandPriority=9 品牌默认序(品牌排序页的对照/恢复)。
+ *   host 列表单源自 ROUTING_HOSTS + 宿主规格 label(core 只引叶子规格,不引注册表整表)。
  */
 export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode', upstreamsFile = null } = {}) {
   const c = cfg || readJson(path.join(dataDir, 'code-index.config.json')) || {};
   const mr = c.modelRouting || {};
   const snap = readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json'));
-  const merged = { providers: {}, ingress: [] };
-  for (const h of host === 'all' ? ROUTING_HOSTS : [host]) Object.assign(merged.providers, upstreamsForHost(snap, h).providers);
+  const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length === DEFAULT_BRAND_PRIORITY.length
+    ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
   const tco = tierClassifyOptions(c, dataDir);
-  const opts = {
-    brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
+  const baseOpts = {
+    brandPriority,
     ...tco,
     providerPriority: mr.providerPriority || [],
-    providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(snap?.providerOrder?.[host]) ? snap.providerOrder[host] : []),
     aliases: mr.aliases,
   };
-  const pool = routablePool(merged, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes));
-  const def = deriveTierChains(merged, { ...opts, primaryModels: null });
-  const tiers = {};
-  for (const t of TIER_ORDER_DESC) {
-    const brands = [];
-    for (const e of def[t.toLowerCase()]) {
-      const b = brandOf(e.slice(0, e.indexOf('@')));
-      if (b && !brands.includes(b)) brands.push(b);
-    }
-    tiers[t.toLowerCase()] = { models: def[t.toLowerCase()], brands };
-  }
-  const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
-  const models = pool
-    .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
-    .map((x) => ({ model: x.modelId, provider: x.providerId, tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
-  const norm = normalizePrimaryModels(mr.primaryModels);
-  const resolved = resolvePrimaryModels(merged, { ...opts, primaryModels: mr.primaryModels });
-  const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
-  return {
-    host,
-    primaries: lower(norm), // 键统一小写 r1..r4(页面按下标取;norm 的 R1..R4 是解析端口径)
-    tiers,
-    models,
-    resolved: lower(resolved),
-    chains: deriveTierChains(merged, { ...opts, primaryModels: mr.primaryModels }),
+  const perHost = {
+    brandPriority,
   };
+  const hostEntry = (h, merged) => {
+    const opts = {
+      ...baseOpts,
+      providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(snap?.providerOrder?.[h]) ? snap.providerOrder[h] : []),
+    };
+    const pool = routablePool(merged, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes));
+    const pm = primaryModelsForHost(mr.primaryModels, h);
+    const def = deriveTierChains(merged, { ...opts, primaryModels: null });
+    const tiers = {};
+    for (const t of TIER_ORDER_DESC) {
+      const brands = [];
+      for (const e of def[t.toLowerCase()]) {
+        const b = brandOf(e.slice(0, e.indexOf('@')));
+        if (b && !brands.includes(b)) brands.push(b);
+      }
+      tiers[t.toLowerCase()] = { models: def[t.toLowerCase()], brands };
+    }
+    const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
+    const models = pool
+      .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
+      .map((x) => ({ model: x.modelId, provider: x.providerId, tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
+    const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
+    return {
+      id: h,
+      label: HOST_LABELS[h] || h,
+      primaries: lower(pm),
+      tiers,
+      models,
+      resolved: lower(resolvePrimaryModels(merged, { ...opts, primaryModels: pm })),
+      chains: deriveTierChains(merged, { ...opts, primaryModels: pm }),
+    };
+  };
+  if (host === 'all') {
+    const hosts = ROUTING_HOSTS.map((h) => {
+      const merged = upstreamsForHost(snap, h); // 单宿主池:各 tab 候选=该工具自己的模型
+      return hostEntry(h, merged);
+    });
+    return { host, hosts, ...perHost, defaultBrandPriority: DEFAULT_BRAND_PRIORITY };
+  }
+  return hostEntry(host, upstreamsForHost(snap, host));
 }
 
 /**
@@ -1288,10 +1322,10 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
   // 同名取序(2026-11-05):providerPriority(配置)优先,未进表的同名供应商按快照采集的 providerOrder
   // (宿主 UI 拖动序;Qoder 端=设置文件键序)排;报告口径=--host(默认 zcode)。配置同键 providerOrder 可覆盖快照序。
   const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[host]) ? upstreams.providerOrder[host] : []);
-  // 链条目钉死供应商(2026-11-24):同名模型挂多家时各家各自入链,次序=providerPriority→providerOrder→providerId
-  // 主力模型(2026-11-30)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
-  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels: mr.primaryModels || null, aliases: mr.aliases });
-  const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels: mr.primaryModels });
+  // 主力模型(2026-11-30;2026-12-12 按宿主分表)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
+  const primaryModels = primaryModelsForHost(mr.primaryModels, host);
+  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases });
+  const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels });
   const snapInventory = inventoryFromUpstreams(upstreams);
   // 每档解析一次(快照口径,与代理转发同一份 inventory):报告各档链头与代理可达性
   const resolved = TIER_ORDER_DESC.map((t) => {
@@ -1471,8 +1505,10 @@ async function cli(argv) {
     const upstreams = upstreamsForHost(readUpstreamsSnapshot(path.join(dataDir, 'routing', 'proxy-upstreams.json')), val('--host', 'zcode'));
     const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
     const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[val('--host', 'zcode')]) ? upstreams.providerOrder[val('--host', 'zcode')] : []);
+    // 主力模型按宿主分表(2026-12-12):--resolve 口径与代理端一致,只吃本宿主子表
+    const primaryModels = primaryModelsForHost(mr.primaryModels, val('--host', 'zcode'));
     // 链条目钉死供应商(2026-11-24) + 同名跨家取序口径与代理端同源
-    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels: mr.primaryModels || null, aliases: mr.aliases }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
+    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
     console.log(JSON.stringify(r));
     return;
   }

@@ -62,7 +62,7 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model r2=模型|品牌(四档主力模型,可重复;按档合并,传空=清该档)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [host:]r2=模型|品牌(四档主力模型,按工具各自配置;裸档位=各支持方同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -152,7 +152,7 @@ export function parseInitArgs(argv) {
       name = token.slice(0, eq);
       value = token.slice(eq + 1);
     }
-    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && name !== '--primary-model' && !name.startsWith('--memorix-llm-')) {
+    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && name !== '--primary-model' && name !== '--brand-priority' && !name.startsWith('--memorix-llm-')) {
       unknown.push(name);
       continue;
     }
@@ -183,6 +183,7 @@ export function parseInitArgs(argv) {
     } else if (name === '--model-in') out.modelIn = value;
     else if (name === '--auto-protocol') out.autoProtocol = value;
     else if (name === '--primary-model') out.primaryModels = [...(out.primaryModels || []), String(value)];
+    else if (name === '--brand-priority') out.brandPriority = String(value);
     else if (name === '--memorix-llm-provider') out.memorixLlm = { ...(out.memorixLlm || {}), provider: value };
     else if (name === '--memorix-llm-model') out.memorixLlm = { ...(out.memorixLlm || {}), model: value };
     else if (name === '--memorix-llm-base-url') out.memorixLlm = { ...(out.memorixLlm || {}), baseUrl: value };
@@ -209,6 +210,13 @@ export function parseInitArgs(argv) {
   // 四档主力模型(2026-11-30 用户需求):--primary-model 档位=值 可重复;这里只校验并归一成表(primaryModelsTable)
   if (out.primaryModels) {
     try { out.primaryModelsTable = parsePrimaryModelArgs(out.primaryModels); } catch (e) { return { error: `${e.message}。${INIT_USAGE}` }; }
+  }
+  // 品牌优先序(2026-12-12 用户需求:状态面板 tab 页可排序):整表重排——只改次序,不增删品牌;
+  // 集合必须 ≡ 默认 9 品牌(校验单源 DEFAULT_BRAND_PRIORITY),缺/重/未知品牌一律拒收
+  if (out.brandPriority != null) {
+    const err = validateBrandPriority(out.brandPriority);
+    if (err) return { error: `--brand-priority ${err}。${INIT_USAGE}` };
+    out.brandPriorityTable = out.brandPriority.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   }
   if (out.memorixLlm) {
     const llm = out.memorixLlm;
@@ -1140,8 +1148,9 @@ export function modelRoutingScaffold() {
     // **不影响档位归属**(tierOfModel/classifyDifficulty/resolveTier 级联照旧)= 不影响动态路由的调用档位。
     // 未列出的品牌排到所有已列品牌之后;改这里即可覆盖默认序。tier 模式(或四档影子)消费。
     brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'],
-    // 四档主力模型(2026-11-30 用户需求):每档可单独配一个先调的主力模型,主力不可用再按上面的品牌优先序走默认链。
-    // 写法 {r1:'模型', r2:'模型@供应商', r3:'品牌名', ...}:键=档位、值=模型名(可带 @供应商 钉死一家);留空/不写=该档不设主力。
+    // 四档主力模型(2026-11-30 用户需求;2026-12-12 按工具分表):每档可单独配一个先调的主力模型,主力不可用再按上面的品牌优先序走默认链。
+    // 写法 {zcode:{r1:'模型', r2:'模型@供应商', ...}, qoder:{...}}:外层键=工具(支持 auto 路由的宿主),内层键=档位、
+    // 值=模型名(可带 @供应商 钉死一家);留空/不写=该档不设主力。旧全局形态 {r1..r4}(无工具外层键)仍可读:按「双宿主同表」回落。
     // 值写品牌名(如 'glm')=把该档里这个品牌的模型整体提到链头(只重排本档,不从别的档拉模型)。
     // 模型主力可跨档(模型名字上的档位不必等于这里指派的档);模型须在本宿主快照的可路由池里(有 key、已启用、协议相符)。
     primaryModels: {},
@@ -1205,49 +1214,95 @@ export function ensureModelRoutingSection(cfg) {
 const PRIMARY_MODEL_TIERS = ['r1', 'r2', 'r3', 'r4'];
 const primaryModelSummary = (table) => (Object.keys(table).length ? Object.entries(table).map(([k, v]) => `${k}=${v}`).join(' ') : '(全部不设)');
 
+/** 品牌优先序校验(2026-12-12 --brand-priority):只重排不增删——集合须与默认 9 品牌完全一致。
+ *  返回错误文案;合法返回 null。集合单源 DEFAULT_BRAND_PRIORITY(modelRoute)。纯函数可测。 */
+export function validateBrandPriority(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '需要取值(逗号分隔的品牌全排列,如 glm,minimax,deepseek,qwen,kimi,grok,claude,gpt,gemini)';
+  const arr = s.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const want = DEFAULT_BRAND_PRIORITY.slice();
+  if (arr.length !== want.length) return `必须恰好 ${want.length} 个品牌,收到 ${arr.length} 个`;
+  if (new Set(arr).size !== arr.length) return '品牌有重复';
+  for (const b of arr) if (!want.includes(b)) return `未知品牌「${b}」(只允许重排默认 9 品牌,不增删)`;
+  return null;
+}
+
 /**
- * --primary-model 参数归一(2026-11-30 用户需求:四档主力模型,托盘「主力模型配置」页与命令行共用):
- *   每条写成 档位=值(r1..r4 大小写不敏感);值=模型名(可带 @供应商)或品牌名,去首尾空白;**传空=清掉该档**。
- *   返回只含非空档的表 {r1..r4};写法不对抛 Error(由 parseInitArgs 转成 {error})。纯函数可测。
+ * --primary-model 参数归一(2026-11-30 用户需求;2026-12-12 按工具分表):
+ *   每条可写 `[host:]档位=值`,host ∈ ROUTING_HOST_IDS(zcode|qoder);**裸档位=给全部支持方同款赋值**
+ *   (等价旧全局语义,双宿主同写,存量命令行脚本零破坏)。值=模型名(可带 @供应商)或品牌名,去首尾空白;
+ *   传空=清掉该档该 host。返回 {host1:{r1..r4}, host2:{...}}(只含非空档);写法不对抛 Error。纯函数可测。
  */
 export function parsePrimaryModelArgs(values) {
   const table = {};
   for (const raw of Array.isArray(values) ? values : []) {
     const s = String(raw ?? '');
     const eq = s.indexOf('=');
-    if (eq <= 0) throw new Error(`--primary-model 要写成 档位=模型或品牌,如 r2=glm-5.3、r1=deepseek、r3=(留空=不设),收到「${s}」`);
-    const tier = s.slice(0, eq).trim().toLowerCase();
+    if (eq <= 0) throw new Error(`--primary-model 要写成 [host:]档位=模型或品牌,如 r2=glm-5.3、zcode:r1=deepseek、qoder:r3=(留空=不设),收到「${s}」`);
+    const left = s.slice(0, eq).trim();
     const value = s.slice(eq + 1).trim();
-    if (!PRIMARY_MODEL_TIERS.includes(tier)) throw new Error(`--primary-model 档位只能是 r1|r2|r3|r4,收到「${s}」`);
+    let host = null;
+    let tier = left;
+    const colon = left.lastIndexOf(':');
+    if (colon >= 0) {
+      host = left.slice(0, colon).toLowerCase();
+      tier = left.slice(colon + 1);
+    }
+    if (host && !ROUTING_HOST_IDS.includes(host)) throw new Error(`--primary-model 工具名只能是 ${ROUTING_HOST_IDS.join('|')}(支持 auto 动态路由的工具),收到「${s}」`);
+    if (!PRIMARY_MODEL_TIERS.includes(tier.toLowerCase())) throw new Error(`--primary-model 档位只能是 r1|r2|r3|r4,收到「${s}」`);
     if (/[\x00-\x1f]/.test(value) || value.length > 120) throw new Error(`--primary-model ${tier} 的取值不合法(不能有控制字符,最长 120 字符)`);
-    // 空值保留为 ''(显式「清该档」标记):applyPrimaryModels 只遍历表里存在的键,直接删掉会让清档语义丢失
-    table[tier] = value;
+    const hosts = host ? [host] : ROUTING_HOST_IDS;
+    for (const h of hosts) {
+      if (!table[h]) table[h] = {};
+      // 空值保留为 ''(显式「清该档」标记):applyPrimaryModels 只遍历表里存在的键,直接删掉会让清档语义丢失
+      table[h][tier.toLowerCase()] = value;
+    }
   }
   return table;
 }
 
 /**
- * 把 --primary-model 的表并进 modelRouting:**按档合并**——传了非空值的档写入、传空的档清除、没传的档原样保留
- *   (与 --set-roots 的整表替换不同:四档各自独立,改一档不该冲掉别的档)。
- * 现表先归一(只认 r1..r4 的非空字符串;异形键/值在本次落盘时顺手收敛),归一后同值=未变更(不重写文件)。
- * 返回 {modelRouting, changed, summary}。纯函数可测。
+ * 把 --primary-model 的分表并进 modelRouting(2026-12-12 按工具分表):
+ *   primaryModels 落盘形态 = { zcode:{r1..r4}, qoder:{r1..r4} }(新形态);
+ *   旧全局形态 {r1..r4} 读入时按「双宿主同表」向外展开(一次显式写入即迁移为新形态,代理侧行为不变)。
+ *   **按 host+档合并**:传了非空值写入、传空清除、没传的档原样保留;各宿主独立,互不冲掉。
+ * 现表先归一(只认 r1..r4 的非空字符串),归一后同值=未变更(不重写文件)。返回 {modelRouting, changed, summary}。纯函数可测。
  */
 export function applyPrimaryModels(modelRouting, table) {
   const base = modelRouting && typeof modelRouting === 'object' && !Array.isArray(modelRouting) ? modelRouting : {};
   const raw = base.primaryModels && typeof base.primaryModels === 'object' && !Array.isArray(base.primaryModels) ? base.primaryModels : {};
-  const prev = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const t = String(k).toLowerCase();
-    if (PRIMARY_MODEL_TIERS.includes(t) && typeof v === 'string' && v.trim()) prev[t] = v.trim();
+  // 旧全局形态识别:顶层键全 ∈ 档位键(无宿主键)⇒ 双宿主同表(primaryModelsForHost 同口径回落)
+  const legacy = Object.keys(raw).length > 0 && !Object.keys(raw).some((k) => ROUTING_HOST_IDS.includes(k));
+  const prev = {}; // 映射前视图(只含真实配置的宿主;未配的宿主=空表)
+  for (const h of [...ROUTING_HOST_IDS]) {
+    const per = (legacy ? raw : raw[h]) && typeof (legacy ? raw : raw[h]) === 'object' ? (legacy ? raw : raw[h]) : {};
+    for (const [k, v] of Object.entries(per)) {
+      const t = String(k).toLowerCase();
+      if (PRIMARY_MODEL_TIERS.includes(t) && typeof v === 'string' && v.trim()) (prev[h] = prev[h] || {})[t] = v.trim();
+    }
   }
-  const next = { ...prev };
-  for (const t of Object.keys(table || {})) {
-    if (table[t] && String(table[t]).trim()) next[t] = String(table[t]).trim();
-    else delete next[t]; // 空串=显式清该档(表里带空串来的;没出现的键不动)
+  const next = {}; // 目标视图
+  for (const h of ROUTING_HOST_IDS) next[h] = { ...(prev[h] || {}) };
+  for (const [h, sub] of Object.entries(table || {})) {
+    if (!ROUTING_HOST_IDS.includes(h)) continue;
+    for (const t of Object.keys(sub)) {
+      if (sub[t] && String(sub[t]).trim()) next[h][t] = String(sub[t]).trim();
+      else delete next[h][t]; // 空串=显式清该档该 host
+    }
   }
-  const ordered = {};
-  for (const t of PRIMARY_MODEL_TIERS) if (next[t]) ordered[t] = next[t];
-  return { modelRouting: { ...base, primaryModels: ordered }, changed: JSON.stringify(prev) !== JSON.stringify(ordered), summary: primaryModelSummary(ordered) };
+  const perHostPlain = {};
+  for (const h of ROUTING_HOST_IDS) {
+    const ordered = {};
+    for (const t of PRIMARY_MODEL_TIERS) if (next[h] && next[h][t]) ordered[t] = next[h][t];
+    perHostPlain[h] = ordered;
+  }
+  const prevPlain = {};
+  for (const h of ROUTING_HOST_IDS) prevPlain[h] = {};
+  for (const h of ROUTING_HOST_IDS) {
+    for (const t of PRIMARY_MODEL_TIERS) if (prev[h] && prev[h][t]) prevPlain[h][t] = prev[h][t];
+  }
+  const summary = ROUTING_HOST_IDS.map((h) => `${h}:${primaryModelSummary(perHostPlain[h])}`).join('; ');
+  return { modelRouting: { ...base, primaryModels: perHostPlain }, changed: JSON.stringify(prevPlain) !== JSON.stringify(perHostPlain), summary };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
@@ -1444,12 +1499,25 @@ if (configExisted) {
     dirty = true;
     ok('[user] data 配置 modelRouting 缺可选子键(decisionModel/tierOptimize/blendNotice/modelTiers/lightSuffixes/l2),已补默认骨架(其余键原样保留,不覆盖人工配置)');
   }
-  // 四档主力模型(2026-11-30 用户需求):--primary-model 显式传值才写/改(N11 口径);按档合并,没传的档保留、传空=清该档
+  // 四档主力模型(2026-11-30 用户需求;2026-12-12 按工具分表):--primary-model 显式传值才写/改(N11 口径);
+  // 按 host+档合并,没传的保留、传空=清该档;旧全局形态首次写入即迁移为分表形态(代理行为不变——旧全局=双宿主同表)
   if (parsedArgs.primaryModelsTable) {
     const applied = applyPrimaryModels(cfgOld.modelRouting, parsedArgs.primaryModelsTable);
     cfgOld.modelRouting = applied.modelRouting;
     if (applied.changed) { dirty = true; ok(`[user] data 配置四档主力模型:${applied.summary}`); }
     else ok(`四档主力模型已是:${applied.summary}`);
+  }
+  // 品牌优先序(2026-12-12 用户需求:状态面板 tab 页可排序):--brand-priority 显式传值才写/改(N11 口径);
+  // 整表重排(校验在 parseInitArgs,集合恒=默认 9 品牌),同序=未变更不重写
+  if (parsedArgs.brandPriorityTable) {
+    const prevBp = Array.isArray(cfgOld.modelRouting?.brandPriority) ? cfgOld.modelRouting.brandPriority : null;
+    if (JSON.stringify(prevBp) !== JSON.stringify(parsedArgs.brandPriorityTable)) {
+      cfgOld.modelRouting.brandPriority = parsedArgs.brandPriorityTable;
+      dirty = true;
+      ok(`[user] data 配置品牌优先序:${parsedArgs.brandPriorityTable.join(',')}`);
+    } else {
+      ok(`品牌优先序已是:${parsedArgs.brandPriorityTable.join(',')}`);
+    }
   }
   // 20261120 裁定A:向导完成显式开路由记账(覆盖旧脚手架播种 enabled:false 的已装机;重跑向导即翻 true,幂等)。
   // 人工此后显式改回 false 的机器:仅再次重跑向导才会再翻——无向导动作不碰人工值。
@@ -1495,10 +1563,14 @@ if (configExisted) {
     autoProtocol: autoProtocolArg || 'anthropic',
     skipDirs,
     staleNonGitMs: DEFAULT_CONFIG.staleNonGitMs,
-    // 首装播种同样吃 --primary-model(2026-11-30):首装带参时主力也落进骨架,不要求二跑;applyPrimaryModels 兼任归一
-    modelRouting: parsedArgs.primaryModelsTable
-      ? applyPrimaryModels(modelRoutingScaffold(), parsedArgs.primaryModelsTable).modelRouting
-      : modelRoutingScaffold(),
+    // 首装播种同样吃 --primary-model(2026-11-30;2026-12-12 分表)与 --brand-priority(整表重排):
+    // 首装带参时一并落进骨架,不要求二跑;applyPrimaryModels 兼任归一
+    modelRouting: (() => {
+      let scaffold = modelRoutingScaffold();
+      if (parsedArgs.primaryModelsTable) scaffold = applyPrimaryModels(scaffold, parsedArgs.primaryModelsTable).modelRouting;
+      if (parsedArgs.brandPriorityTable) scaffold.brandPriority = parsedArgs.brandPriorityTable;
+      return scaffold;
+    })(),
   }, null, 2));
   // 注解库独立文件(2026-11-07 拆出 config):首装建空表,已有则不动(增量沉淀)
   if (!fs.existsSync(KNOWN_ANNOTATIONS_PATH)) {
@@ -2137,7 +2209,11 @@ import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntr
 export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry };
 // HostSpec 注册表(阶段二,2026-12-04):四端钩子计划/转发器清单/最小钩子数的真源迁 hosts/,
 // init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
-import { HOSTS } from './hosts/index.mjs';
+// ROUTING_HOST_IDS=auto 路由支持方(主力模型分表的 host 白名单,2026-12-12),单源自注册表不镜像。
+import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs';
+// 品牌优先序校验单源(2026-12-12 --brand-priority):与 modelRoutingScaffold 字面量同集合,
+// 跨侧一致性由 test/routing/modelRoute.test.mjs S7-N1 源码正则守卫。
+import { DEFAULT_BRAND_PRIORITY } from './modelRoute.mjs';
 const zcodeSpec = HOSTS.zcode;
 // AGENTS.md 剥离纯函数单源(2026-12-04 单仓退订清理):与 uninit 同一实现,剥被移除 root 的注入段。
 import { stripAgentsFile } from './agentsSections.mjs';

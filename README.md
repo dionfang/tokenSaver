@@ -115,7 +115,7 @@ node search.mjs 关键词 --k 5
 ### 初始化参数
 
 ```bash
-node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model r2=模型|品牌] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model [zcode:|qoder:]r2=模型|品牌] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 ```
 
 `--roots`:逗号分隔的扫描目录,写入 `data/code-index.config.json`。正斜杠、反斜杠都可以。
@@ -136,7 +136,9 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--memorix-llm-*`:配置 memorix 记忆蒸馏的独立 LLM(provider/model/base-url/api-key 四参成组,只支持独立 API;provider 取 `openai`(Chat Completions)/`anthropic`/`response`(Responses);四参每次均须提供,换模型名或密钥重跑即可更新)。
 
-`--primary-model`:`r1=...|r2=...|r3=...|r4=...` 按档设置主力模型(可重复,按档合并;传 `r2=` 空值清该档)。
+`--primary-model`:`[host:]r1=...|[host:]r2=...|...` 按工具设置四档主力模型(可重复,按工具+档合并;`host` 取 `zcode|qoder`(支持 auto 路由的工具),裸档位=各支持方同写;传 `[host:]r2=` 空值清该档)。
+
+`--brand-priority`:`glm,minimax,deepseek,...` 整表重排品牌优先序(须恰好含全部默认 9 品牌且无重复;只改次序不增删;也可以直接用托盘「参数配置 → 主力模型配置」页的「默认模型优先级」tab 调整)。
 
 `--ollama-tune`:只写用户级 `OLLAMA_MAX_LOADED_MODELS=5` 后退出,不做其余部署。
 
@@ -180,7 +182,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 | 键 | 说明 |
 |---|---|
 | `enabled` | prompt-guard 门控(默认 `true`)。关闭=停 L1 分类、定档行注入与路由日志;auto 流量无论开关都照常路由 |
-| `primaryModels` | 四档主力模型 `{r1..r4:'模型[@供应商]' 或 品牌名'}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。也可用托盘「参数配置 → 主力模型配置」页 |
+| `primaryModels` | 按工具的四档主力模型 `{zcode:{r1..r4:'模型[@供应商]' 或 品牌名'}, qoder:{...}}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。各工具只看自己的子表,auto 档不跨工具路由;旧全局形态 `{r1..r4}` 仍可读(双宿主同表回落)。也可用托盘「参数配置 → 主力模型配置」页 |
 | `brandPriority` | 同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | 同名模型挂多供应商时的取序,配额尽自动滑下一供应商 |
 | `retryOnRateLimit` / `maxRetries` | 上游失败同轮换模型重试(默认 true / 2) |
@@ -313,7 +315,7 @@ Later, edit `roots` in `data/code-index.config.json` and run `node init.mjs` wit
 ### init options
 
 ```bash
-node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model r2=model|brand] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model [zcode:|qoder:]r2=model|brand] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 ```
 
 `--roots`: comma-separated directories to scan, written to `data/code-index.config.json`. Forward slashes and backslashes both work.
@@ -334,7 +336,9 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--memorix-llm-*`: configure the LLM for Memorix memory distillation (provider/model/base-url/api-key as a group of four, standalone API only; provider is `openai` (Chat Completions), `anthropic`, or `response` (Responses); all four values are required on every run; re-run to update the model name or key).
 
-`--primary-model`: `r1=...|r2=...|r3=...|r4=...` sets the primary model per tier (repeatable, merged per tier; an empty value like `r2=` clears that tier).
+`--primary-model`: `[host:]r1=...|[host:]r2=...|...` sets primary models per tool per tier (repeatable, merged per tool and tier; `host` is `zcode|qoder` — the tools that support auto routing; a bare tier writes the same value to all supported tools; an empty value like `[host:]r2=` clears that tier for that tool).
+
+`--brand-priority`: e.g. `glm,minimax,deepseek,...` reorders the whole brand call order list (must contain exactly all 9 default brands with no duplicates; order only — brands cannot be added or removed). The same can be done from the tray's Settings -> primary models page, under the "Default model priority" tab.
 
 `--ollama-tune`: only writes user-level `OLLAMA_MAX_LOADED_MODELS=5`, then exits without any other deployment steps.
 
@@ -378,7 +382,7 @@ The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`);
 | Key | Meaning |
 |---|---|
 | `enabled` | prompt-guard gate (default `true`); off stops L1 classification, the tier line, and the routing log — auto routing itself is unaffected |
-| `primaryModels` | Per-tier primary models `{r1..r4:'model[@provider]' or a brand name}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Also configurable from the tray's Settings -> primary models page |
+| `primaryModels` | Per-tool primary models `{zcode:{r1..r4:'model[@provider]' or a brand name}, qoder:{...}}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Each tool only reads its own sub-table — `auto` routing never crosses tools; the legacy global shape `{r1..r4}` is still readable (falls back to the same table for both hosts). Also configurable from the tray's Settings -> primary models page |
 | `brandPriority` | Within-tier brand call order (default glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | Same-name ordering when one model is hosted by several providers; an exhausted quota slides to the next one |
 | `retryOnRateLimit` / `maxRetries` | Same-turn model re-selection on upstream failure (default true / 2) |
