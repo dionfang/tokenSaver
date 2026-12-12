@@ -56,7 +56,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, loadConfig, PROXY_PORT, PACKED_INSTALL } from './config.mjs';
+import { DATA_DIR, loadConfig, PROXY_PORT, PACKED_INSTALL, portsFor } from './config.mjs';
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
@@ -1031,13 +1031,15 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     // 判定收窄(2026-12-12 用户裁定):只有「127.0.0.1 且端口=本形态代理端口」才是代理自身入口;
     // 旧口径「127.0.0.1 一律跳过」会误伤本机回环地址的合法上游(如 Strata 本地引擎 127.0.0.1:47831),
     // 导致其模型不进快照、主力模型下拉不显示。路径不参与判断。
+    // 两形态端口经 config 的 portsFor 派生(不写字面量,守 portCleanup 的端口单源纪律)
     let base = raw;
     let apiKey = e.apiKey;
     let isIngress = false;
-    const isProxySelf = raw.includes('127.0.0.1') && new RegExp(`:(${PROXY_PORT}|8117)(/|$)`).test(raw);
+    const proxySelfRe = new RegExp(`:(?:${portsFor(true).proxy}|${portsFor(false).proxy})(?:/|$)`);
+    const isProxySelf = raw.includes('127.0.0.1') && proxySelfRe.test(raw);
     if (isProxySelf) {
       const prev = old.providers?.[pid];
-      if (!prev || !prev.baseUrl || new RegExp(`:(${PROXY_PORT}|8117)(/|$)`).test(prev.baseUrl)) continue; // 无从恢复真实上游,跳过
+      if (!prev || !prev.baseUrl || proxySelfRe.test(prev.baseUrl)) continue; // 无从恢复真实上游,跳过
       base = prev.baseUrl;
       apiKey = prev.apiKey || apiKey;
       isIngress = true;
