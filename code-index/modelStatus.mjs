@@ -1408,10 +1408,19 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
   let decisionRunning = null;
   let decisionOk = null;
   let residentReady = false;
+  // 常驻分项就绪(2026-12-12 用户裁定:三盏模型灯独立判定,不再被 residentReady 折叠成同黄同绿)。
+  // 真源=常驻进程 /health 的 embedOk/rerankOk(localResident 逐个模型加载后分别置位;精排降级跳过
+  // =rerankOk false 但进程仍活)。常驻不在/探活失败=null(未知,消费端回落 residentReady 旧口径)。
+  let residentEmbedOk = null;
+  let residentRerankOk = null;
   let psLoadingWindow = false; // 2026-11-25:ollama 分支置位(探针撞冷加载窗口);local 分支恒 false
   if (modelIn === 'local') {
     const health = await residentHealth();
     residentReady = !!(health?.embedOk && health?.rerankOk);
+    // 分项就绪落 health(2026-12-12):常驻活但某一端没起来时,面板能显出「嵌入绿/精排红」而非两盏同色。
+    // 探活失败(health=null)保持 null=未知,消费端回落 residentReady。
+    residentEmbedOk = health ? (health.embedOk === true) : null;
+    residentRerankOk = health ? (health.rerankOk === true) : null;
     decisionOk = decisionLocalWanted() ? (health?.decisionOk === true) : null;
     // local 常驻自愈(2026-11-03):常驻进程按 OLLAMA_KEEP_ALIVE(默认 24h)空闲自退或崩溃后,原设计靠下次检索懒拉起(冷启动数秒);
     // 这里借每轮健康评估判定,缺位即 detached 后台跑 warm.mjs(其 local 分支=ensureLocalResident);fail-open。
@@ -1488,6 +1497,8 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     signatureStale: vectorSignatureStale(meta),
     snapshotOk: pairedSnapshotUsable(modelIn),
     residentReady,
+    residentEmbedOk, // 分项就绪(2026-12-12):托盘嵌入/精排灯各吃各的
+    residentRerankOk,
     embedPid: readEmbedPid(),
     models,
     modelIn,
