@@ -1027,13 +1027,17 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     if (!raw) continue;
     const models = e.models;
     const pid = e.providerId;
-    // auto 虚拟档(客户端只选它):不进快照的 models(它不是可转发模型),但仍是入口
+    // auto 虚拟档(客户端只选它):不进快照的 models(它不是可转发模型),但仍是入口。
+    // 判定收窄(2026-12-12 用户裁定):只有「127.0.0.1 且端口=本形态代理端口」才是代理自身入口;
+    // 旧口径「127.0.0.1 一律跳过」会误伤本机回环地址的合法上游(如 Strata 本地引擎 127.0.0.1:47831),
+    // 导致其模型不进快照、主力模型下拉不显示。路径不参与判断。
     let base = raw;
     let apiKey = e.apiKey;
     let isIngress = false;
-    if (raw.includes('127.0.0.1')) {
+    const isProxySelf = raw.includes('127.0.0.1') && new RegExp(`:(${PROXY_PORT}|8117)(/|$)`).test(raw);
+    if (isProxySelf) {
       const prev = old.providers?.[pid];
-      if (!prev || !prev.baseUrl || prev.baseUrl.includes('127.0.0.1')) continue; // 无从恢复真实上游,跳过
+      if (!prev || !prev.baseUrl || new RegExp(`:(${PROXY_PORT}|8117)(/|$)`).test(prev.baseUrl)) continue; // 无从恢复真实上游,跳过
       base = prev.baseUrl;
       apiKey = prev.apiKey || apiKey;
       isIngress = true;
