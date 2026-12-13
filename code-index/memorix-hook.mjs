@@ -8,6 +8,8 @@
  *   捕获:post_tool / post_edit / post_command / session_end 把工具调用、命令、改动落成 observation,无注入。
  * 本转发器:捕获类经新版中继时转后台(宿主不等,见 CAPTURE_ONLY_EVENTS / detachSafe),否则同步;
  *   注入类一律同步,把注入内容按 host 分形状输出。
+ * 每轮召回(2026-12-13):提示类事件另经 memorixRecall.mjs 按用户真实提问只读召回相关记忆,与上游注入合并
+ *   (上游简报预算 180 tokens 且用假任务,普通提问原本拿不到记忆;详见该文件头)。
  *
  * 协议(活体实测):stdin 收宿主原始钩子 JSON → spawn `memorix hook --agent <claude|cursor> --event <原始事件名>`
  *   (stdin 透传)→ memorix 回 {continue, systemMessage?, hookSpecificOutput?.additionalContext?}。
@@ -27,6 +29,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { kickWatchdogIfStale } from './memorixWatchdog.mjs';
 import { wrapMemorixInjection } from './hosts/injectionShapes.mjs';
+import { memorixTurnRecall, mergeTurnRecall, safeTurnRecall, semanticFallbackText } from './memorixRecall.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -155,12 +158,23 @@ export function adaptPayloadForUpstream(payload, host) {
   return { ...payload, tool_name: mapped }; // 上游 normalizeClaude 只读 payload.tool_name
 }
 
-/** 能否转后台(2026-11-26):detached 后台进程须活过本钩子。
+/** 能否转后台(2026-11-26 保守同步;2026-12-13 用户裁定分阶段放开,先 ZCode):
  *  非 Windows:无 Job Object/taskkill 树杀,detached 天然安全。
- *  Windows:ZCode executionPort 在根进程退出后调 terminateProcessTree(taskkill /T /F),
- *  可能连带杀 detached 子进程(待动态验证);经 relay r2 时它解除级联+传标记,确定安全。
- *  无标记的 Windows 直启保守走同步(慢而正确),防记忆静默丢失。 */
-const detachSafe = () => process.platform !== 'win32' || process.env.TOKENSAVER_RELAY_DETACH_SAFE === '1';
+ *  Windows:ZCode 3.18.2 实弹确认正常退出不杀 detached(20261129 六捕获+跨回合 12 分存活);
+ *  Cursor 3.x 静态+探针+真实会话三层证据齐(无 JobObject、正常 exit 不杀树;taskkill /T 仅超时/取消
+ *  且根活着时穿透——放开后根 ~50ms 即退出,可被连杀窗口远小于同步的 ~2s,捕获完成率反升;
+ *  agent_reports/detach-probe-20261213/findings.md)。
+ *  分阶段:zcode 默认放开;cursor/qoder/trae 待 ZCode 观察期(hookTimeoutsReport+落库数)确认后再放。
+ *  kill-switch:TOKENSAVER_RELAY_DETACH_SAFE=0 显式回同步(任何宿主);=1 显式全放开(含未验证宿主,
+ *  兼容 relay r2 传标记形态);未设=按宿主默认。 */
+export function detachSafeFor(host, env = process.env, platform = process.platform) {
+  if (platform !== 'win32') return true;
+  const flag = String(env.TOKENSAVER_RELAY_DETACH_SAFE ?? '').trim();
+  if (flag === '0') return false;
+  if (flag === '1') return true;
+  return host === 'zcode';
+}
+const detachSafe = (host) => detachSafeFor(host);
 
 /** 捕获类:后台跑,不占宿主预算。返回是否已成功转后台(false=调用方回落同步路径)。
  *  载荷经临时文件传给 memorix-capture-bg.mjs(它用 Node 管道喂 stdin,退出时删文件)——
@@ -183,21 +197,28 @@ function spawnCaptureDetached(resolved, hookArgs, stdinJson) {
 }
 
 /** 主流程:读 stdin → spawn memorix hook → 提取注入 → 宿主格式输出。fail-open {}。
- *  捕获类事件:经新版中继时转后台(detachSafe),宿主立即返回 {},记忆异步照常落库;否则同步等它。 */
-export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', stdinJson = '', cli = null, timeoutMs = memorixHookTimeoutMs(event), asyncCapture = true } = {}) {
-  const resolved = cli || resolveMemorixHookCli({});
-  if (!resolved || !event) return {};
-  // 捕获前置过滤(2026-11-26):只读/检索/状态类噪声不转发,省 CLI 启动;解析失败放行(fail-open)
+ *  捕获类事件:经新版中继时转后台(detachSafe),宿主立即返回 {},记忆异步照常落库;否则同步等它。
+ *  每轮召回(2026-12-13,memorixRecall.mjs):提示类事件按用户真实提问只读召回相关记忆并与上游注入合并——上游只在
+ *  续接/压缩后/onboarding 才注入,普通提问原本拿不到任何记忆。召回不依赖上游结果(CLI 未装/超时/无注入都照常),
+ *  召回自身出错或取不到即不注入;测试用 turnRecall / resolveCli 注入替身。 */
+export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', stdinJson = '', cli = null, timeoutMs = memorixHookTimeoutMs(event), asyncCapture = true, turnRecall = memorixTurnRecall, resolveCli = resolveMemorixHookCli, semanticFallback = semanticFallbackText } = {}) {
   let payload = null;
   try { payload = JSON.parse(stdinJson); } catch { /* 非法 JSON → 放行,交上游处理 */ }
+  let recallText = safeTurnRecall(turnRecall, event, payload);
+  // 语义兜底(2026-12-13):词法零命中才走(独立进程 1.8s 预算,fail-open);有词法命中不额外花预算。
+  if (!recallText) recallText = semanticFallback({ event, payload, lexicalText: recallText }) || '';
+  const finish = (out) => mergeTurnRecall(out, recallText, { host, event });
+  const resolved = cli || resolveCli({});
+  if (!resolved || !event) return finish({});
   // TRAE 工具名适配(2026-11-30):透传上游前把 RunCommand 等上游不认的工具名映射为 bash,
   // 否则被判 category=unknown → "unverified automatic activity" 短命追踪(详见 adaptPayloadForUpstream)。
   const adapted = payload ? adaptPayloadForUpstream(payload, host) : payload;
   if (adapted && adapted !== payload) { payload = adapted; stdinJson = JSON.stringify(adapted); }
-  if (!shouldCaptureEvent(event, payload)) return {};
+  // 捕获前置过滤(2026-11-26):只读/检索/状态类噪声不转发,省 CLI 启动;解析失败放行(fail-open)
+  if (!shouldCaptureEvent(event, payload)) return finish({});
   const hookArgs = ['hook', '--agent', agent, '--event', event];
   let detached = false;
-  if (asyncCapture && detachSafe() && CAPTURE_ONLY_EVENTS.has(event)) {
+  if (asyncCapture && detachSafe(host) && CAPTURE_ONLY_EVENTS.has(event)) {
     try { detached = spawnCaptureDetached(resolved, hookArgs, stdinJson); } catch { /* 转不了后台就走同步 */ }
   }
   if (detached) return {};
@@ -211,15 +232,15 @@ export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', s
       // 直接把三个 memorix 钩子(8-10s 预算)从超时线拉回。hook 只做一次检索/捕获,默认 heap 够用。
       env: { ...process.env, __MEMORIX_HEAP: '1' },
     });
-    if (r.status !== 0) return {};
+    if (r.status !== 0) return finish({});
     out = r.stdout;
-  } catch { return {}; }
+  } catch { return finish({}); }
   const ctx = extractMemorixInjection(out);
-  if (!ctx) return {}; // 捕获类静默 / 无注入
+  if (!ctx) return finish({}); // 捕获类静默 / 无注入
   // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一;2026-11-25 审查修复口径迁入):
   // Cursor 原生钩子只认顶层 additionalContext(prompt-guard 同款);ZCode/Qoder 认 hookSpecificOutput 包
   // (Qoder qoderWrapSource 两种形状都认,ZCode 直挂无包装层)。未知 host fail-open 沿用包形状。
-  return wrapMemorixInjection(host, event, ctx);
+  return finish(wrapMemorixInjection(host, event, ctx));
 }
 
 // ---------- CLI 入口 ----------

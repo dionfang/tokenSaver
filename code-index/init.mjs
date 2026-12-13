@@ -655,12 +655,14 @@ export function killStaleMemorixServe({
  *  (transformersLoader 崩);②--no-save 装的包会被下一次主项目 `npm install` 当 extraneous 剪掉。
  *  vendor 子目录有自己的 package.json(memorix 登记为 dependency),主项目 npm 不认识也不会碰它。
  *  --omit=optional 只作用于 vendor 树(裁 @lancedb 326MB/better-sqlite3,api 路径零依赖,916MB→~250MB)。
- *  版本钉 MEMORIX_PINNED_VERSION 与 tray/build/memorix-staged 同源。失败一律不阻主流程(fail-open)。
+ *  版本钉 MEMORIX_PINNED_VERSION 只作用于这份 CLI vendor。安装包内置版本另钉在
+ *  tray/build/stage-memorix.mjs 的 MEMORIX_PACK_VERSION,两边互不跟随。失败一律不阻主流程(fail-open)。
  *  moduleDir 注入供单测(不真 npm)。 */
 import { patchMemorixCursorContinuation } from './memorixCursorPatch.mjs';
 import { patchMemorixAnthropicUrl } from './memorixAnthropicUrlPatch.mjs';
 import { patchMemorixResponseProtocol } from './memorixResponseProtocolPatch.mjs';
 import { patchMemorixEmbedTimeout } from './memorixEmbedTimeoutPatch.mjs';
+import { patchMemorixReconcileLock } from './memorixReconcilePatch.mjs';
 import { CURSOR_MEMORIX_EVENTS, cursorMemorixTimeoutSec } from './memorix-cursor-hook.mjs';
 export const MEMORIX_PINNED_VERSION = '1.10.4';
 export function memorixVendorDir(moduleDir = here) { return path.join(moduleDir, 'vendor', 'memorix'); }
@@ -684,6 +686,9 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
     const emb = patchMemorixEmbedTimeout(entry);
     if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
     else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
+    const lock = patchMemorixReconcileLock(entry);
+    if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
+    else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
     onInfo('  [ok] memorix 已本地安装(校验过)');
     return { installed: true, already: true, entry };
   }
@@ -707,6 +712,9 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
     const emb = patchMemorixEmbedTimeout(entry);
     if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
     else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
+    const lock = patchMemorixReconcileLock(entry);
+    if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
+    else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
     onInfo(`  [ok] memorix 已本地安装 v${MEMORIX_PINNED_VERSION}(vendor 隔离区,--omit=optional 裁剪,不占全局 npm)`);
     return { installed: true, entry };
   }
@@ -1044,11 +1052,20 @@ const log = (s) => console.log(s);
 const ok = (s) => console.log(`  [ok] ${s}`);
 
 export const DIET_MARK = '<!-- output-diet-v10 -->';
+export const GUIDANCE_MARK = '<!-- memorix-guidance:v1 -->';
 
 /** 输出纪律块:标记行 + output-diet.md 全文(内容同步自 A/B 实验的 v7 定稿,防漂移由 init.test 断言)。 */
 export function dietBlock(hereDir) {
   const body = fs.readFileSync(path.join(hereDir, 'output-diet.md'), 'utf8').trim();
   return `${DIET_MARK}\n${body}\n`;
+}
+
+/** Memorix 使用指引块(2026-12-13 P0,对比官方 setup 的 guidance 面补齐):标记行 + memorix-guidance.md 全文。
+ *  内容按 micro 档(9 工具)裁剪——只教装机注册的 micro 档暴露的工具,勿教 lite/team 才有的。
+ *  位置恒在 output-diet 段之前(ruleDriftCheck 以 diet 标记→EOF 为规则段,guidance 不得落其后)。 */
+export function guidanceBlock(hereDir) {
+  const body = fs.readFileSync(path.join(hereDir, 'memorix-guidance.md'), 'utf8').trim();
+  return `${GUIDANCE_MARK}\n${body}\n`;
 }
 
 /** 纯函数:给定 AGENTS.md 原文与纪律块,返回应用后的全文(追加/替换文末输出纪律段,剥离旧 Ponytail 段)。
@@ -1067,7 +1084,7 @@ export function withEol(text, eol) {
   return eol === '\r\n' ? text.replace(/\r?\n/g, '\r\n') : text;
 }
 
-/** 刷新单仓 AGENTS.md 两个注入段(检索纪律 + 输出纪律),不碰 hooks/索引;init 与 deploySync 共用。 */
+/** 刷新单仓 AGENTS.md 三个注入段(检索纪律 + memorix 使用指引 + 输出纪律),不碰 hooks/索引;init 与 deploySync 共用。 */
 function wireAgents(root) {
   const agentsPath = path.join(root, 'AGENTS.md');
   const rel = path.relative(root, here).split(path.sep).join('/');
@@ -1081,7 +1098,7 @@ function wireAgents(root) {
   // 标记行做锚(2026-11-08 加固):不再锚定标题文字——用户改过 `## 代码检索纪律` 标题也能命中替换,
   // 不会走追加分支产生双段;lookahead 兼容另一段 code-index/ponytail/output-diet 标记与任意 H2。
   // 匹配体必须吞掉标记行+标题行(标题文字可变),否则 lookahead 会命中段内自己的 H2 只换掉标记行。
-  const sectionRe = /<!-- code-index[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet)[^>]* -->|\r?\n## |$)/;
+  const sectionRe = /<!-- code-index[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n## |$)/;
   if (content && sectionRe.test(content)) {
     // 全局替换兼历史双段自愈:第一段换新块,旧版本(标题被改时追加)残留的多余 code-index 段一并剥除
     let seen = false;
@@ -1102,7 +1119,18 @@ function wireAgents(root) {
     fs.writeFileSync(agentsPath, block);
     ok(`[${path.basename(root)}] AGENTS.md 已写入检索纪律段(${nItems} 条)`);
   }
+  upsertGuidance(agentsPath);
   upsertDiet(agentsPath);
+}
+
+/** 插入或原位替换 memorix 使用指引段(漂移恒刷新,与 MCP 入口漂移同口径);恒在 output-diet 之前。 */
+function upsertGuidance(agentsPath) {
+  const content = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : '';
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const next = withEol(applyGuidance(content, guidanceBlock(here)), eol);
+  if (next === content) { ok(`[memorix-guidance] 已一致,跳过`); return; }
+  fs.writeFileSync(agentsPath, next.endsWith('\n') ? next : next + eol);
+  ok(content.includes('memorix-guidance') ? `[memorix-guidance] 已按 memorix-guidance.md 更新` : `[memorix-guidance] 已插入 Memorix 使用指引段`);
 }
 
 /** 追加或替换文末输出纪律段;旧 Ponytail 段一并剥离(实测反效果)。 */
@@ -2215,8 +2243,9 @@ import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs';
 // 跨侧一致性由 test/routing/modelRoute.test.mjs S7-N1 源码正则守卫。
 import { DEFAULT_BRAND_PRIORITY } from './modelRoute.mjs';
 const zcodeSpec = HOSTS.zcode;
-// AGENTS.md 剥离纯函数单源(2026-12-04 单仓退订清理):与 uninit 同一实现,剥被移除 root 的注入段。
-import { stripAgentsFile } from './agentsSections.mjs';
+// AGENTS.md 剥离/指引段纯函数单源(2026-12-04 单仓退订清理;2026-12-13 增 applyGuidance):
+// 与 uninit 同一实现,剥被移除 root 的注入段;guidance 写入与剥除同仓单源。
+import { stripAgentsFile, applyGuidance } from './agentsSections.mjs';
 
 /** 用户级转发器文件名单一来源(2026-11-10 纪律段第 10 条):uninit 的清理清单与 deploySync 的
  *  hooks 同步门禁都从这里取,禁止在 uninit 手抄。增删/改名 rewrite*UserHooks 里的转发器时,

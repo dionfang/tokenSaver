@@ -1,8 +1,9 @@
 /**
- * agentsSections.mjs — AGENTS.md 注入段的剥离纯函数单源(2026-12-04 单仓退订清理)。
+ * agentsSections.mjs — AGENTS.md 注入段的写入/剥离纯函数单源(2026-12-04 单仓退订清理;
+ * 2026-12-13 增 memorix 指引段,写入函数 applyGuidance 与剥函数同仓单源)。
  *
- * 背景:init.mjs wireAgents 写入两段(<!-- code-index --> 检索纪律 + <!-- output-diet --> 输出纪律);
- * uninit.mjs 全局卸载时剥除。此前剥函数只在 uninit,init 的 --set-roots 移除 root 时无法复用
+ * 背景:init.mjs wireAgents 写入三段(<!-- code-index --> 检索纪律 + <!-- memorix-guidance --> 使用指引
+ * + <!-- output-diet --> 输出纪律,恒文末);uninit.mjs 全局卸载时剥除。此前剥函数只在 uninit,init 的 --set-roots 移除 root 时无法复用
  * (init 不能 import uninit——uninit 已 import init,反向会成环),被删 root 的纪律段残留原地。
  * 本模块把三段剥离 + 单文件还原从 uninit 抽出为纯函数单源:uninit 转发导出(消费方零改动),
  * init 在 --set-roots 移除名单时调用,实现「单仓退订清理」。
@@ -23,12 +24,12 @@ const PONYTAIL_MARK = '<!-- ponytail -->';
  *  连段后无标题的用户纯文本一起删。收窄:段体以编号条目行结尾——尾部非编号行保留不删;
  *  段内无编号行(未知形态)维持旧行为(无法判定边界,保守不动)。 */
 export function stripDisciplineSection(content) {
-  const sectionRe = /<!-- code-index[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet)[^>]* -->|\r?\n#{2,6} |$)/;
+  const sectionRe = /<!-- code-index[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n#{2,6} |$)/;
   const m = content.match(sectionRe);
   if (!m) return null;
   let cut = m[0];
   const rest = content.slice(m.index + m[0].length);
-  const bounded = /\r?\n<!-- (?:code-index|ponytail|output-diet)[^>]* -->|\r?\n#{2,6} /.test('\n' + rest);
+  const bounded = /\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n#{2,6} /.test('\n' + rest);
   if (!bounded) {
     const lines = cut.split(/\r?\n/);
     let last = -1;
@@ -76,10 +77,51 @@ export function stripPonytailSection(content) {
   return { content: content.slice(0, idx) + content.slice(end), changed: true };
 }
 
+/** guidance 段边界:标记行+标题行(标题文字可变,锚是标记)起,到下一个注入段标记/任意层级标题/文末。
+ *  与 stripDisciplineSection 同构;段体以编号条目行结尾,无界时尾部非编号行保留(S3-F1 同族收窄)。 */
+const GUIDANCE_SECTION_RE = /<!-- memorix-guidance[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n#{2,6} |$)/;
+
+/** 剥掉 memorix 使用指引段(2026-12-13 P0):按标记锚切,段后用户内容保留。 */
+export function stripGuidanceSection(content) {
+  const m = content.match(GUIDANCE_SECTION_RE);
+  if (!m) return { content, changed: false };
+  let cut = m[0];
+  const rest = content.slice(m.index + m[0].length);
+  const bounded = /\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n#{2,6} /.test('\n' + rest);
+  if (!bounded) {
+    const lines = cut.split(/\r?\n/);
+    let last = -1;
+    lines.forEach((l, i) => { if (/^\d+\.\s/.test(l)) last = i; });
+    if (last >= 0 && last < lines.length - 1) cut = lines.slice(0, last + 1).join('\n');
+  }
+  return { content: content.slice(0, m.index) + content.slice(m.index + cut.length), changed: true };
+}
+
+/** 纯函数:插入/替换 memorix 指引段(init wireAgents 消费)。位置恒在 output-diet 段之前
+ *  (diet 是文末段且 ruleDriftCheck 以 diet 标记→EOF 为规则段,guidance 不得落在其后);
+ *  无 diet 段时追加文末。已有 guidance 段原位替换,历史双段自愈(首段换新,余段剥除)。 */
+export function applyGuidance(content, block) {
+  if (GUIDANCE_SECTION_RE.test(content)) {
+    let seen = false;
+    return content.replace(new RegExp(GUIDANCE_SECTION_RE.source, 'g'), (m) => {
+      if (seen) return '';
+      seen = true;
+      return block;
+    });
+  }
+  const dietIdx = content.search(/<!-- output-diet[^>]* -->/);
+  if (dietIdx >= 0) {
+    const head = content.slice(0, dietIdx).replace(/\s+$/, '');
+    return (head ? head + '\n\n' : '') + block + '\n' + content.slice(dietIdx);
+  }
+  const head = content.replace(/\s+$/, '');
+  return (head ? head + '\n\n' : '') + block;
+}
+
 const rmLocal = (p) => { try { fs.rmSync(p, { force: true }); } catch { /* 尽力删 */ } };
 
 /**
- * 还原单个 AGENTS.md(剥除三段注入,保留用户内容)。返回:
+ * 还原单个 AGENTS.md(剥除四段注入,保留用户内容)。返回:
  *   absent(无文件) / no-injection(无注入内容) / clean(剥离并保留原文) / deleted(只剩注入内容,整删)
  * opts.dietTemplatePath:output-diet.md 模板路径(精确块匹配用;缺省走退化路径)。
  * opts.rm:删除文件函数(默认 fs.rmSync force;单测可注入替身)。
@@ -90,11 +132,13 @@ export function stripAgentsFile(agentsPath, opts = {}) {
   let content = orig;
   const stripped = stripDisciplineSection(content);
   if (stripped !== null) content = stripped;
+  const guidance = stripGuidanceSection(content);
+  content = guidance.content;
   const diet = stripDietSection(content, opts.dietTemplatePath);
   content = diet.content;
   const pony = stripPonytailSection(content);
   content = pony.content;
-  if (!pony.changed && !diet.changed && stripped === null) return 'no-injection';
+  if (!pony.changed && !diet.changed && !guidance.changed && stripped === null) return 'no-injection';
   content = content.replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '').trimEnd();
   if (!content.trim()) {
     (opts.rm || rmLocal)(agentsPath);

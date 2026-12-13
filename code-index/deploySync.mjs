@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 部署产物一致性门禁:校验本仓 AGENTS.md 的两个注入段是否等于当前代码库模板,
+ * 部署产物一致性门禁:校验本仓 AGENTS.md 的三个注入段(检索纪律/memorix 使用指引/输出纪律)是否等于当前代码库模板,
  * 并校验用户级 hooks 转发器的「安装⊆USER_FORWARDER_FILES 登记、uninit 清理≡登记」单源同步。
  *   node deploySync.mjs [--root 仓库根] [--json]
  *   node deploySync.mjs --selftest
@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findGitRoot, DATA_DIR, PACKED_INSTALL } from './config.mjs';
-import { disciplineBlock, DIET_MARK, dietBlock, USER_FORWARDER_FILES, traeHookPlan, rewriteTraeUserHooks, ensureTraeMemorixMcp, resolveMemorixCliForInit, memorixMcpServerEntry, isCodeIndexHookRef } from './init.mjs';
+import { disciplineBlock, DIET_MARK, dietBlock, GUIDANCE_MARK, guidanceBlock, USER_FORWARDER_FILES, traeHookPlan, rewriteTraeUserHooks, ensureTraeMemorixMcp, resolveMemorixCliForInit, memorixMcpServerEntry, isCodeIndexHookRef } from './init.mjs';
 import { CURSOR_FORWARDERS, QODER_FORWARDERS } from './uninit.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +24,10 @@ const opt = (name, def) => {
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : def;
 };
 
-const DISC_RE = /<!-- code-index[^>]*-->\s*## 代码检索纪律[\s\S]*?(?=\r?\n<!-- (?:ponytail|output-diet)[^>]* -->|\r?\n## |$)/;
+const DISC_RE = /<!-- code-index[^>]*-->\s*## 代码检索纪律[\s\S]*?(?=\r?\n<!-- (?:ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n## |$)/;
+// guidance 段提取与 init GUIDANCE_SECTION_RE 同构:吞标记行+标题行,lookahead 兼容下一注入段标记/
+// 任意层级标题(标题文字可变,用户改过段内标题也整段命中;只锚标记行会截出半段假红)。
+const GUIDANCE_RE = /<!-- memorix-guidance[^>]*-->[^\r\n]*\r?\n[^\r\n]*[\s\S]*?(?=\r?\n<!-- (?:code-index|ponytail|output-diet|memorix-guidance)[^>]* -->|\r?\n#{2,6} |$)/;
 const DIET_RE = /<!-- output-diet[^>]* -->[\s\S]*$/;
 
 /** 段落多重集:归行符、按空行切段、去首尾空白、过滤空段。 */
@@ -57,9 +60,20 @@ export function checkAgents(content, { rel = 'code-index', dataRel = 'data', pac
   const discExpected = disciplineBlock({ rel, dataRel, packed, toolDir });
   const dietExpected = dietBlock(path.join(here));
   const discActual = text.match(DISC_RE)?.[0];
+  const guidanceExpected = guidanceBlock(path.join(here));
+  const guidanceActual = text.match(GUIDANCE_RE)?.[0];
   const dietActual = text.match(DIET_RE)?.[0];
   if (!discActual) issues.push('缺少检索纪律段(<!-- code-index... -->)');
   else issues.push(...diffSection('检索纪律段', discExpected, discActual));
+  if (!guidanceActual) issues.push(`缺少 Memorix 使用指引段(${GUIDANCE_MARK})`);
+  else {
+    issues.push(...diffSection('Memorix 指引段', guidanceExpected, guidanceActual));
+    // 位置纪律:guidance 恒在 output-diet 之前(ruleDriftCheck 以 diet 标记→EOF 为规则段,
+    // guidance 落其后会污染 S11 的 sha 判定)。
+    const gIdx = text.search(/<!-- memorix-guidance[^>]* -->/);
+    const dIdx = text.search(/<!-- output-diet[^>]* -->/);
+    if (gIdx >= 0 && dIdx >= 0 && gIdx > dIdx) issues.push('Memorix 指引段位置错误:应在输出纪律段之前(ruleDriftCheck 规则段=diet 标记→EOF)');
+  }
   if (!dietActual) issues.push(`缺少输出纪律段(${DIET_MARK})`);
   else issues.push(...diffSection('输出纪律段', dietExpected, dietActual));
   if (text.includes('<!-- ponytail -->')) issues.push('残留旧 ponytail 段(init 会自动迁移剥离)');
@@ -153,26 +167,32 @@ export function checkTraeConfig({ home = os.homedir(), appData = path.join(home,
 function selftest() {
   const rel = 'code-index', dataRel = 'data';
   const disc = disciplineBlock({ rel, dataRel, packed: false });
+  const guidance = guidanceBlock(here);
   const diet = dietBlock(here);
-  const good = `# 项目\n\n${disc}\n${diet}`;
+  const good = `# 项目\n\n${disc}\n${guidance}\n${diet}`;
   const base = checkAgents(good, { rel, dataRel });
   if (!base.ok) throw new Error('自检失败:正确样本被判不同步\n' + base.issues.join('\n'));
   // 段落顺序调整 → 仍同步(多集比较)
   const discParas = paras(disc);
   const shuffled = discParas.slice(0, 2).concat([discParas[discParas.length - 1]], discParas.slice(2, -1)).join('\n\n');
-  if (!checkAgents(`# 项目\n\n${shuffled}\n${diet}`, { rel, dataRel }).ok) throw new Error('自检失败:段落换序被误判');
+  if (!checkAgents(`# 项目\n\n${shuffled}\n${guidance}\n${diet}`, { rel, dataRel }).ok) throw new Error('自检失败:段落换序被误判');
   // 删掉一条 → 判不同步且指出缺失段
   const dropped = discParas.filter((_, i) => i !== discParas.length - 1).join('\n\n');
-  const r1 = checkAgents(`# 项目\n\n${dropped}\n${diet}`, { rel, dataRel });
+  const r1 = checkAgents(`# 项目\n\n${dropped}\n${guidance}\n${diet}`, { rel, dataRel });
   if (r1.ok || !r1.issues.some(x => x.includes('缺少/已改段'))) throw new Error('自检失败:删段未被识别');
   // 改一个字 → 判不同步
   const edited = discParas.map(p => (p.includes('部署产物同步') ? p.replace('部署产物同步', '部署产物同歩') : p)).join('\n\n');
-  if (checkAgents(`# 项目\n\n${edited}\n${diet}`, { rel, dataRel }).ok) throw new Error('自检失败:改字未被识别');
+  if (checkAgents(`# 项目\n\n${edited}\n${guidance}\n${diet}`, { rel, dataRel }).ok) throw new Error('自检失败:改字未被识别');
   // 输出纪律段被改 → 判不同步
   const dietBad = diet.replace('直接写文件', '直接开始写文件');
-  if (checkAgents(`# 项目\n\n${disc}\n${dietBad}`, { rel, dataRel }).ok) throw new Error('自检失败:输出纪律段差异未被识别');
+  if (checkAgents(`# 项目\n\n${disc}\n${guidance}\n${dietBad}`, { rel, dataRel }).ok) throw new Error('自检失败:输出纪律段差异未被识别');
+  // guidance 段缺失/被改/位置在 diet 之后 → 都必须判不同步(2026-12-13 P0)
+  if (!checkAgents(`# 项目\n\n${disc}\n${diet}`, { rel, dataRel }).issues.some(x => x.includes('使用指引段'))) throw new Error('自检失败:guidance 缺失未被识别');
+  const guidanceBad = guidance.replace('先取简报', '先拿简报');
+  if (checkAgents(`# 项目\n\n${disc}\n${guidanceBad}\n${diet}`, { rel, dataRel }).ok) throw new Error('自检失败:guidance 段差异未被识别');
+  if (!checkAgents(`# 项目\n\n${disc}\n${diet}\n${guidance}`, { rel, dataRel }).issues.some(x => x.includes('位置错误'))) throw new Error('自检失败:guidance 落在 diet 之后未被识别');
   // 旧 ponytail 残留 → 判不同步
-  if (checkAgents(`# 项目\n\n${disc}\n${diet}\n<!-- ponytail -->\n## Ponytail 模式\n\nold\n`, { rel, dataRel }).ok) throw new Error('自检失败:ponytail 残留未被识别');
+  if (checkAgents(`# 项目\n\n${disc}\n${guidance}\n${diet}\n<!-- ponytail -->\n## Ponytail 模式\n\nold\n`, { rel, dataRel }).ok) throw new Error('自检失败:ponytail 残留未被识别');
   // hooks 同步门禁:真实 init.mjs 源必须全过;漏登记/手抄漂移必须被识别
   const realSrc = fs.readFileSync(path.join(here, 'init.mjs'), 'utf8');
   const fw = checkForwarderSync({ initSource: realSrc });
@@ -244,7 +264,7 @@ result.ok = result.issues.length === 0;
 if (argv.includes('--json')) {
   console.log(JSON.stringify({ root, rel, dataRel, ...result }, null, 1));
 } else if (result.ok) {
-  console.log(`[ok] ${agentsPath} 的两个注入段与当前代码库模板一致(${rel}),hooks 单源同步通过`);
+  console.log(`[ok] ${agentsPath} 的三个注入段与当前代码库模板一致(${rel}),hooks 单源同步通过`);
 } else {
   console.error(`[err] ${agentsPath} 与代码库模板不一致,共 ${result.issues.length} 处:`);
   for (const i of result.issues) console.error('  - ' + i);

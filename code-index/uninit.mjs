@@ -179,7 +179,7 @@ export function stripDietSection(content, dietTemplatePath) {
   // 原本体按 here 找模板(闭包);转发版默认注入同一路径,显式传参可覆盖(签名向后兼容)。
   return _stripDietSection(content, dietTemplatePath || path.join(here, 'output-diet.md'));
 }
-export { stripDisciplineSection, stripPonytailSection } from './agentsSections.mjs';
+export { stripDisciplineSection, stripPonytailSection, stripGuidanceSection } from './agentsSections.mjs';
 
 // ---------- 主流程 ----------
 
