@@ -548,7 +548,8 @@ export function normalizePrimaryModels(primaryModels) {
 /**
  * 按宿主取主力模型配置(2026-12-12 用户裁定:主力模型按 agent 工具各自独立,auto 档不跨工具路由)。
  *  新形态:primaryModels = { zcode: {r1..r4}, qoder: {r1..r4}, ... }——每宿主只看自己的子表,互不可见。
- *  旧全局形态:{r1..r4}(顶层键全 ∈ 档位键)视为双宿主同表回落(**只读兼容,不落盘迁移**)——
+ *  旧全局形态:{r1..r4}(顶层键全 ∈ 档位键)同表回落,**只读兼容,不落盘迁移**,且回落仅限
+ *  legacyRoutingHost(zcode/qoder 原双宿主);pi/opencode 不回退,取空表——
  *  既有用户配置零行为变化;下一次任一宿主显式保存后自然切为新形态。
  *  host 须 ∈ ROUTING_HOSTS(不支持路由的宿主无主力语义);未知 host 取空表。
  */

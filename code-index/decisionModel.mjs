@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, decisionActive, loadConfig } from './config.mjs';
 import { vectorsLayerPaths } from './vectorLayers.mjs'; // base 包内嵌档案的定位(轻量模块,无环)
 import { promptKey } from './buildExemplars.mjs'; // 决策台账的 pkey 与黄金集/影子账同键口径
-import { judgeLocal, extractJson, shapeAnswers } from './localDecision.mjs';
+import { judgeLocal, extractJson, shapeAnswers, localBackendOf } from './localDecision.mjs';
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 
 /** 单请求最多 16 道题(实测:questions 超过 16 直接 ValidationError)。超过就分片。 */
@@ -241,7 +241,8 @@ export function parseAnswers(json, items = [], { valid = null } = {}) {
  *     否则本地——生产默认路径零远程调用。
  * 远程路径的行为不变:分片并发(默认 2),每请求一个 AbortController 超时;单分片失败只跳过该片,
  * **全部**分片失败才算 error;429/503/网络抖动指数退避(最多 2 次、最长 400ms)。
- * 本地路径:ollama/常驻都串行。两端判定批大小恒 1 题一判(v2.7:chunkSize 不支持配置)。
+ * 本地路径:ollama 判定分片**有界并发**(2026-12-14:tev1 服务端已是 -np 16;实测默认 2 路最优,args.concurrency 可覆盖、上限 8);
+ * 常驻 strands 进程内单前向,恒 1 路串行。两端判定批大小恒 1 题一判(v2.7:chunkSize 不支持配置)。
  * 返回 {answers, usage, latencyMs(只覆盖已判分片;零判出=null,消费方记 fail/na), endpoint, chunks, failedChunks, retriedChunks, backend, error?}。
  */
 export async function judgeBatch(args = {}) {
@@ -266,12 +267,43 @@ export async function judgeBatch(args = {}) {
     let usage = null;
     const parsedAll = [];
     let judgeMs = 0; // S16-F1(20261120 夜):延迟只覆盖已判分片——失败分片的快败耗时(冷启动 2-4ms)不得进延迟样本(dm-bench 曾记伪延迟)
-    for (const chunk of chunks) {
+    const judgeStart = Date.now();
+    // 分片有界并发(2026-12-14,用户裁定):ollama 侧 tev1 已是 -np 16(--kv-unified),原实现恒串行逐片 await
+    // ⇒ 16 槽只用 1 槽。RX 6800 实测扫描(48 题 × 2 轮,取中位):cc=1 9843ms / cc=2 7380ms(1.36×)/ cc=4 7713ms(1.30×);
+    // 单题延迟 cc=1 208ms → cc=2 304ms → cc=4 621ms。**默认 2** 是吞吐/延迟的转折点,cc≥4 起 GPU 算力饱和、
+    // 只增单题延迟;argv.concurrency 可覆盖(上限 8)。常驻 strands 是进程内单前向,恒 1 路。
+    // 注意:单题热路径(judgeTier/一次一题)并发数被 min(concurrency, chunks.length)=1 钳住,零影响。
+    const cfgBase = loadConfig({ soft: true });
+    const effCfg = config ? { ...cfgBase, ...config } : cfgBase;
+    const isOllamaBackend = localBackendOf(effCfg) === 'ollama';
+    const concurrency = Math.max(1, Math.min(isOllamaBackend ? Math.floor(Number(args.concurrency) || 2) : 1, 8));
+    const runChunkTask = async (chunk) => {
       const cStart = Date.now();
       const lr = await judgeLocal({
         items: [chunk], criteria, valid, config, dataDir: args.dataDir || DATA_DIR,
         fetchFn: fetchFn || fetch, timeoutMs: args.timeoutMs || 30000, retries: args.retries ?? 1,
       });
+      const raw = (lr.rawChunks || [])[0];
+      // ONNX 打分路径直接给归一答案图(shaped);ollama systemone 路径直接给归一答案图;文本路径走 extractJson+shapeAnswers
+      const shaped = raw ? (raw.shaped || shapeAnswers(extractJson(raw.text || ''), valid)) : null;
+      // S2-5(20261119 夜):拆行——原「parseAnswers 赋值与 !shaped 早退」挤同一行,早退条件被误读为赋值失败
+      const parsed = shaped ? parseAnswers(shaped, chunk, { valid: valid || undefined }) : [];
+      return { lr, shaped, parsed, ms: Date.now() - cStart };
+    };
+    const results = [];
+    {
+      let next = 0;
+      const worker = async () => {
+        while (next < chunks.length) {
+          const i = next++;
+          results[i] = await runChunkTask(chunks[i]);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length || 1) }, worker));
+    }
+    for (const r of results) {
+      if (!r) continue;
+      const { lr, shaped, parsed, ms } = r;
       endpoint = endpoint || lr.endpoint;
       backend = backend || lr.backend;
       if (lr.skipped) skipped = true;
@@ -282,22 +314,20 @@ export async function judgeBatch(args = {}) {
           output_tokens: (usage?.output_tokens || 0) + (lr.usage.output_tokens || 0),
         };
       }
-      const raw = (lr.rawChunks || [])[0];
-      if (!raw) { failedChunks += 1; continue; }
-      // ONNX 打分路径直接给归一答案图(shaped);ollama systemone 路径直接给归一答案图;文本路径走 extractJson+shapeAnswers
-      const shaped = raw.shaped || shapeAnswers(extractJson(raw.text || ''), valid);
-      // S2-5(20261119 夜):拆行——原「parseAnswers 赋值与 !shaped 早退」挤同一行,早退条件被误读为赋值失败
-      const parsed = parseAnswers(shaped || {}, chunk, { valid: valid || undefined });
+      if (!lr.rawChunks || !lr.rawChunks.length) { failedChunks += 1; continue; }
       if (!shaped) { failedChunks += 1; continue; }
       // S2-F5(20261118):原有一行二次重映射(把 a.id 当「位置+1」再查 chunk)——parseAnswers 已按
       // items 位置解析出真实 id,再重写会在 id≠position+1 时把答案安到别的条目头上(生产 chunkSize=1 零暴露)。
       parsedAll.push(...parsed);
-      judgeMs += Date.now() - cStart;
+      judgeMs += ms;
     }
     parsedAll.sort((a, b) => a.id - b.id);
+    const judgeWallMs = Date.now() - judgeStart; // 有界并发的整体墙钟(批量层诊断用)
     if (failedChunks > 0) console.error(`[warn] judgeBatch 部分分片失败(${failedChunks}/${chunks.length}),已判答案照常计票`); // S7-9:静默失败补告警
-    // latencyMs 语义(20261121):已判分片耗时合计;零判出=null(消费方记 fail/na,不再出伪延迟样本)
-    const base = { answers: parsedAll, usage, latencyMs: parsedAll.length ? judgeMs : null, endpoint, chunks: chunks.length, failedChunks, retriedChunks: 0, backend, skipped };
+    // latencyMs 语义(20261121,2026-12-14 复核后不变):已判分片**各自实测耗时之和**——台账按答案数均摊后即
+    // 「并发争用下的真实单题延迟」(实测 16 题 4 路时单题 ≈633ms vs 空载 197ms,如实反映争用代价);
+    // 不做墙钟折算:批量层要看总耗时用 wallMs,单题延迟锚由 dm-bench(单题调用)给。
+    const base = { answers: parsedAll, usage, latencyMs: parsedAll.length ? judgeMs : null, wallMs: judgeWallMs, concurrency, endpoint, chunks: chunks.length, failedChunks, retriedChunks: 0, backend, skipped };
     // 与远程口径一致:只有**全部分片**失败才是 error(触发跳闸/弃权);部分失败只记 failedChunks,
     // 已判出的答案照常计票——否则一次超时就把整轮判定作废 + 误跳断路器
     if (!parsedAll.length) return { ...base, error: `本地决策模型判定失败:${lastErr || '无可解析答案'}` };

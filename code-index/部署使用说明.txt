@@ -144,7 +144,8 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
                                (冷却/不在快照)自动走默认优先级链;写品牌名=本档该
                                品牌整组先调;留空=不设。各工具只读自己的子表,auto
                                档不跨工具路由到其他工具的配置;旧全局形态 {r1..r4}
-                               仍可读(两工具同表回落)。
+                               仍可读(只读兼容,回落仅限原 zcode/qoder 双宿主;
+                               宿主键=zcode/qoder/pi/opencode)。
                                日常配置也可用托盘「参数配置 → 主力模型配置」页
     brandPriority              同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,
                                kimi,grok,claude,gpt,gemini;可用 --brand-priority 或
@@ -390,7 +391,9 @@ explicit values are preserved and only missing optional keys get default scaffol
                                head as a group; empty = none. Each tool only reads
                                its own sub-table — auto routing never crosses tools;
                                the legacy global shape {r1..r4} is still readable
-                               (same table for both tools). Day-to-day
+                               (read-only compatibility; fallback applies only to
+                               the original zcode/qoder hosts; host keys =
+                               zcode/qoder/pi/opencode). Day-to-day
                                configuration also via the tray's Settings ->
                                primary models page
     brandPriority              brand call order within a tier (default glm,deepseek,

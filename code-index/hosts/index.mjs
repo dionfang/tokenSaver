@@ -1,6 +1,6 @@
 /**
- * hosts/index.mjs — HostSpec 注册表(阶段二 2026-12-04;阶段三同日扩 routing)。
- * 单一入口:四端宿主描述(zcode/qoder/cursor/trae)各一个文件,本表聚合。
+ * hosts/index.mjs — HostSpec 注册表(阶段二 2026-12-04;阶段三同日扩 routing;2026-12-14 扩至八端)。
+ * 单一入口:八端宿主描述(zcode/qoder/cursor/trae/claude-code/codex/pi/opencode)各一个文件,本表聚合。
  * 设计约束(阶段一已立,本阶段延续):
  *   - 本表只收「宿主差异的数据」;三模块核心逻辑(modelStatus 账本、modelRoute 路由、
  *     memorix-hook 转发协议)不 import 本表——方向永远是「接入层消费核心」,不是反向。

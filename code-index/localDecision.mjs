@@ -15,7 +15,7 @@
 import { DATA_DIR, loadConfig, OLLAMA_KEEP_ALIVE } from './config.mjs';
 import { residentDecide } from './localResident.mjs';
 import { gpuOptions } from './ollamaGuard.mjs';
-import { embedBusy, EMBED_BUSY_REASON } from './embedGate.mjs';
+import { shouldYieldToEmbed, EMBED_BUSY_REASON } from './embedGate.mjs';
 
 export const LOCAL_DECISION_JSON_HEADER = '输出**一个** JSON 对象(不要 markdown 围栏、不要解释):';
 
@@ -266,9 +266,9 @@ export async function judgeLocal({ items, criteria = null, valid = null, config 
   const modelName = isOllama ? (cfg && cfg.models && cfg.models.decision) : (cfg && cfg.models && cfg.models.localDecision);
   const ollamaBase = isOllama ? String((cfg && cfg.ollamaBase) || 'http://localhost:11434').replace(/\/+$/, '') : null;
   if (!modelName) return { rawChunks: [], error: 'config.mjs 未配置本地决策模型名(decision/localDecision)', backend: 'local:未配置' };
-  // 批量嵌入让行(2026-11-10):ollama 单队列,重嵌期间判定票主动跳过——带上 skipped 标记,
-  // 调用方据此**不触发断路器**(忙跳过≠故障),三票照常、完全离线可签。
-  if (isOllama && embedBusy(dataDir)) {
+  // 批量嵌入让行(2026-11-10;2026-12-14 自适应):ollama 单队列,重嵌**大头**期间判定票主动跳过——带上 skipped 标记,
+  // 调用方据此**不触发断路器**(忙跳过≠故障),三票照常、完全离线可签;只剩小尾巴时照常判定(实测并发只增延迟)。
+  if (isOllama && shouldYieldToEmbed(dataDir)) {
     return { rawChunks: [], usage: null, latencyMs: 0, endpoint: null, chunks: items.length, failedChunks: items.length, retriedChunks: 0, backend: `ollama:${modelName}`, error: EMBED_BUSY_REASON, skipped: true };
   }
   const started = Date.now();

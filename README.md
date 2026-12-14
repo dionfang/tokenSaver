@@ -92,7 +92,7 @@ ollama pull tev1:0.8b
 
 #### 客户端安装(托盘守护程序,推荐)
 
-安装包随 Release 发布:在线包 ≈260MB(1.1.x 实物口径;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
+安装包随 Release 发布:在线包 ≈257MB(1.2.2 实物口径 269,437,662 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
 首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
@@ -186,7 +186,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 | 键 | 说明 |
 |---|---|
 | `enabled` | prompt-guard 门控(默认 `true`)。关闭=停 L1 分类、定档行注入与路由日志;auto 流量无论开关都照常路由 |
-| `primaryModels` | 按工具的四档主力模型 `{zcode:{r1..r4:'模型[@供应商]' 或 品牌名'}, qoder:{...}}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。各工具只看自己的子表,auto 档不跨工具路由;旧全局形态 `{r1..r4}` 仍可读(双宿主同表回落)。也可用托盘「参数配置 → 主力模型配置」页 |
+| `primaryModels` | 按工具的四档主力模型 `{zcode:{r1..r4:'模型[@供应商]' 或 品牌名'}, qoder:{...}}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。各工具只看自己的子表,auto 档不跨工具路由;旧全局形态 `{r1..r4}` 仍可读(只读兼容,回落仅限原 zcode/qoder 双宿主)。也可用托盘「参数配置 → 主力模型配置」页 |
 | `brandPriority` | 同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | 同名模型挂多供应商时的取序,配额尽自动滑下一供应商 |
 | `retryOnRateLimit` / `maxRetries` | 上游失败同轮换模型重试(默认 true / 2) |
@@ -296,7 +296,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 #### Client install (tray guardian, recommended)
 
-The installer ships with the Release: the online package ≈260MB (1.1.x actual size; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
+The installer ships with the Release: the online package ≈257MiB (v1.2.2 actual size, 269,437,662 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
 First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 
@@ -390,7 +390,7 @@ The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`);
 | Key | Meaning |
 |---|---|
 | `enabled` | prompt-guard gate (default `true`); off stops L1 classification, the tier line, and the routing log — auto routing itself is unaffected |
-| `primaryModels` | Per-tool primary models `{zcode:{r1..r4:'model[@provider]' or a brand name}, qoder:{...}}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Each tool only reads its own sub-table — `auto` routing never crosses tools; the legacy global shape `{r1..r4}` is still readable (falls back to the same table for both hosts). Also configurable from the tray's Settings -> primary models page |
+| `primaryModels` | Per-tool primary models `{zcode:{r1..r4:'model[@provider]' or a brand name}, qoder:{...}}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Each tool only reads its own sub-table — `auto` routing never crosses tools; the legacy global shape `{r1..r4}` is still readable (read-only compatibility; fallback applies only to the original zcode/qoder hosts). Also configurable from the tray's Settings -> primary models page |
 | `brandPriority` | Within-tier brand call order (default glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | Same-name ordering when one model is hosted by several providers; an exhausted quota slides to the next one |
 | `retryOnRateLimit` / `maxRetries` | Same-turn model re-selection on upstream failure (default true / 2) |

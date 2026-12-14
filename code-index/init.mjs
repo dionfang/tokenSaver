@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 枢纽初始化。在 TokenSaver/code-index 运行(数据始终写在本工具仓的 data/,不写进业务仓):
- *   node init.mjs [--roots "D:/repoA,D:/repoB"] [--model-in ollama|local] [--hooks all|cursor|zcode|qoder]
+ *   node init.mjs [--roots "D:/repoA,D:/repoB"] [--model-in ollama|local] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode]
  *
  * --roots 纳入扫描目录(与已有 roots 合并,不覆盖)。以后改 data/code-index.config.json 的 roots,
  * 再跑一次不带参数的 node init.mjs 即可:自愈仍存在的路径、给新 git 仓挂钩子、后台按配置重建索引。
@@ -25,7 +25,7 @@
  *   4) 接线会话 hook:**统一装在用户级配置**(ZCode ~/.zcode/cli/config.json;Cursor ~/.cursor/hooks.json;
  *      Qoder ~/.qoder-cn/settings.json;2026-12-04 裁定只支持国内版),绝对路径直指本模块,所有工作区共享一份,
  *      不依赖各仓的工作区信任审批。同时清理各 root 工作区里本模块的旧钩子与转发器。
- *      默认只装当前 agent(Cursor/ZCode/Qoder/TRAE)那一套;认不出则四套都装。
+ *      默认只装当前 agent(HOOK_TOOLS 内任一:Cursor/ZCode/Qoder/TRAE/Claude Code/Codex/Pi/OpenCode)那一套;认不出则八套都装(HOOK_TOOLS 单源)。
  *      Cursor 另接 beforeSubmitPrompt → prompt-guard(透传 additionalContext 注入;改嵌入模型才后台重嵌)+ afterAgentResponse → agent-usage(token 记账)。
  *      四套都接 Read/终端整读拦截(超限先改写语义区间,选不出再 deny;区间读放行;5 分钟内重试放行;出错 fail-open):
  *      Cursor preToolUse 两条字面 matcher(Read、Grep)+beforeShellExecution(cat)+postToolUse 字面 Bash(git commit 保鲜);
@@ -83,7 +83,7 @@ export function detectAgent(env = process.env) {
   return null;
 }
 
-/** --hooks 优先;否则检测到哪个装哪个;都没有则三套都装。 */
+/** --hooks 优先;否则检测到哪个装哪个;都没有则八套全接(HOOK_TOOLS 单源)。 */
 export function resolveHookTargets(hooksArg, env = process.env) {
   if (hooksArg === 'all') return [...HOOK_TOOLS];
   if (hooksArg === 'detected') return detectInstalledAgents(); // 2026-11-25 用户裁定:只接电脑已装的 agent
@@ -671,6 +671,7 @@ import { patchMemorixAnthropicUrl } from './memorixAnthropicUrlPatch.mjs';
 import { patchMemorixResponseProtocol } from './memorixResponseProtocolPatch.mjs';
 import { patchMemorixEmbedTimeout } from './memorixEmbedTimeoutPatch.mjs';
 import { patchMemorixReconcileLock } from './memorixReconcilePatch.mjs';
+import { patchMemorixBriefBudget } from './memorixBriefBudgetPatch.mjs';
 import { CURSOR_MEMORIX_EVENTS, cursorMemorixTimeoutSec } from './memorix-cursor-hook.mjs';
 export const MEMORIX_PINNED_VERSION = '1.13.0';
 export function memorixVendorDir(moduleDir = here) { return path.join(moduleDir, 'vendor', 'memorix'); }
@@ -697,6 +698,9 @@ function applyMemorixVendorPatches(entry, onInfo) {
   const lock = patchMemorixReconcileLock(entry);
   if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
   else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
+  const brief = patchMemorixBriefBudget(entry);
+  if (!brief.ok) onInfo(`  [warn] memorix 简报预算补丁未打上(${brief.reason})`);
+  else if (brief.changed) onInfo('  [ok] memorix 简报预算已放宽(默认 180→480、硬上限 320→1200,记忆段不再被砍到 0 条)');
 }
 export function installMemorixLocal({ onInfo = console.error, npmRegistry = null, timeoutMs = 10 * 60 * 1000, moduleDir = here, npmSpawn = spawnSync } = {}) {
   if (!memorixNodeOk(process.version)) {

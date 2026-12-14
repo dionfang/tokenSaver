@@ -29,7 +29,7 @@ import { ensureOllama, gpuOptions, resolveGpuMode, ensureModelPlacement, resolve
 import { loadConfig, DATA_DIR, HF_CACHE_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX } from './config.mjs';
 import { assessModelStatus, addInputSavings, appendReadEvent, countInputTokensPair, ollamaHasModel, mergeHitBodies, sessionFromEnv } from './modelStatus.mjs';
 import { loadLocalReranker, scorePair } from './localRerank.mjs';
-import { embedBusy, EMBED_BUSY_REASON } from './embedGate.mjs';
+import { shouldYieldToEmbed, EMBED_BUSY_REASON } from './embedGate.mjs';
 import { residentEmbed, residentScorePairs } from './localResident.mjs';
 import { activeBackend, vectorPaths, readVectorMeta, vectorSignatureStale } from './vectorStore.mjs';
 
@@ -409,9 +409,10 @@ async function rerankLocal(query, pool, firstStage, chunks) {
 async function rerankCandidates(query, pool, firstStage, chunks) {
   if (loadConfig().modelIn === 'local') return rerankLocal(query, pool, firstStage, chunks);
   if (!ollamaUp) return null;
-  // 批量嵌入让行(2026-11-11):ollama 单并发队列,重嵌期间精排跳过(返回 null=沿用一阶段排序)。
+  // 批量嵌入让行(2026-11-11;2026-12-14 自适应):ollama 单并发队列,重嵌**大头**期间精排跳过(返回 null=沿用一阶段排序),
+  // 只剩小尾巴(≤EMBED_GATE_SMALL_BACKLOG 块)时照常请求(RX 6800 实测并发只增延迟、不失败)。
   // 忙跳过≠故障,不触发断路器;local 精排不占 ollama 队列(modelIn=local 在上方已提前返回),不受此闸影响。
-  if (embedBusy()) {
+  if (shouldYieldToEmbed()) {
     process.stderr.write(`[rerank] ${EMBED_BUSY_REASON},精排跳过\n`);
     return null;
   }

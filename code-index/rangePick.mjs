@@ -11,7 +11,7 @@ import { DATA_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX, HF_CACHE_DIR, loadConfig }
 import { activeBackend, vectorPaths, readVectorMeta } from './vectorStore.mjs';
 import { resolveBase, gpuOptions } from './ollamaGuard.mjs';
 import { residentEmbed, residentScorePairs } from './localResident.mjs';
-import { embedBusy } from './embedGate.mjs';
+import { shouldYieldToEmbed } from './embedGate.mjs';
 
 const CHUNKS_PATH = path.join(DATA_DIR, 'chunks.jsonl');
 const INTENT_DIR = path.join(DATA_DIR, 'read-guard');
@@ -85,8 +85,9 @@ export async function embedIntent(text) {
   const q = String(text || '').slice(0, 1000);
   if (!q.trim()) return null;
   const backend = activeBackend();
-  // 批量嵌入让行(2026-11-10):ollama 单队列,重嵌期间意图嵌入直接弃权(调用方沿用词法/余弦降级)
-  if (backend === 'ollama' && embedBusy()) return null;
+  // 批量嵌入让行(2026-11-10;2026-12-14 自适应):ollama 单队列,重嵌大头期间意图嵌入弃权(调用方沿用词法/余弦降级);
+  // 只剩小尾巴时照常嵌入(实测并发只增延迟、不失败)
+  if (backend === 'ollama' && shouldYieldToEmbed()) return null;
   try {
     if (backend === 'local') {
       const hosted = await residentEmbed([q]);
@@ -150,8 +151,8 @@ export async function embedIntentResilient(text, wantModel = null) {
  *  返回与 docs 等长的分数数组;失败返回 null(调用方沿用余弦序)。 */
 export async function judgeIntentDocs(queryText, docs) {
   const backend = activeBackend();
-  // 批量嵌入让行(2026-11-10):ollama 精排也走同一队列,重嵌期间降级为余弦序
-  if (backend === 'ollama' && embedBusy()) return null;
+  // 批量嵌入让行(2026-11-10;2026-12-14 自适应):ollama 精排也走同一队列,重嵌大头期间降级为余弦序;小尾巴时照常
+  if (backend === 'ollama' && shouldYieldToEmbed()) return null;
   const judgePrompt = (q, doc) =>
     '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n' +
     `<|im_start|>user\n<Instruct>: Given a code search query, retrieve relevant code chunks from the codebase\n<Query>: ${q}\n<Document>: ${doc}<|im_end|>\n` +
