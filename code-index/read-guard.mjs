@@ -552,9 +552,42 @@ function grepGuard(input, dialect) {
   return emit(dialect, 'allow');
 }
 
+/**
+ * 从 codex 载荷里抠出真实命令文本。codex 桌面端统一执行工具名是 exec(旧版 exec_command),
+ * tool_input 可能是 {cmd:"..."}、{command:"..."}、{command:["bash","-lc","..."]},
+ * 或 {script:'const r = await tools.exec_command({cmd:"..."})'} 的 JS 源码串。
+ * 任一形态取不到就返回空串(交给调用方放行),不做猜测。
+ */
+export function extractCodexCommand(ti, top) {
+  const pick = (v) => {
+    if (typeof v === 'string') return v.trim() ? v : '';
+    // 数组形态:["pwsh.exe","-Command","rm -rf x"]——最后一个非开关元素才是命令体。
+    if (Array.isArray(v)) {
+      const parts = v.filter((s) => typeof s === 'string' && s.trim());
+      // bash -lc / pwsh -Command 这类:取最后一段;否则整串拼接。
+      if (parts.length && /^-(?:lc|[cC]ommand|Command)$/.test(parts[parts.length - 2] || '')) return parts[parts.length - 1];
+      return parts.join(' ');
+    }
+    return '';
+  };
+  const direct = pick(ti?.cmd) || pick(ti?.command) || pick(top?.cmd) || pick(top?.command);
+  if (direct) return direct;
+  // exec 工具的 JS 源码串:抓 tools.exec_command({cmd:"..."}) 里的字面量。
+  const src = ti?.script || ti?.input || ti?.code || top?.script || '';
+  if (typeof src === 'string' && src) {
+    const m = /exec_command\s*\(\s*\{[^}]*?cmd\s*:\s*(['"`])([\s\S]*?)\1/.exec(src);
+    if (m) return m[2];
+  }
+  return '';
+}
+
 async function bashGuard(input, dialect) {
   // Cursor beforeShellExecution 把命令放在顶层 command;Bash/Shell preToolUse 在 tool_input.command。
-  const cmd = input.tool_input?.command ?? input.command;
+  // codex 桌面端 exec 工具的载荷形态见 extractCodexCommand。
+  const host = detectAgentType(input || {});
+  const cmd = host === 'codex'
+    ? extractCodexCommand(input?.tool_input, input)
+    : (input.tool_input?.command ?? input.command);
   if (typeof cmd !== 'string' || !cmd.trim()) return emit(dialect, 'allow');
   const convId = input.conversation_id || input.session_id || 'unknown';
   const now = Date.now();
@@ -637,8 +670,8 @@ export async function runReadGuard({ stdinText } = {}) {
   const ev = String(input?.hook_event_name || input?.hookEventName || '');
   const host = detectAgentType(input || {});
   let tool = input?.llm_tool_name || input?.llmToolName || input?.tool_name || input?.toolName;
-  // Codex 的统一执行工具名是 exec_command,钩子匹配名仍是 Bash。Pi/OpenCode 用小写工具名。
-  if (host === 'codex' && tool === 'exec_command') tool = 'Bash';
+  // Codex 的统一执行工具名是 exec(旧版 exec_command),钩子匹配名仍是 Bash。Pi/OpenCode 用小写工具名。
+  if (host === 'codex' && (tool === 'exec_command' || tool === 'exec')) tool = 'Bash';
   if ((host === 'opencode' || host === 'pi') && (tool === 'bash' || tool === 'shell')) tool = 'Bash';
   if ((host === 'opencode' || host === 'pi') && tool === 'read') tool = 'Read';
   if ((host === 'opencode' || host === 'pi') && tool === 'grep') tool = 'Grep';

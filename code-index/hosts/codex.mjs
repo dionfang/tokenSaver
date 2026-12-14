@@ -16,10 +16,12 @@ function planGroups({ moduleDir }) {
     { event: 'SessionStart', matcher: 'startup|resume', command: cmd('session-start.mjs', '--host', 'codex'), timeout: 420 },
     { event: 'UserPromptSubmit', matcher: '', command: mx('UserPromptSubmit'), timeout: 15 },
     { event: 'UserPromptSubmit', matcher: '', command: cmd('prompt-guard.mjs', '--host', 'codex'), timeout: 10 },
-    { event: 'PreToolUse', matcher: 'Bash', command: cmd('read-guard.mjs', '--host', 'codex'), timeout: 10 },
+    // 2026-12-14:codex 桌面端真实执行工具名是 exec(载荷 tools.exec_command({cmd}) 的 JS 源码),
+    // 旧版 CLI 用 exec_command;只写 Bash 全靠宿主别名兜底,载荷侧一旦失配就整条失效——三名单全列。
+    { event: 'PreToolUse', matcher: 'Bash|exec|exec_command', command: cmd('read-guard.mjs', '--host', 'codex'), timeout: 10 },
     { event: 'PostToolUse', matcher: '', command: mx('PostToolUse'), timeout: 8 },
-    { event: 'PostToolUse', matcher: 'Bash', command: cmd('read-nudge.mjs', '--host', 'codex'), timeout: 10 },
-    { event: 'PostToolUse', matcher: 'Bash', command: cmd('commit-refresh.mjs'), timeout: 10 },
+    { event: 'PostToolUse', matcher: 'Bash|exec|exec_command', command: cmd('read-nudge.mjs', '--host', 'codex'), timeout: 10 },
+    { event: 'PostToolUse', matcher: 'Bash|exec|exec_command', command: cmd('commit-refresh.mjs'), timeout: 10 },
     // Codex 非零退出仍走 PostToolUse，不存在 PostToolUseFailure。
     { event: 'Stop', matcher: '', command: mx('Stop'), timeout: 8 },
     { event: 'Stop', matcher: '', command: cmd('turn-close.mjs', '--host', 'codex'), timeout: 15 },
