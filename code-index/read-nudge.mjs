@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, MODULE_DIR } from './config.mjs';
+import { DATA_DIR, MODULE_DIR, loadConfig } from './config.mjs';
 import { addReadInputTokens, appendReadEvent, findSearchEventRef, readReadEvents } from './modelStatus.mjs';
 import { resolveGuardExts } from './read-guard.mjs'; // S3-F1:与其共用的文本类型白名单——图片/二进制按 bytes/4 折账会记成天量虚账
 import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
@@ -215,7 +215,14 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
       try {
         const { freshStatusLine } = await import('./turnStatus.mjs');
         const fresh = await freshStatusLine({ stateDir, sid: sessionId });
-        if (fresh) context = context ? `${context}\n${fresh}` : fresh;
+        // 2026-12-14 方案 A:仓内会话的 AGENTS.md 已含"原样附上"纪律,仓外自带动词(与 prompt-guard 同判据单源)。
+        if (fresh) {
+          const { withStatusDirective } = await import('./hosts/injectionShapes.mjs');
+          let roots = null;
+          try { roots = loadConfig({ soft: true })?.roots; } catch { /* 取不到 → 判为未覆盖,加动词 */ }
+          const line = withStatusDirective(fresh, payload.cwd, roots);
+          context = context ? `${context}\n${line}` : line;
+        }
       } catch { /* 刷新失败不影响导航注入 */ }
     }
     // 旧转发器未传 host 时只回退注入形状,不能把默认值写入账本。
