@@ -9,7 +9,7 @@
  * usage 提取、请求体准备各一个钩子;决策内核(decideTarget/pickUpstream/健康冷却/记账)
  * 不感知协议,新增接口规范=新增一个适配器,核心零改动。
  *
- * 双端隔离(2026-11-04):/apps/qoder=Qoder 宿主、其余(/apps/anthropic)=ZCode;快照逐供应商带 host 标签,
+ * 宿主隔离:/apps/<host> 选本宿主(/apps/anthropic 兼容 ZCode);快照逐供应商带 host 标签,
  * 各宿主只在自己的路由清单里决策(auto 不再混入另一端配置的模型);旧快照无标签退回合并池,重抓后自动隔离。
  *
  * 协议感知选上游(2026-11-24):上游端点形态由**入站请求路径**决定(baseUrl+suffix 原样转发,报文按入站协议发),
@@ -61,7 +61,7 @@ import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
 import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122)
-import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForHost } from './modelRoute.mjs';
+import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForHost, providerBelongsToHost } from './modelRoute.mjs';
 import { promptKey } from './buildExemplars.mjs'; // v2 证据采集:proxy 账本行带 pkey,与影子/黄金集同口径 join
 import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS } from './decisionModel.mjs'; // v3 档案制(2026-11-09):rRef 本地路径门槛/窗口按被选模型档案标定
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
@@ -652,7 +652,9 @@ const PROTOCOL_ADAPTERS = [anthropicAdapter, openaiAdapter, responsesAdapter];
 
 /** 按请求 URL 分派协议适配器;无可匹配端点返回 null(该请求透传不改写)。 */
 export function pickProtocolAdapter(url) {
-  for (const a of PROTOCOL_ADAPTERS) if (a.isChatRequest(url)) return a;
+  // SDK 可附加查询串(例如 /v1/messages?beta=true),只按路径识别协议,转发仍保留原查询串。
+  const pathname = typeof url === 'string' ? url.split(/[?#]/, 1)[0] : '';
+  for (const a of PROTOCOL_ADAPTERS) if (a.isChatRequest(pathname)) return a;
   return null;
 }
 
@@ -1001,7 +1003,7 @@ export function prunePhases(state, now = Date.now(), { idleMs = PHASE_IDLE_MS, m
  * 核心能力经 ctx 注入规格文件(readJson/resolveZcodeV2Dir):规格是叶子模块,不反向 import 核心(防环)。
  */
 
-export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null } = {}) {
+export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [] } = {}) {
   // 旧快照:入口供应商的继承源(生产路径=snapshot-refresh 先把旧快照拷到临时文件再调本函数;首装无快照 ⇒ 空表)
   const old = readJson(outFile) || { providers: {} };
   const providers = {};
@@ -1012,6 +1014,18 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
   const entries = [];
   for (const id of ROUTING_HOST_IDS) {
     const routing = HOSTS[id].routing;
+    // 某一端配置损坏时只保留它上一次成功的清单,不能阻止另一端合法清空。
+    if (retainHosts.includes(id)) {
+      for (const [pid, p] of Object.entries(old.providers || {})) {
+        if (p?.host !== id) continue;
+        providers[pid] = p;
+        if (p.ingress || old.ingress?.includes(pid)) ingress.push(pid);
+      }
+      providerOrder[id] = old.providerOrder?.[id] || [];
+      continue;
+    }
+    // 未安装的可选宿主不生成空排序键,旧双端快照保持原形。
+    if (routing.configExists && !routing.configExists({ home, exists: fs.existsSync })) continue;
     const res = routing.readProviders({ ...ctx, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
     // 宿主 UI 供应商优先序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
     // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。同名模型取序 = providerPriority(配置)
@@ -1019,8 +1033,7 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     providerOrder[id] = res.providerOrder;
     for (const e of res.providers) entries.push({ host: id, e });
   }
-  // 双端隔离(2026-11-04 用户定档):每条供应商带 host 标签,代理按请求路径前缀
-  // (/apps/qoder=Qoder,其余=ZCode)只在该宿主自己的清单里路由,互不混池。
+  // 代理按 /apps/<host> 只在该宿主自己的清单里路由,继承入口时也必须核对归属。
   // 条目序=ROUTING_HOST_IDS 序 × 各宿主清单序 ⇒ providers 键序与 ingress 序均与迁移前一致。
   for (const { host, e } of entries) {
     const raw = e.baseUrl.replace(/\/+$/, '');
@@ -1039,7 +1052,7 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     const isProxySelf = raw.includes('127.0.0.1') && proxySelfRe.test(raw);
     if (isProxySelf) {
       const prev = old.providers?.[pid];
-      if (!prev || !prev.baseUrl || proxySelfRe.test(prev.baseUrl)) continue; // 无从恢复真实上游,跳过
+      if (!providerBelongsToHost(prev, host) || !prev.baseUrl || proxySelfRe.test(prev.baseUrl)) continue;
       base = prev.baseUrl;
       apiKey = prev.apiKey || apiKey;
       isIngress = true;
@@ -1057,7 +1070,7 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
       // 否则关掉的模型仍被 auto 路由调用(规格以 modelEnabled 注入;Qoder 无此表,存在即启用)。
       models: e.modelEnabled ? listed.filter((m) => e.modelEnabled(m)) : listed,
       enabled: e.enabled,
-      host, // 双端隔离:zcode|qoder(2026-11-04)
+      host,
       ...(isIngress ? { ingress: true } : {}),
     };
     if (isIngress) ingress.push(pid);
@@ -1065,12 +1078,12 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   // proxyPort(2026-12-03 端口分域):快照记下本形态代理端口,供 snapshot-refresh 的快路径守卫
   // 判断「升级后端口是否已对齐」——旧快照无此字段时按不符处理,放行一次刷新(向后兼容)。
-  atomicWriteFileSync(outFile, JSON.stringify({ version: 6, snapshottedAt: Date.now(), proxyPort: PROXY_PORT, providers, ingress, providerOrder }, null, 1) + '\n');
+  atomicWriteFileSync(outFile, JSON.stringify({ version: 6, snapshottedAt: Date.now(), proxyPort: PROXY_PORT, providers, ingress, providerOrder, sourceStamp }, null, 1) + '\n');
   return { providers: Object.keys(providers).length, ingress, providerOrder, outFile };
 }
 
 /**
- * 双端隔离(2026-11-04 用户定档):按请求宿主过滤路由清单(host=zcode|qoder)。
+ * 按请求宿主过滤路由清单。
  * 2026-11-24 起实现单源迁至 modelRoute.mjs(doctor/CLI 查询端同口径),此处仅转发导出。
  */
 export { upstreamsForHost } from './modelRoute.mjs';
@@ -1868,13 +1881,14 @@ function logProxyUsage(rec, usageFile = PROXY_USAGE_LOG, configPath = null) {
   } catch (e) { reportUsageWriteFail(e, usageFile); }
 }
 
-/** 请求 URL → 宿主(qoder|zcode)。/apps/<host> 前缀判定;其余(含 /apps/anthropic)归 zcode。
+/** 请求 URL → 路由宿主。/apps/<host> 前缀判定;其余(含 /apps/anthropic)归 zcode。
  *  单源出口:代理转发端(reqHost)与查询端/测试同口径,加新宿主只改此处。
  *  2026-11-28 用户裁定:**TRAE 放弃 auto 档动态模型路由**(TRAE 模型清单在服务端,本地取不到,
  *  无法做「工具内自定义模型清单 → 难度定档 → 换模型」的路由),故不设 /apps/trae 前缀;
  *  TRAE 与 Cursor 一样只保留输入端节约/记账与 memorix 记忆。 */
 export function hostOfUrl(url = '') {
-  if (url.startsWith('/apps/qoder')) return 'qoder';
+  const m = /^\/apps\/([^/?#]+)/.exec(String(url || ''));
+  if (m && ROUTING_HOST_IDS.includes(m[1])) return m[1];
   return 'zcode';
 }
 
@@ -1934,8 +1948,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       if (over) { if (overKill) { clearTimeout(overKill); overKill = null; } return; }
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) { try { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: 'empty request body' } })); } catch { /* 已断开 */ } return; } // S12-3:空体 400
-      // 宿主隔离(2026-11-04 双端):/apps/qoder=Qoder、其余(/apps/anthropic 等)=ZCode;
-      // 各宿主只在自己的路由清单里决策,互不混池;旧快照无 host 标签退回合并池(兼容未刷新部署)。
+      // 各宿主只在自己的路由清单里决策;无标签旧快照只兼容原双端。
       // 2026-11-28 用户裁定:TRAE 放弃 auto 路由,无 /apps/trae 前缀 ⇒ TRAE 流量按 zcode 池处理(其客户端本就不指向本代理)。
       const reqHost = hostOfUrl(req.url);
       const upstreams = upstreamsForHost(readJson(upstreamsFile) || { providers: {} }, reqHost);

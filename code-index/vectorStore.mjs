@@ -16,6 +16,15 @@ export function activeBackend(cfg = null) {
   return c.modelIn === 'local' ? 'local' : 'ollama';
 }
 
+/** 嵌入行必须正好 dim 个有限数。超长行用 Float32Array.set 会灌进下一块。 */
+export function assertEmbedRow(row, dim) {
+  const len = row && row.length;
+  if (len !== dim) throw new Error(`嵌入行长 ${len} ≠ ${dim}`);
+  for (let i = 0; i < len; i++) {
+    if (!Number.isFinite(Number(row[i]))) throw new Error('嵌入行含非有限值');
+  }
+}
+
 /** 当前路径要嵌入的模型名(local 用 jina,ollama 用 config.models.embedding)。 */
 export function wantEmbedModel(cfg = null) {
   const merged = cfg || loadConfig({ soft: true }); // S1-F1:soft 化(坏 JSON 回落默认档)

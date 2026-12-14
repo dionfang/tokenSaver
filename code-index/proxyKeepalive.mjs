@@ -6,7 +6,7 @@
  * 机器重启或进程退出后路由面就断了。钩子拉起是零新增依赖的做法(钩子基础设施已就位,判据是端口)。
  *
  * 触发判据(按可得信息逐级收紧,拿不准时偏"保活"):
- *   ① 载荷暴露供应商 → 精确:providerId ∈ 虚拟条目 id 集(ZCode tokenSaverModel / Qoder tokensaver-auto)才拉起;
+ *   ① 载荷暴露供应商 → 精确:providerId ∈ 虚拟条目 id 集才拉起;
  *   ② 载荷只暴露模型 → auto 档位制下客户端清单恒为 ["auto"],真实模型名(来自其他供应商)可判定为不拉起,
  *      命中虚拟清单或来源不可辨仍按保活处理;
  *   ③ 载荷什么都没暴露 → 保活(漏拉起=会话直接报错;多拉起=一个空闲进程,代价小得多)。
@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process';
 import { DATA_DIR, PROXY_PORT, QODER_USER_DIR } from './config.mjs';
 import { pidAlive, spawnLogged } from './proc.mjs';
 import { isAutoModelName, resolveZcodeV2Dir } from './virtualProvider.mjs';
+import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -30,8 +31,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const VIRTUAL_PROVIDER_ID = 'tokenSaverModel';
 /** 虚拟供应商 id(Qoder 端 settings.json providers 键)。 */
 export const QODER_VIRTUAL_PROVIDER_ID = 'tokensaver-auto';
-/** 全部虚拟条目 id(两端各自播种一个,都指向本地代理)。 */
-export const VIRTUAL_PROVIDER_IDS = [VIRTUAL_PROVIDER_ID, QODER_VIRTUAL_PROVIDER_ID];
+/** Pi 与 OpenCode 共用虚拟供应商 id,不从 ZCode/Qoder 的同名用户条目读取。 */
+const BRIDGE_PROVIDER_ID = 'tokensaver';
+export const VIRTUAL_PROVIDER_IDS = [VIRTUAL_PROVIDER_ID, QODER_VIRTUAL_PROVIDER_ID, BRIDGE_PROVIDER_ID];
 /** 本地代理端口:单源在 config.mjs 的 portsFor(按形态分域:CLI=8117 / 客户端=8119)。
  *  2026-12-03 前此处是 `= 8117` 字面量,与 modelRouteProxy 的默认值各写一份——端口分域后必须单源。 */
 export { PROXY_PORT };
@@ -115,7 +117,7 @@ export function virtualProviderModels({ home = os.homedir(), providerId = null, 
   // 路径自适应(2026-11-08):zcodeV2Dir 显式传入 > home 显式非默认主目录(测试旧拼接)> resolveZcodeV2Dir 探测。
   const v2 = zcodeV2Dir
     || (home && home !== os.homedir() ? path.join(home, '.zcode', 'v2') : resolveZcodeV2Dir().dir);
-  const ids = providerId ? [providerId] : VIRTUAL_PROVIDER_IDS;
+  const ids = (providerId ? [providerId] : VIRTUAL_PROVIDER_IDS).filter((id) => id !== BRIDGE_PROVIDER_ID);
   const out = [];
   const push = (m) => { if (typeof m === 'string' && m && !out.includes(m)) out.push(m); };
   // ZCode 形态
@@ -133,6 +135,12 @@ export function virtualProviderModels({ home = os.homedir(), providerId = null, 
     const models = st?.providers?.[id]?.models;
     if (Array.isArray(models)) models.forEach((m) => push(typeof m === 'string' ? m : m?.model));
   }
+  if (!providerId || providerId === BRIDGE_PROVIDER_ID) {
+    for (const id of ROUTING_HOST_IDS) {
+      const spec = HOSTS[id];
+      if (spec.bridgeKind && spec.routing.hasAutoEntry({ home, isAutoModelName })) push('auto');
+    }
+  }
   return out;
 }
 
@@ -140,8 +148,8 @@ export function virtualProviderModels({ home = os.homedir(), providerId = null, 
 export function providerHintOf(payload) {
   const p = payload || {};
   const cands = [
-    p.providerId, p.provider_id, p.provider, p.modelProviderId, p.model_provider_id,
-    p.session?.providerId, p.session?.provider, p.model?.providerId, p.model?.provider,
+    p.providerId, p.providerID, p.provider_id, p.provider, p.modelProviderId, p.model_provider_id,
+    p.session?.providerId, p.session?.provider, p.model?.providerId, p.model?.providerID, p.model?.provider,
     p.turn?.providerId, p.workspace?.providerId, p.conversation?.providerId,
   ];
   for (const v of cands) if (typeof v === 'string' && v.trim()) return v.trim();
@@ -153,7 +161,7 @@ export function modelHintOf(payload) {
   const p = payload || {};
   const cands = [
     typeof p.model === 'string' ? p.model : null,
-    p.model?.id, p.modelId, p.model_id,
+    p.model?.id, p.model?.modelID, p.modelId, p.modelID, p.model_id,
     p.session?.model, p.session?.modelId, p.turn?.model, p.conversation?.model,
   ];
   for (const v of cands) if (typeof v === 'string' && v.trim()) return v.trim();

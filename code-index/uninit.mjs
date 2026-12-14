@@ -38,6 +38,9 @@ import {
   removeCursorMemorixMcp,
   removeTraeMemorixMcp,
 } from './init.mjs';
+import { uninstallPlanHost, removeBridge, removeHostMcp } from './hostInstall.mjs';
+import { atomicWriteFileSync } from './proc.mjs';
+import { HOSTS } from './hosts/index.mjs';
 import { resolveZcodeV2Dir } from './virtualProvider.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -65,6 +68,9 @@ function rmdirIfEmpty(dir) {
  *  禁止手抄——deploySync 门禁校验「安装⊆登记、卸载≡登记」,两边漂移都会被拦。 */
 export const CURSOR_FORWARDERS = [...USER_FORWARDER_FILES.cursor.current, ...USER_FORWARDER_FILES.cursor.legacy];
 export const QODER_FORWARDERS = [...USER_FORWARDER_FILES.qoder.current, ...USER_FORWARDER_FILES.qoder.legacy];
+export const BRIDGE_FORWARDERS = Object.fromEntries(Object.entries(USER_FORWARDER_FILES)
+  .filter(([id]) => HOSTS[id].bridgeKind)
+  .map(([id, files]) => [id, [...files.current, ...files.legacy]]));
 
 export function uninstallZcodeUserHooks({ home = os.homedir() } = {}) {
   const file = path.join(home, '.zcode', 'cli', 'config.json');
@@ -252,6 +258,15 @@ function main() {
   say(`  [ok] Qoder:${vq.removed ? '已移除虚拟供应商条目 tokensaver-auto' : `虚拟供应商条目:${vq.note}`}`);
   const tr = uninstallTraeUserHooks();
   say(`  [ok] TRAE:${tr.touched ? `移除 ${tr.groups} 组钩子` : '无本模块钩子'}${tr.fileDeleted ? ',空壳配置已删除' : ''}(${tr.file})`);
+  for (const id of ['claude-code', 'codex']) {
+    const u = uninstallPlanHost({ id, home: os.homedir(), isOurs: isCodeIndexHookRef });
+    say(`  [ok] ${HOSTS[id].label}:${u.removed ? `移除 ${u.groups} 组钩子` : '无本模块钩子'}(${u.file})`);
+  }
+  for (const id of Object.keys(BRIDGE_FORWARDERS)) {
+    const b = removeBridge({ id, home: os.homedir() });
+    const a = HOSTS[id].routing.removeAuto({ home: os.homedir(), writeFile: atomicWriteFileSync });
+    say(`  [ok] ${HOSTS[id].label}:${b.removed ? '桥已删' : '无桥'}${a.removed ? ',虚拟模型已摘' : ''}`);
+  }
 
   say('[3/5] 清理各项目工作区钩子残留');
   for (const r of roots) {
@@ -283,7 +298,9 @@ function main() {
   const qxMcp = removeQoderMemorixMcp();
   const cxMcp = removeCursorMemorixMcp();
   const txMcp = removeTraeMemorixMcp();
-  say(`  [${mx.removedPkg || mx.removedCfg ? 'ok' : 'skip'}] Memorix:${mx.removedPkg ? '已删本地包(code-index/vendor/memorix)' : '未装/卸载跳过'}${mx.removedCfg ? ',config.toml 已删' : ''}${mxMcp.removed ? ',ZCode MCP 注册已摘' : ''}${qxMcp.removed ? ',Qoder MCP 注册已摘' : ''}${cxMcp.removed ? ',Cursor MCP 注册已摘' : ''}${txMcp.removed ? ',TRAE MCP 注册已摘' : ''};数据目录 ~/.memorix/ 保留(手动可删);全局 npm 环境不动(自装的全局 memorix 不代卸)`);
+  const extraMcp = ['claude-code', 'codex', 'pi', 'opencode'].map((id) => removeHostMcp({ id, home: os.homedir() }));
+  const extraMcpNote = extraMcp.filter((r) => r.removed).map((r) => path.basename(r.file)).join(',');
+  say(`  [${mx.removedPkg || mx.removedCfg ? 'ok' : 'skip'}] Memorix:${mx.removedPkg ? '已删本地包(code-index/vendor/memorix)' : '未装/卸载跳过'}${mx.removedCfg ? ',config.toml 已删' : ''}${mxMcp.removed ? ',ZCode MCP 注册已摘' : ''}${qxMcp.removed ? ',Qoder MCP 注册已摘' : ''}${cxMcp.removed ? ',Cursor MCP 注册已摘' : ''}${txMcp.removed ? ',TRAE MCP 注册已摘' : ''}${extraMcpNote ? `,${extraMcpNote} MCP 已摘` : ''};数据目录 ~/.memorix/ 保留(手动可删);全局 npm 环境不动(自装的全局 memorix 不代卸)`);
 
   say('============ 卸载完成 ============');
   say('未动:data/(索引、节约账、read-guard 记录)、code-index/ 本体、CODE_MAP.md、.gitignore、用户自己的 skills 与其他工具的钩子');

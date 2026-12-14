@@ -13,10 +13,20 @@ TokenSaver 部署使用说明
        ollama pull qwen3-embedding:0.6b
        ollama pull sam860/qwen3-reranker:0.6b-F16
        ollama pull tev1:0.8b(决策判定)
-3. 动态模型路由(可选功能)仅 ZCode 与 Qoder 两个客户端支持;模型须以**自定义模型**
-   接入(接入协议不限:Anthropic Messages / OpenAI Chat Completions / OpenAI
-   Responses 三种均可)。Cursor 与 TRAE 的模型清单在服务端/无自定义模型清单,
-   不满足此条件:其 auto 状态灯恒灰(不支持),只保留省耗记账与 memorix 跨会话记忆。
+3. 各 Agent 工具的模块支持(init 按此自动接线)。✓ 为支持,✗ 为不支持(面板对应灯恒灰,不做自动配置注入):
+   ZCode         省耗记账 ✓    动态模型路由 ✓    Memorix ✓
+   Qoder         省耗记账 ✓    动态模型路由 ✓    Memorix ✓
+   Cursor        省耗记账 ✓    动态模型路由 ✗    Memorix ✓
+   TRAE          省耗记账 ✓    动态模型路由 ✗    Memorix ✓
+   Claude Code   省耗记账 ✓    动态模型路由 ✗    Memorix ✓
+   Codex         省耗记账 ✓    动态模型路由 ✗    Memorix ✓
+   Pi            省耗记账 ✓    动态模型路由 ✓    Memorix ✓
+   OpenCode      省耗记账 ✓    动态模型路由 ✓    Memorix ✓
+   动态模型路由准入:auto 档虚拟模型能写入该工具的自定义模型清单,并经本地代理透传做难度定档与换模型。
+   支持方为 ZCode、Qoder、Pi(读 models.json)、OpenCode(读 opencode.json 的 providers)。
+   Cursor、TRAE、Claude Code、Codex 不满足,auto 状态灯恒灰,只保留省耗记账与 memorix。
+   模型须以自定义模型接入(协议不限:Anthropic Messages / OpenAI Chat Completions / OpenAI
+   Responses);内置模型不参与路由。
 
 TRAE 运行环境要求:TRAE 的 hooks 默认禁用,装完功能不生效。开启:TRAE 设置 →
    Hooks → 启用「用户级 Hooks」;要用项目级钩子,再在对应项目设置里启用
@@ -50,10 +60,10 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
 
 安装参数:
   node init.mjs [--roots "路径1[,路径2]"] [--set-roots "路径1[,路径2]"] [--model-in ollama|local]
-                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
+                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model [zcode:|qoder:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+                [--primary-model [zcode:|qoder:|pi:|opencode:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     要索引的目录,逗号分隔;再次运行会合并新增目录。
   --set-roots 逗号分隔目录**整表替换**(与 --roots 的合并语义相反;可重复传,传空=清空)。
@@ -63,14 +73,14 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
               anthropic|openai|openai-responses,默认 anthropic;别名 responses 也认。
               决定 auto 虚拟条目的协议标签(客户端按它发对应协议报文,auto 档只在同协议池选上游)。
               显式传值才写 config 的 autoProtocol 键;日常切换也可用托盘状态面板
-              「参数配置 → auto 动态路由协议」菜单(切换即重播种两端虚拟条目,幂等)。
-  --hooks     all|detected|cursor|zcode|qoder|trae;只装指定客户端的钩子。省略时按兼容范围:
-              省耗记账功能四端都装,动态模型路由只装 ZCode 与 Qoder。
+              「参数配置 → auto 动态路由协议」菜单(切换即重播种各支持方 ZCode/Qoder/Pi/OpenCode 的虚拟条目,幂等)。
+  --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode;只装指定客户端的钩子。省略时按兼容范围:
+              省耗记账与 Memorix 八个已接入工具都装(ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),动态模型路由只装 ZCode、Qoder、Pi、OpenCode。
   --routing-on 显式开路由记账闭环(写 modelRouting.enabled=true;向导完成步携带;
               已有配置人工改的 false 原样保留)。
   --memorix-llm-* 配置记忆蒸馏独立 LLM,provider/model/base-url/api-key 四参成组;provider 取
               openai(Chat Completions)/anthropic/response(Responses),不支持本地 Ollama 或复用代理。
-  --primary-model [zcode:|qoder:]r1..r4=模型[@供应商]|品牌名,可重复并按工具+档合并;
+  --primary-model [zcode:|qoder:|pi:|opencode:]r1..r4=模型[@供应商]|品牌名,可重复并按工具+档合并;host 取 zcode|qoder|pi|opencode;
               裸档位=各支持方同写;传空值清该档该工具(2026-12-12 按工具分表)。
   --brand-priority glm,minimax,... 品牌优先序整表重排(须恰好含全部默认 9 品牌、无重复;
               只改次序不增删);也可用托盘「参数配置 → 主力模型配置 → 默认模型优先级」tab。
@@ -118,7 +128,7 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
 动态模型路由(可选;init 已自动生成 modelRouting 段,已有显式值原样保留,缺失可选键只补默认骨架):
 
   启用三步:
-    ① init 已自动在 ZCode/Qoder 客户端播种 auto 虚拟模型;
+    ① init 已自动在 ZCode/Qoder/Pi/OpenCode 播种 auto 虚拟模型;
     ② 会话里把模型切换到 auto,即对该会话启用;
     ③ modelRouting.enabled 新装默认已开。
 
@@ -150,7 +160,7 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   来自 data/routing/model-prices.json,改价格直接编辑该 JSON,即时生效。
 
 跨工具会话记忆(Memorix,默认开;要点):
-  内置 Memorix 记忆层,init 自动安装并注册四端 MCP(ZCode/Qoder/Cursor/TRAE),
+  内置 Memorix 记忆层,init 自动安装并注册八个已接入工具的 MCP(ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),
   编辑器内即用记忆工具。
   会话开始默认 full 档:整份记忆简报直接注入上下文(所有项目生效);续接/压缩
   恢复时用户输入再注前情。换档:改 ~/.memorix/config.toml 的 [memory] inject
@@ -217,12 +227,24 @@ TokenSaver deployment guide
        ollama pull qwen3-embedding:0.6b
        ollama pull sam860/qwen3-reranker:0.6b-F16
        ollama pull tev1:0.8b (decision judge)
-3. Dynamic model routing (optional) supports ZCode and Qoder only; models must be
-   wired in as **custom models** (any of the three protocols works: Anthropic
-   Messages / OpenAI Chat Completions / OpenAI Responses). Cursor and TRAE do
-   not meet this condition (server-side model list / no custom-model list):
-   their auto status lamp stays grey (unsupported); they keep the token ledger
-   and Memorix cross-session memory.
+3. Module support per agent tool (init wires each tool to this scope). yes = supported,
+   no = unsupported (the panel lamp stays grey and nothing is auto-injected):
+   ZCode         token ledger yes    dynamic routing yes    Memorix yes
+   Qoder         token ledger yes    dynamic routing yes    Memorix yes
+   Cursor        token ledger yes    dynamic routing no     Memorix yes
+   TRAE          token ledger yes    dynamic routing no     Memorix yes
+   Claude Code   token ledger yes    dynamic routing no     Memorix yes
+   Codex         token ledger yes    dynamic routing no     Memorix yes
+   Pi            token ledger yes    dynamic routing yes    Memorix yes
+   OpenCode      token ledger yes    dynamic routing yes    Memorix yes
+   Dynamic model routing requires that the auto virtual model can be written into
+   that tool's custom-model list and passed through the local proxy for difficulty
+   grading and model switching. Supported: ZCode, Qoder, Pi (reads models.json),
+   and OpenCode (reads the providers block in opencode.json). Cursor, TRAE,
+   Claude Code, and Codex do not qualify: their auto lamp stays grey; they keep
+   the token ledger and Memorix. Models must be wired in as custom models
+   (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses). Built-in
+   models never take part in routing.
 
 TRAE runtime requirement: TRAE ships with hooks disabled by default — nothing
    works until you enable them: Settings -> Hooks -> enable user-level Hooks;
@@ -262,10 +284,10 @@ Option B: copy deployment
 
 init options:
   node init.mjs [--roots "path1[,path2]"] [--set-roots "path1[,path2]"] [--model-in ollama|local]
-                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae] [--routing-on]
+                [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model [zcode:|qoder:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+                [--primary-model [zcode:|qoder:|pi:|opencode:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     Directories to index, comma-separated; re-running merges new ones.
   --set-roots Comma-separated directories that **replace the whole list** (opposite of
@@ -281,19 +303,21 @@ init options:
               only from the same-protocol pool). An explicit value writes the
               autoProtocol key in the config; day-to-day switching is also available
               from the tray panel's Settings -> "auto dynamic routing protocol" menu (switching
-              re-seeds both virtual entries, idempotently).
-  --hooks     all|detected|cursor|zcode|qoder|trae; install hooks for the selected client
-              only. When omitted, the Token Ledger installs on all four clients and
-              dynamic model routing on ZCode and Qoder only.
+              re-seeds virtual entries on ZCode/Qoder/Pi/OpenCode, idempotently).
+  --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode; install hooks for the selected client
+              only. When omitted, the token ledger and Memorix install on all eight
+              connected tools (ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),
+              and dynamic model routing on ZCode, Qoder, Pi, and OpenCode only.
   --routing-on Explicitly enable the routing-accounting loop (writes
               modelRouting.enabled=true; carried by the wizard's finish step; a manual
               false in an existing config is preserved).
   --memorix-llm-* Configure the standalone memory-distillation LLM as a group of four:
               provider/model/base-url/api-key. provider is openai (Chat Completions),
               anthropic, or response (Responses); local Ollama and the proxy are not supported.
-  --primary-model [zcode:|qoder:]r1..r4=model[@provider]|brand, repeatable and merged per
-              tool and tier; a bare tier writes the same value to both supported
-              tools; an empty value clears that tier for that tool (per-tool split, 2026-12-12).
+  --primary-model [zcode:|qoder:|pi:|opencode:]r1..r4=model[@provider]|brand, repeatable and merged per
+              tool and tier; host is zcode|qoder|pi|opencode (tools that support auto routing);
+              a bare tier writes the same value to every supported tool;
+              an empty value clears that tier for that tool (per-tool split, 2026-12-12).
   --brand-priority glm,minimax,... reorders the whole brand call order list (must contain
               exactly all 9 default brands, no duplicates; order only, no add/remove).
               Same via the tray Settings -> primary models -> default priority tab.
@@ -347,7 +371,7 @@ Dynamic model routing (optional; init generates the modelRouting section; existi
 explicit values are preserved and only missing optional keys get default scaffolding):
 
   Three steps to enable:
-    (1) init already seeded the auto virtual model in ZCode/Qoder;
+    (1) init already seeded the auto virtual model in ZCode/Qoder/Pi/OpenCode;
     (2) switch the session model to auto — routing is on for that session;
     (3) modelRouting.enabled is already on by default.
 
@@ -386,8 +410,9 @@ explicit values are preserved and only missing optional keys get default scaffol
   prices — effective immediately.
 
 Cross-tool session memory (Memorix, on by default; key points):
-  Built-in Memorix memory layer. init installs it and registers MCP on all four
-  hosts (ZCode/Qoder/Cursor/TRAE) — memory tools right inside the editor.
+  Built-in Memorix memory layer. init installs it and registers MCP on all eight
+  connected tools (ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode) —
+  memory tools right inside the editor.
   Session start defaults to the full tier: a complete memory brief is injected
   into context for every project; continuation / post-compaction prompts inject
   prior-work context on demand. Switch tiers via [memory] inject

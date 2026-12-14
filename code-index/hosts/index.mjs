@@ -18,8 +18,12 @@ import zcode from './zcode.mjs';
 import qoder from './qoder.mjs';
 import cursor from './cursor.mjs';
 import trae from './trae.mjs';
+import claudeCode from './claude-code.mjs';
+import codex from './codex.mjs';
+import pi from './pi.mjs';
+import opencode from './opencode.mjs';
 
-export const HOSTS = { zcode, qoder, cursor, trae };
+export const HOSTS = { zcode, qoder, cursor, trae, 'claude-code': claudeCode, codex, pi, opencode };
 
 /** 已接入宿主 id 有序集合(顺序即消费方遍历序)。 */
 export const HOST_IDS = Object.keys(HOSTS);

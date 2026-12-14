@@ -1,0 +1,44 @@
+/**
+ * hosts/codex.mjs — Codex CLI 宿主描述。
+ * hooks.json 与 Claude Code 同形（session_id、hook_event_name、hookSpecificOutput）。
+ * shell 在钩子里匹配名为 Bash（含 exec_command 别名）。协议 wire_api 只有 responses，
+ * 但模型目录 schema 未在本机 dump 前不实现 readProviders：routing.supported=false。
+ * ChatGPT 内置模型不进路由。叶子模块：只 import node 内置。
+ */
+import path from 'node:path';
+
+function planGroups({ moduleDir }) {
+  const win = (p) => p.split(path.sep).join('/');
+  const cmd = (script, ...args) => `node "${win(path.join(moduleDir || '.', script))}"${args.length ? ' ' + args.join(' ') : ''}`;
+  const mx = (ev) => cmd('memorix-hook.mjs', '--agent', 'claude', '--event', ev, '--host', 'codex');
+  return [
+    { event: 'SessionStart', matcher: 'startup|resume', command: mx('SessionStart'), timeout: 15 },
+    { event: 'SessionStart', matcher: 'startup|resume', command: cmd('session-start.mjs', '--host', 'codex'), timeout: 420 },
+    { event: 'UserPromptSubmit', matcher: '', command: mx('UserPromptSubmit'), timeout: 15 },
+    { event: 'UserPromptSubmit', matcher: '', command: cmd('prompt-guard.mjs', '--host', 'codex'), timeout: 10 },
+    { event: 'PreToolUse', matcher: 'Bash', command: cmd('read-guard.mjs', '--host', 'codex'), timeout: 10 },
+    { event: 'PostToolUse', matcher: '', command: mx('PostToolUse'), timeout: 8 },
+    { event: 'PostToolUse', matcher: 'Bash', command: cmd('read-nudge.mjs', '--host', 'codex'), timeout: 10 },
+    { event: 'PostToolUse', matcher: 'Bash', command: cmd('commit-refresh.mjs'), timeout: 10 },
+    // Codex 非零退出仍走 PostToolUse，不存在 PostToolUseFailure。
+    { event: 'Stop', matcher: '', command: mx('Stop'), timeout: 8 },
+    { event: 'Stop', matcher: '', command: cmd('turn-close.mjs', '--host', 'codex'), timeout: 15 },
+    { event: 'PreCompact', matcher: '', command: mx('PreCompact'), timeout: 8 },
+    { event: 'PostCompact', matcher: '', command: mx('PostCompact'), timeout: 8 },
+  ];
+}
+
+export default {
+  id: 'codex',
+  label: 'Codex',
+  configPathOf: (home) => path.join(home, '.codex', 'hooks.json'),
+  /** MCP 写在用户级 config.toml 的 [mcp_servers.memorix]，不改 hooks 表。 */
+  mcpPathOf: (home) => path.join(home, '.codex', 'config.toml'),
+  mcpKind: 'toml',
+  hookPlan: ({ moduleDir }) => planGroups({ moduleDir }).map(({ event, matcher, command, timeout }) => ({
+    event, matcher, hooks: [{ type: 'command', command, timeout }],
+  })),
+  minOurs: null,
+  forwarders: { current: [], legacy: [] },
+  routing: { supported: false },
+};

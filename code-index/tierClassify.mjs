@@ -189,7 +189,12 @@ export function classifyDifficulty(text, { calibration = null } = {}) {
   // 纯提问/征询(疑问词 + 无强祈使前缀)→ R1:在问不是在做,防止"什么是重构""重构怎么做"误升档
   const hasVerify = VERIFY_WORDS.some((w) => low.includes(w));
   // 档案存在时疑问拦截改按加权分触发:低纯度疑问词(样本内常伴重活)单独不足以拦停靠
-  const verifyScore = calibration ? collect(low, VERIFY_WORDS, weightFn('VERIFY_WORDS', calibration)).score : null;
+  const verifyHit = calibration ? collect(low, VERIFY_WORDS, weightFn('VERIFY_WORDS', calibration)) : null;
+  // 倍率被降到 1 以下时,单个疑问词的加权分会低于 verifyMin,单句从 R1 升到 R2。
+  // 降权词仍按至少 1 分参加拦截;没有档案时保持原来的 some() 口径。
+  const verifyWeight = weightFn('VERIFY_WORDS', calibration);
+  const verifyDownweighted = !!(verifyHit && verifyHit.words.some((w) => verifyWeight(w) < 1));
+  const verifyScore = verifyHit ? (verifyDownweighted ? Math.max(verifyHit.score, 1) : verifyHit.score) : null;
   const verifyFires = hasVerify && (verifyScore === null || verifyScore >= TH.verifyMin);
   const hasImperative = IMPERATIVE_PREFIX.some((w) => low.includes(w.toLowerCase()));
   // 审查/评审是动作不是提问("review 一下有什么隐患"=找问题,不是问问题):强审查词豁免疑问拦截

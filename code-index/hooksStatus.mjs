@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 四端钩子配置状态判定(tray 方案 §5.3.4,2026-11-15):ZCode/Cursor/Qoder/TRAE 用户级钩子是否接线正确。
+ * 用户级钩子与进程内桥的接线状态判定(tray 方案 §5.3.4)。
  *   node hooksStatus.mjs [--home <dir>]     # stdout JSON;exit 恒 0(只读,托盘解析 stdout)
  * 单一真源铁律:谓词复用 init.mjs 现成 export(isOurZcodeHook/isCodeIndexHookRef),判定=写入逻辑的镜像,
  * 禁止复制正则;数据面只读宿主配置与转发器文件,不 import modelStatus(避免拉起 Ollama 探测,§20.2-P3-3)。
@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isOurZcodeHook, isCodeIndexHookRef, qoderUserDir, USER_FORWARDER_FILES, traeHookPlan } from './init.mjs';
+import { bridgeInstalled } from './hostInstall.mjs';
 
 const TRAE_PLAN = traeHookPlan();
 
@@ -33,6 +34,10 @@ export const EXPECTED_EVENTS = {
   cursor: eventsOf(HOSTS.cursor, { exclude: ['stop', 'preCompact'] }),
   qoder: eventsOf(HOSTS.qoder),
   trae: [...new Set(TRAE_PLAN.map((g) => g.event))],
+  'claude-code': eventsOf(HOSTS['claude-code']),
+  codex: eventsOf(HOSTS.codex),
+  pi: eventsOf(HOSTS.pi),
+  opencode: eventsOf(HOSTS.opencode),
 };
 
 /** 每个事件至少要有这么多条本模块钩子(与 init rewrite* 写入条数一致,含路A memorix 记忆钩子)。
@@ -176,9 +181,68 @@ const assessTrae = (home) => {
   return lamp('trae', configPath, cfgRes, { missingEvents, brokenRefs, forwardersMissing: [], form: 'node', totalEvents: EXPECTED_EVENTS.trae.length, fullyMissing });
 };
 
-/** 纯判定(供单测与 CLI):{ zcode, cursor, qoder, trae }。 */
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+
+/** Claude Code / Codex:与 TRAE 相同的分组精确比对。计划命令含本机 moduleDir。 */
+function assessPlanHost(id, home) {
+  const spec = HOSTS[id];
+  const configPath = spec.configPathOf(home);
+  const cfgRes = readJson(configPath);
+  if (cfgRes.missing || cfgRes.broken) return lamp(id, configPath, cfgRes, {});
+  if (cfgRes.cfg?.disableAllHooks === true) {
+    const events = EXPECTED_EVENTS[id];
+    return { ...lamp(id, configPath, {}, { missingEvents: events, totalEvents: events.length, fullyMissing: events.length }), note: '宿主配置已禁用全部钩子' };
+  }
+  const plan = spec.hookPlan({ moduleDir });
+  const commands = new Set(plan.flatMap((g) => g.hooks.map((h) => h.command)));
+  // 同名用户脚本不属于安装计划;兼顾旧布局带 --host 的命令与本布局遗留刷新钩子。
+  const isManaged = (cmd) => typeof cmd === 'string' && (commands.has(cmd)
+    || (isCodeIndexHookRef(cmd) && cmd.endsWith(` --host ${id}`))
+    || cmd === `node "${path.join(moduleDir, 'snapshot-refresh.mjs').split(path.sep).join('/')}"`);
+  const hooks = cfgRes.cfg?.hooks && typeof cfgRes.cfg.hooks === 'object' ? cfgRes.cfg.hooks : {};
+  const missingEvents = [];
+  const brokenRefs = [];
+  let fullyMissing = 0;
+  // rewritePlanHost 会清除计划外的旧钩子;检测也要检查这些事件,不把重复执行误报为健康。
+  for (const ev of new Set([...EXPECTED_EVENTS[id], ...Object.keys(hooks)])) {
+    const entries = Array.isArray(hooks[ev]) ? hooks[ev] : [];
+    const actual = entries.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])
+      .filter((h) => isManaged(h?.command))
+      .map((h) => ({ matcher: g.matcher, type: h.type, command: h.command, timeout: h.timeout })));
+    if (!actual.length && EXPECTED_EVENTS[id].includes(ev)) fullyMissing++;
+    const unmatched = [...actual];
+    let complete = true;
+    for (const g of plan.filter((item) => item.event === ev)) for (const h of g.hooks) {
+      const idx = unmatched.findIndex((a) => a.matcher === g.matcher && a.type === h.type && a.command === h.command && a.timeout === h.timeout);
+      if (idx < 0) complete = false;
+      else unmatched.splice(idx, 1);
+    }
+    if (unmatched.length) complete = false;
+    if (!complete) missingEvents.push(ev);
+    for (const h of actual) for (const ref of scriptRefsIn(h.command)) if (!fs.existsSync(ref)) brokenRefs.push(ref);
+  }
+  return lamp(id, configPath, cfgRes, { missingEvents, brokenRefs, forwardersMissing: [], form: 'node', totalEvents: EXPECTED_EVENTS[id].length, fullyMissing });
+}
+
+/** Pi / OpenCode:桥与安装模板一致且计划脚本均在位才绿;文件不在=未装(灰)。 */
+function assessBridgeHost(id, home) {
+  const configPath = HOSTS[id].configPathOf(home);
+  if (!fs.existsSync(configPath)) return lamp(id, configPath, { missing: true }, {});
+  if (!bridgeInstalled(id, home, moduleDir)) {
+    return lamp(id, configPath, {}, { missingEvents: ['bridge'], brokenRefs: [], forwardersMissing: [], totalEvents: 1, fullyMissing: 1 });
+  }
+  const refs = HOSTS[id].hookPlan({ moduleDir }).flatMap((g) => g.hooks.flatMap((h) => scriptRefsIn(h.command)));
+  const brokenRefs = [...new Set(refs)].filter((ref) => !fs.existsSync(ref));
+  return lamp(id, configPath, {}, { brokenRefs, form: 'bridge', totalEvents: 1 });
+}
+
+/** 纯判定(供单测与 CLI)。 */
 export function assessHooksStatus({ home = os.homedir() } = {}) {
-  return { zcode: assessZcode(home), cursor: assessCursor(home), qoder: assessQoder(home), trae: assessTrae(home) };
+  return {
+    zcode: assessZcode(home), cursor: assessCursor(home), qoder: assessQoder(home), trae: assessTrae(home),
+    'claude-code': assessPlanHost('claude-code', home), codex: assessPlanHost('codex', home),
+    pi: assessBridgeHost('pi', home), opencode: assessBridgeHost('opencode', home),
+  };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

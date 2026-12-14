@@ -36,16 +36,21 @@ import { promptKey, SEMANTIC_AXIS, INTENSITY_AXIS } from './buildExemplars.mjs';
 import { resolveZcodeV2Dir } from './virtualProvider.mjs'; // doctor 库存走 v2Dir 配置制(与快照同源,无循环)
 import zcodeHostSpec from './hosts/zcode.mjs'; // 路由支持方(阶段三 2026-12-04):按 hosts/index.mjs ROUTING_HOST_IDS 的同一谓词(routing.supported)
 import qoderHostSpec from './hosts/qoder.mjs'; // 派生。此处直接取叶子规格而非 import 注册表整表(免连带加载 cursor 规格);两处须同步,由 hostSpec 契约测试断言。
+import piHostSpec from './hosts/pi.mjs';
+import opencodeHostSpec from './hosts/opencode.mjs';
 
 /** auto 档动态模型路由支持方(≡ hosts/index.mjs ROUTING_HOST_IDS;primaryOptions 的 host='all' 合并池)。
- *  导出仅为 test/hooks/hostSpec.test.mjs 断言其与注册表派生值一致(局部镜像的同步守卫)。 */
+ *  导出仅为 test/hooks/hostSpec.test.mjs 断言其与注册表派生值一致(局部镜像的同步守卫)。
+ *  顺序必须与注册表 HOST_IDS 里 supported 的过滤序一致。 */
 export const ROUTING_HOSTS = [
   ...(zcodeHostSpec.routing?.supported ? ['zcode'] : []),
   ...(qoderHostSpec.routing?.supported ? ['qoder'] : []),
+  ...(piHostSpec.routing?.supported ? ['pi'] : []),
+  ...(opencodeHostSpec.routing?.supported ? ['opencode'] : []),
 ];
 
 /** 宿主显示名(2026-12-12 主力模型 tab 页用):取自宿主规格 label 叶子,不引注册表整表。 */
-const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label };
+const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label, pi: piHostSpec.label, opencode: opencodeHostSpec.label };
 
 const HOME = os.homedir();
 // 向量库分层(2026-11-10 分发架构):base=服务器下发整包(客户端**只读**),local=本地增量层。
@@ -507,6 +512,7 @@ const PROTOCOL_ALIASES = {
   // anthropic-messages(18) / openai-chat-completions(12) / openai-responses(4)——三种都要认,
   // 漏认会把 openai 厂商标成"未知"→ 宽松入链 → anthropic 报文打 /chat/completions 端点 → 404。
   'openai-chat-completions': 'openai',
+  'openai-completions': 'openai', // Pi models.json 的 api 标签
   'openai-compatible': 'openai', // Qoder 客户端分类(type),非报文协议
   openai: 'openai',
   'openai-responses': 'openai-responses', // 第三种形态(Responses API):与 chat-completions 不同端点,不混标
@@ -547,11 +553,11 @@ export function normalizePrimaryModels(primaryModels) {
  *  host 须 ∈ ROUTING_HOSTS(不支持路由的宿主无主力语义);未知 host 取空表。
  */
 export function primaryModelsForHost(primaryModels, host) {
-  if (!primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return normalizePrimaryModels(null);
+  if (!ROUTING_HOSTS.includes(host) || !primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return normalizePrimaryModels(null);
   const keys = Object.keys(primaryModels);
   const isPerHost = keys.some((k) => ROUTING_HOSTS.includes(k));
   if (isPerHost) return normalizePrimaryModels(primaryModels[host]);
-  return normalizePrimaryModels(primaryModels); // 旧全局形态:双宿主同表回落
+  return normalizePrimaryModels(legacyRoutingHost(host) ? primaryModels : null);
 }
 
 function tierOptsOf(modelTiers, lightSuffixes) {
@@ -863,36 +869,71 @@ export function cooling(modelKey, health, now = Date.now()) {
   return !!(e && Number(e.cooldownUntil) > now);
 }
 
+/** 健康表是跨进程共享文件。整文件读改写会把另一个进程刚写下的冷却键盖掉。
+ *  先抢 model-health.json.lock；抢不到则在写前重读，只合并本键，保住对方的键。 */
+function withHealthLock(dataDir, fn) {
+  const lockPath = path.join(dataDir, 'model-health.json.lock');
+  const deadline = Date.now() + 3000;
+  let held = false;
+  while (Date.now() < deadline) {
+    if (procTakeJsonLock(lockPath)) { held = true; break; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+  try { return fn(held); }
+  finally { if (held) procReleaseJsonLock(lockPath); }
+}
+
 export function markHealth({ dataDir = DATA_DIR, modelKey, reason = '', ttlMs = 30 * 60 * 1000, until = null, capMs = null } = {}) {
   try {
-    const h = readHealth(dataDir);
-    const now = Date.now();
-    h.models = h.models || {};
-    // 渐进退避(2026-11-04):同一 provider/model 跨冷却窗口累计失败数,冷却时长 = 基础 TTL × 2^(N-1),按族封顶
-    // (capMs 由代理按错误族传入;不传=不启用退避,CLI 手动标记与旧口径一致)。
-    // 目标键的过期记录保留——只为计数(否则过期一回收,退避永远回到第 1 次);其余过期条目照旧回收(H5)。
-    const prev = h.models[modelKey];
-    const failCount = (Number(prev?.failCount) || 0) + 1;
-    for (const [k, v] of Object.entries(h.models)) {
-      if (k === modelKey) continue;
-      if (!v || !(Number(v.cooldownUntil) > now)) delete h.models[k];
-    }
-    const base = until == null ? ttlMs : Math.max(0, until - now);
-    const effTtl = until != null || capMs == null ? base : Math.min(base * 2 ** (failCount - 1), capMs);
-    h.models[modelKey] = { cooldownUntil: now + effTtl, reason, failCount };
-    atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
-    return true;
+    return withHealthLock(dataDir, (held) => {
+      // 锁超时仍写:先按当前快照改本键,写前再读一次,把对方刚写入的兄弟键并回来。
+      const paint = (h) => {
+      const now = Date.now();
+      h.models = h.models || {};
+      // 渐进退避(2026-11-04):同一 provider/model 跨冷却窗口累计失败数,冷却时长 = 基础 TTL × 2^(N-1),按族封顶
+      // (capMs 由代理按错误族传入;不传=不启用退避,CLI 手动标记与旧口径一致)。
+      // 目标键的过期记录保留——只为计数(否则过期一回收,退避永远回到第 1 次);其余过期条目照旧回收(H5)。
+      const prev = h.models[modelKey];
+      const failCount = (Number(prev?.failCount) || 0) + 1;
+      for (const [k, v] of Object.entries(h.models)) {
+        if (k === modelKey) continue;
+        if (!v || !(Number(v.cooldownUntil) > now)) delete h.models[k];
+      }
+      const base = until == null ? ttlMs : Math.max(0, until - now);
+      const effTtl = until != null || capMs == null ? base : Math.min(base * 2 ** (failCount - 1), capMs);
+      h.models[modelKey] = { cooldownUntil: now + effTtl, reason, failCount };
+      return h;
+      };
+      let h = paint(readHealth(dataDir));
+      if (!held) {
+        const latest = readHealth(dataDir);
+        const mine = h.models[modelKey];
+        h = paint(latest);
+        h.models[modelKey] = mine;
+      }
+      atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
+      return true;
+    });
   } catch { return false; }
 }
 
 export function clearHealth({ dataDir = DATA_DIR, modelKey } = {}) {
   try {
-    const h = readHealth(dataDir);
-    // 无记录不写盘:成功清零在每请求热路径上调用,健康表通常为空,避免每请求一次磁盘写
-    if (!h.models || !(modelKey in h.models)) return true;
-    delete h.models[modelKey];
-    atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
-    return true;
+    return withHealthLock(dataDir, (held) => {
+      const drop = (h) => {
+        if (!h.models || !(modelKey in h.models)) return null;
+        delete h.models[modelKey];
+        return h;
+      };
+      let h = drop(readHealth(dataDir));
+      if (!h) return true;
+      if (!held) {
+        const latest = drop(readHealth(dataDir));
+        if (latest) h = latest;
+      }
+      atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
+      return true;
+    });
   } catch { return false; }
 }
 
@@ -1043,18 +1084,26 @@ export function ingressProviders(upstreams) {
   return [...new Set([...explicit, ...marked])];
 }
 
+// 无宿主标签的快照和扁平主力表仅在 ZCode/Qoder 双端时期存在,不能扩散到后来接入的工具。
+function legacyRoutingHost(host) {
+  return host === 'zcode' || host === 'qoder';
+}
+
+export function providerBelongsToHost(provider, host) {
+  return !!provider && ROUTING_HOSTS.includes(host) && (provider.host ? provider.host === host : legacyRoutingHost(host));
+}
+
 /**
- * 双端隔离(2026-11-04 用户定档):按请求宿主过滤路由清单(host=zcode|qoder)。
- * 旧快照无 host 标签的条目两端通用(兼容未刷新部署,重抓快照后自动隔离);
+ * 按请求宿主过滤路由清单。旧快照无 host 标签的条目仅原双端通用;
  * ingress 数组同步过滤,只留本宿主存活条目。
  * 2026-11-24 起单源于此(查询端 doctor/CLI 与代理转发端同口径,doctor 合并池展示问题即此修复)。
  */
 export function upstreamsForHost(upstreams, host) {
   const providers = {};
   for (const [pid, p] of Object.entries(upstreams?.providers || {})) {
-    if (p && (!p.host || p.host === host)) providers[pid] = p;
+    if (providerBelongsToHost(p, host)) providers[pid] = p;
   }
-  const ingress = (Array.isArray(upstreams?.ingress) ? upstreams.ingress : []).filter((pid) => providers[pid]);
+  const ingress = (Array.isArray(upstreams?.ingress) ? upstreams.ingress : []).filter((pid) => Object.hasOwn(providers, pid));
   return { ...(upstreams || { providers: {} }), providers, ingress };
 }
 
@@ -1583,7 +1632,7 @@ async function cli(argv) {
     }, null, 1));
     return;
   }
-  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--host zcode|qoder] | --primary-options [--host zcode|qoder|all] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
+  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--host zcode|qoder|pi|opencode] | --primary-options [--host zcode|qoder|pi|opencode|all] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
   process.exit(1);
 }
 

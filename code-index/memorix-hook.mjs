@@ -147,14 +147,24 @@ export function shouldCaptureEvent(event, payload) {
  *  纯函数,不 mutate 原对象;未知 host / 无映射 / 非法形状 fail-open 原样返回。单测覆盖。 */
 const HOST_TOOL_NAME_MAP = Object.freeze({
   trae: Object.freeze({ RunCommand: 'bash' }),
+  codex: Object.freeze({ exec_command: 'bash', apply_patch: 'patch' }),
+  opencode: Object.freeze({ shell: 'bash' }),
 });
 export function adaptPayloadForUpstream(payload, host) {
   if (!payload || typeof payload !== 'object') return payload;
   const map = host ? HOST_TOOL_NAME_MAP[host] : null;
   if (!map) return payload;
   const toolName = String(payload.tool_name ?? payload.llm_tool_name ?? payload.toolName ?? '');
-  const mapped = map[toolName];
+  const mapped = Object.hasOwn(map, toolName) && map[toolName];
   if (!mapped) return payload;
+  if (host === 'codex' && toolName === 'apply_patch' && typeof payload.tool_input?.command === 'string') {
+    const input = payload.tool_input;
+    const patch = input.command;
+    const paths = [...patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map(m => m[1].trim());
+    // 多文件补丁保留原文，不能把整次编辑错误归给第一个文件。
+    const file = paths.length === 1 && !input.file_path ? { file_path: paths[0] } : {};
+    return { ...payload, tool_name: mapped, tool_input: { ...input, ...file, patch } };
+  }
   return { ...payload, tool_name: mapped }; // 上游 normalizeClaude 只读 payload.tool_name
 }
 

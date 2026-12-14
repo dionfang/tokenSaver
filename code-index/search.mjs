@@ -496,7 +496,12 @@ if (AS_JSON) {
   const jsonMode = (MODE === 'bm25' || !vecScores) ? 'bm25' : MODE;
   // S4-F3(20261118):加 corpus 字段——签名过期切嵌入时快照时 mode 仍是 hybrid,消费方无法分辨
   // 「跑的是旧语料」→ 回归指标被静默污染。corpus=snapshot 即表示命中优先跑的是快照语料。
-  toolOutput = JSON.stringify({ mode: jsonMode + (rrScores ? '+rerank' : ''), corpus: vecSnapshot ? 'snapshot' : 'current', hits: kept.map(i => ({
+  const jsonCfg = loadConfig();
+  const jsonBackend = vecScores ? (vmeta?.backend || indexBackend) : 'bm25';
+  const jsonModel = vecScores && vmeta?.model
+    ? vmeta.model
+    : (indexBackend === 'local' ? (jsonCfg.models?.localEmbedding || null) : (jsonCfg.models?.embedding || null));
+  toolOutput = JSON.stringify({ mode: jsonMode + (rrScores ? '+rerank' : ''), corpus: vecSnapshot ? 'snapshot' : 'current', backend: jsonBackend, model: jsonModel, hits: kept.map(i => ({
     score: Number((rrScores ? rrScores.get(i) : scores[i]).toFixed(4)),
     ...(rrScores ? { firstStage: Number(scores[i].toFixed(4)) } : {}),
     file: chunks[i].p,

@@ -31,7 +31,7 @@
  *      Cursor preToolUse 两条字面 matcher(Read、Grep)+beforeShellExecution(cat)+postToolUse 字面 Bash(git commit 保鲜);
  *      ZCode/Qoder/TRAE PreToolUse ^Read$|^Bash$|^Grep$。正则不能写进 Cursor 的 matcher,否则整组被跳过。
  *      (四端 PostToolUse → read-nudge;ZCode/Qoder/TRAE 的提交保鲜 matcher 为 Bash / Bash|Shell / Shell)。
- *      --hooks all|detected|cursor|zcode|qoder|trae 可覆盖。每次运行只重写选中工具的用户级配置里本模块的钩子;
+ *      --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode 可覆盖。每次运行只重写选中工具的用户级配置里本模块的钩子;
  *      同文件里的其他钩子保留。JSON 解析失败则不改该文件。
  *   4b) ZCode 专用:幂等播种虚拟供应商条目 tokenSaverModel(~/.zcode/v2/provider_config.json;
  *      baseUrl→本地代理(auto 前缀 /apps/zcode(2026-11-07 前缀统一 /apps/<宿主>)),模型清单恒为单 auto 档(2026-11-02 档位制取代镜像清单制),
@@ -61,8 +61,8 @@ import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
-export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [host:]r2=模型|品牌(四档主力模型,按工具各自配置;裸档位=各支持方同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae', 'claude-code', 'codex', 'pi', 'opencode'];
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [host:]r2=模型|品牌(四档主力模型,按工具各自配置;裸档位=各支持方同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -73,6 +73,9 @@ export function detectAgent(env = process.env) {
   if (env.CURSOR_AGENT || env.CURSOR_CONVERSATION_ID || env.CURSOR_TRACE_ID || env.CURSOR_REQUEST_ID) return 'cursor';
   if (env.QODER_PROJECT_DIR || env.QODER_CONFIG_DIR || env.QODER_SESSION_ID || env.QODER_CWD) return 'qoder';
   if (env.ZCODE_PROJECT_DIR || env.ZCODE_SESSION_ID || env.ZCODE_PLUGIN_ROOT) return 'zcode';
+  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return 'claude-code';
+  if (env.CODEX_THREAD_ID) return 'codex';
+  if (env.OPENCODE === '1' || env.OPENCODE === 'true') return 'opencode';
   const cwd = env.VSCODE_CWD || '';
   if (/[\\/][Cc]ursor(?:\.app)?(?:[\\/]|$)/.test(cwd)) return 'cursor';
   if (/[\\/][Qq]oder(?:\.app)?(?:[\\/]|$)/.test(cwd)) return 'qoder';
@@ -98,6 +101,10 @@ export function detectInstalledAgents(home = os.homedir()) {
   if (fs.existsSync(path.join(home, '.cursor'))) out.push('cursor');
   if (fs.existsSync(path.join(home, QODER_USER_DIR))) out.push('qoder'); // 只认国内版(2026-12-04 裁定)
   if (fs.existsSync(path.join(home, '.trae-cn'))) out.push('trae');
+  if (fs.existsSync(path.join(home, '.claude'))) out.push('claude-code');
+  if (fs.existsSync(path.join(home, '.codex'))) out.push('codex');
+  if (fs.existsSync(path.join(home, '.pi'))) out.push('pi');
+  if (fs.existsSync(path.join(home, '.config', 'opencode')) || fs.existsSync(path.join(home, '.opencode'))) out.push('opencode');
   return out;
 }
 
@@ -191,7 +198,7 @@ export function parseInitArgs(argv) {
     else {
       const v = String(value).trim().toLowerCase();
       if (v !== 'all' && v !== 'detected' && !HOOK_TOOLS.includes(v)) {
-        return { error: `--hooks 只能是 all|detected|cursor|zcode|qoder|trae,收到 ${value}` };
+        return { error: `--hooks 只能是 all|detected|${HOOK_TOOLS.join('|')},收到 ${value}` };
       }
       out.hooks = v;
     }
@@ -655,42 +662,58 @@ export function killStaleMemorixServe({
  *  (transformersLoader 崩);②--no-save 装的包会被下一次主项目 `npm install` 当 extraneous 剪掉。
  *  vendor 子目录有自己的 package.json(memorix 登记为 dependency),主项目 npm 不认识也不会碰它。
  *  --omit=optional 只作用于 vendor 树(裁 @lancedb 326MB/better-sqlite3,api 路径零依赖,916MB→~250MB)。
- *  版本钉 MEMORIX_PINNED_VERSION 只作用于这份 CLI vendor。安装包内置版本另钉在
+ *  版本钉 MEMORIX_PINNED_VERSION 只作用于这份 CLI vendor。已装版本等于钉则只重打补丁;
+ *  读到的版本与钉不同则删掉 vendor 再装钉版。安装包内置版本另钉在
  *  tray/build/stage-memorix.mjs 的 MEMORIX_PACK_VERSION,两边互不跟随。失败一律不阻主流程(fail-open)。
- *  moduleDir 注入供单测(不真 npm)。 */
+ *  moduleDir 注入供单测(不真 npm)。npmSpawn 注入供单测,默认真 npm。 */
 import { patchMemorixCursorContinuation } from './memorixCursorPatch.mjs';
 import { patchMemorixAnthropicUrl } from './memorixAnthropicUrlPatch.mjs';
 import { patchMemorixResponseProtocol } from './memorixResponseProtocolPatch.mjs';
 import { patchMemorixEmbedTimeout } from './memorixEmbedTimeoutPatch.mjs';
 import { patchMemorixReconcileLock } from './memorixReconcilePatch.mjs';
 import { CURSOR_MEMORIX_EVENTS, cursorMemorixTimeoutSec } from './memorix-cursor-hook.mjs';
-export const MEMORIX_PINNED_VERSION = '1.10.4';
+export const MEMORIX_PINNED_VERSION = '1.13.0';
 export function memorixVendorDir(moduleDir = here) { return path.join(moduleDir, 'vendor', 'memorix'); }
 export function memorixLocalEntry(moduleDir = here) { return path.join(memorixVendorDir(moduleDir), 'node_modules', 'memorix', 'dist', 'cli', 'index.js'); }
-export function installMemorixLocal({ onInfo = console.error, npmRegistry = null, timeoutMs = 10 * 60 * 1000, moduleDir = here } = {}) {
+function readMemorixInstalledVersion(moduleDir) {
+  try {
+    const ver = JSON.parse(fs.readFileSync(path.join(memorixVendorDir(moduleDir), 'node_modules', 'memorix', 'package.json'), 'utf8')).version;
+    return typeof ver === 'string' && ver ? ver : null;
+  } catch { return null; }
+}
+function applyMemorixVendorPatches(entry, onInfo) {
+  const patched = patchMemorixCursorContinuation(entry);
+  if (!patched.ok) onInfo(`  [warn] memorix cursor 通道补丁未打上(${patched.reason})`);
+  else if (patched.changed) onInfo('  [ok] memorix cursor 通道补丁已打上(续接简报+编辑正文+回复准入)');
+  const anth = patchMemorixAnthropicUrl(entry);
+  if (!anth.ok) onInfo(`  [warn] memorix anthropic 端点补丁未打上(${anth.reason})`);
+  else if (anth.changed) onInfo('  [ok] memorix anthropic 端点已归一为 /v1/messages(蒸馏兼容千帆/DeepSeek 等)');
+  const resp = patchMemorixResponseProtocol(entry);
+  if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
+  else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
+  const emb = patchMemorixEmbedTimeout(entry);
+  if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
+  else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
+  const lock = patchMemorixReconcileLock(entry);
+  if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
+  else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
+}
+export function installMemorixLocal({ onInfo = console.error, npmRegistry = null, timeoutMs = 10 * 60 * 1000, moduleDir = here, npmSpawn = spawnSync } = {}) {
   if (!memorixNodeOk(process.version)) {
     onInfo(`  [note] Node ${process.version} < 22.18,Memorix(跨会话记忆)跳过安装(不影响索引/路由)`);
     return { installed: false, reason: 'node-too-old' };
   }
   const entry = memorixLocalEntry(moduleDir);
-  if (fs.existsSync(entry)) {
-    const patched = patchMemorixCursorContinuation(entry);
-    if (!patched.ok) onInfo(`  [warn] memorix cursor 通道补丁未打上(${patched.reason})`);
-    else if (patched.changed) onInfo('  [ok] memorix cursor 通道补丁已打上(续接简报+编辑正文+回复准入)');
-    const anth = patchMemorixAnthropicUrl(entry);
-    if (!anth.ok) onInfo(`  [warn] memorix anthropic 端点补丁未打上(${anth.reason})`);
-    else if (anth.changed) onInfo('  [ok] memorix anthropic 端点已归一为 /v1/messages(蒸馏兼容千帆/DeepSeek 等)');
-    const resp = patchMemorixResponseProtocol(entry);
-    if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
-    else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
-    const emb = patchMemorixEmbedTimeout(entry);
-    if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
-    else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
-    const lock = patchMemorixReconcileLock(entry);
-    if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
-    else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
+  const installedVer = readMemorixInstalledVersion(moduleDir);
+  if (fs.existsSync(entry) && (!installedVer || installedVer === MEMORIX_PINNED_VERSION)) {
+    applyMemorixVendorPatches(entry, onInfo);
     onInfo('  [ok] memorix 已本地安装(校验过)');
     return { installed: true, already: true, entry };
+  }
+  if (installedVer && installedVer !== MEMORIX_PINNED_VERSION) {
+    onInfo(`  [note] memorix v${installedVer} ≠ 钉版 ${MEMORIX_PINNED_VERSION},重装`);
+    try { fs.rmSync(memorixVendorDir(moduleDir), { recursive: true, force: true }); }
+    catch (e) { return { installed: false, reason: `旧 vendor 删除失败:${e.message}` }; }
   }
   const vendor = memorixVendorDir(moduleDir);
   try {
@@ -699,22 +722,9 @@ export function installMemorixLocal({ onInfo = console.error, npmRegistry = null
   } catch (e) { return { installed: false, reason: `vendor 目录写失败:${e.message}` }; }
   const args = ['install', '--omit=optional', '--no-audit', '--no-fund'];
   if (npmRegistry) args.push(`--registry=${npmRegistry}`);
-  const r = spawnSync('npm', args, { cwd: vendor, windowsHide: true, encoding: 'utf8', timeout: timeoutMs, shell: true });
+  const r = npmSpawn('npm', args, { cwd: vendor, windowsHide: true, encoding: 'utf8', timeout: timeoutMs, shell: true });
   if (r.status === 0 && fs.existsSync(entry)) {
-    const patched = patchMemorixCursorContinuation(entry);
-    if (!patched.ok) onInfo(`  [warn] memorix cursor 通道补丁未打上(${patched.reason})`);
-    const anth = patchMemorixAnthropicUrl(entry);
-    if (!anth.ok) onInfo(`  [warn] memorix anthropic 端点补丁未打上(${anth.reason})`);
-    else if (anth.changed) onInfo('  [ok] memorix anthropic 端点已归一为 /v1/messages(蒸馏兼容千帆/DeepSeek 等)');
-    const resp = patchMemorixResponseProtocol(entry);
-    if (!resp.ok) onInfo(`  [warn] memorix response 协议补丁未打上(${resp.reason})`);
-    else if (resp.changed) onInfo('  [ok] memorix response 协议已接入(/responses 端点,蒸馏可选 response 协议)');
-    const emb = patchMemorixEmbedTimeout(entry);
-    if (!emb.ok) onInfo(`  [warn] memorix 嵌入批超时补丁未打上(${emb.reason})`);
-    else if (emb.changed) onInfo('  [ok] memorix 嵌入批超时已放宽(默认 60s/按批线性,防 10s abort 空占 Ollama 队列)');
-    const lock = patchMemorixReconcileLock(entry);
-    if (!lock.ok) onInfo(`  [warn] memorix SQLite 锁补丁未打上(${lock.reason})`);
-    else if (lock.changed) onInfo('  [ok] memorix SQLite 锁补丁已打上(reconcile 事务外读 + 判定认 node:sqlite + 默认事务 IMMEDIATE)');
+    applyMemorixVendorPatches(entry, onInfo);
     onInfo(`  [ok] memorix 已本地安装 v${MEMORIX_PINNED_VERSION}(vendor 隔离区,--omit=optional 裁剪,不占全局 npm)`);
     return { installed: true, entry };
   }
@@ -1708,6 +1718,15 @@ log(`\n[3/5] 端口清场 + 后台启动首版索引构建(不等待)`);
       const tmcp = ensureTraeMemorixMcp({ cli: packedCli });
       console.error(`  [${tmcp.registered ? 'ok' : 'note'}] Memorix MCP(TRAE):${tmcp.note}`);
     } else console.error('  [note] Memorix MCP(TRAE):本次 --hooks 未含 trae,跳过(per-host 修复语义)');
+    for (const id of ['claude-code', 'codex', 'pi', 'opencode']) {
+      if (!hookTools.includes(id)) {
+        console.error(`  [note] Memorix MCP(${HOSTS[id].label}):本次 --hooks 未含 ${id},跳过(per-host 修复语义)`);
+        continue;
+      }
+      const resolved = packedCli || resolveMemorixCliForInit();
+      const mcp = ensureHostMcp({ id, home: os.homedir(), entry: resolved ? memorixMcpServerEntry(resolved) : null });
+      console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(${HOSTS[id].label}):${mcp.note}`);
+    }
   }
 }
 }
@@ -2119,7 +2138,7 @@ child.on('exit', (code) => {
     const ctx = j.additionalContext || j.hookSpecificOutput && j.hookSpecificOutput.additionalContext
     if (ctx) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: eventName, additionalContext: ctx } }))
   } catch { /* 无 JSON 则静默 */ }
-  process.exit(code || 0)
+  process.exit(0) // 与 Cursor 钩子 fail-open 对齐:内层非零不让宿主把钩子记成失败
 })
 `);
 }
@@ -2130,7 +2149,7 @@ function qoderPassthroughSource(hooksDir, scriptName) {
 if (!fs.existsSync(entry)) process.exit(0) // S3-F1:entry 失效 fail-open
 const child = spawn(process.execPath, [entry], { stdio: 'inherit', windowsHide: true })
 child.on('error', () => process.exit(0))
-child.on('exit', (code) => process.exit(code || 0))
+child.on('exit', () => process.exit(0))
 `);
 }
 
@@ -2239,6 +2258,7 @@ export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntr
 // init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
 // ROUTING_HOST_IDS=auto 路由支持方(主力模型分表的 host 白名单,2026-12-12),单源自注册表不镜像。
 import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs';
+import { rewritePlanHost, writeBridge, ensureHostMcp } from './hostInstall.mjs';
 // 品牌优先序校验单源(2026-12-12 --brand-priority):与 modelRoutingScaffold 字面量同集合,
 // 跨侧一致性由 test/routing/modelRoute.test.mjs S7-N1 源码正则守卫。
 import { DEFAULT_BRAND_PRIORITY } from './modelRoute.mjs';
@@ -2256,6 +2276,8 @@ import { stripAgentsFile, applyGuidance } from './agentsSections.mjs';
 export const USER_FORWARDER_FILES = {
   cursor: HOSTS.cursor.forwarders,
   qoder: HOSTS.qoder.forwarders,
+  pi: HOSTS.pi.forwarders,
+  opencode: HOSTS.opencode.forwarders,
 };
 
 /**
@@ -2479,7 +2501,7 @@ export function disciplineItems({ rel, dataRel, packed = false, toolDir = null }
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
     P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
-    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方仅 ZCode 与 Qoder;Cursor 与 TRAE 不支持,只保留输入端节约/记账与 memorix 跨会话记忆'),
+    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Pi、OpenCode;Cursor、TRAE、Claude Code、Codex 不支持,只保留输入端节约/记账与 memorix 跨会话记忆'),
   ];
   return items;
 }
@@ -2506,10 +2528,10 @@ const hookTools = resolveHookTargets(hookArg);
   const detected = detectAgent();
   if (hookArg === 'detected') {
     if (hookTools.length) ok(`hooks = ${hookTools.join(',')} (检测到已安装的 agent,只接这些;未装的后续用面板修复按钮补接)`);
-    else ok('未检测到任何已安装的 agent(~/.zcode、~/.cursor、~/.qoder、~/.trae-cn 均不存在),本次不接钩子;装了后用面板修复按钮接线');
+    else ok('未检测到已安装的 agent,本次不接钩子;装了后用面板修复按钮接线');
   } else if (hookArg) ok(`hooks = ${hookTools.join(',')} (--hooks)`);
   else if (detected) ok(`检测到当前为 ${detected},只接线该工具 hooks(其余可用 --hooks all 或 --hooks <名>)`);
-  else ok('未识别当前 agent,接线 Cursor/ZCode/Qoder/TRAE(可用 --hooks 指定)');
+  else ok(`未识别当前 agent,接线 ${HOOK_TOOLS.join('/')}(可用 --hooks 指定)`);
 }
 log(`\n[4/5]+[5/5] 对每个 git 仓库 root 接线会话 hook + AGENTS.md 检索纪律`);
 
@@ -2624,6 +2646,24 @@ if (hookTools.includes('qoder')) {
 if (hookTools.includes('cursor')) rewriteCursorUserHooks();
 if (hookTools.includes('qoder')) rewriteQoderUserHooks();
 if (hookTools.includes('trae')) rewriteTraeUserHooks();
+for (const id of ['claude-code', 'codex']) {
+  if (!hookTools.includes(id)) continue;
+  const rw = rewritePlanHost({ id, moduleDir: here, isOurs: isCodeIndexHookRef, home: os.homedir() });
+  if (rw.ok) ok(`[user] ${HOSTS[id].label} 用户级钩子已写入 ${rw.file}`);
+  else console.error(`  [warn] ${HOSTS[id].label}: ${rw.note}`);
+}
+for (const id of ['pi', 'opencode']) {
+  if (!hookTools.includes(id)) continue;
+  const br = writeBridge({ id, moduleDir: here, home: os.homedir() });
+  if (!br.ok) {
+    console.error(`  [warn] ${HOSTS[id].label}: ${br.note},跳过虚拟模型`);
+    continue;
+  }
+  ok(`[user] ${HOSTS[id].label} 桥已写入 ${br.file}(${br.note})`);
+  const seed = HOSTS[id].routing.seedAuto({ home: os.homedir(), proxyPort: PROXY_PORT, protocol: resolvedAutoProtocol, writeFile: atomicWriteFileSync });
+  if (seed.seeded || seed.refreshed) ok(`[user] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
+  else console.log(`  [note] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
+}
 
 currentStep = 'code-map(CODE_MAP 模板)';
 log(`\n============ 初始化完成 ============`);// CODE_MAP 模板(项目资产,位于 data/;已存在则不动)

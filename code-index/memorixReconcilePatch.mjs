@@ -205,6 +205,10 @@ export function patchMemorixReconcileLock(cliPath, { syntaxOk = memorixDistSynta
     if (!syntaxOk(src, file)) return { ok: false, reason: `syntax-check-fail:${label}`, changed: false };
   }
   if (next.length === 0) return { ok: true, changed: false };
-  for (const [file, src] of next) fs.writeFileSync(file, src);
+  for (const [file, src] of next) {
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, src);
+    fs.renameSync(tmp, file);
+  }
   return { ok: true, changed: true, files: next.map(([, , label]) => label) };
 }

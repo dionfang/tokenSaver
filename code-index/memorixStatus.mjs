@@ -20,6 +20,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { extractMemorixJson, memorixMcpEntryStale, resolveMemorixCliForInit } from './init.mjs';
+import { readCodexMcpEntry, readJsonMcpEntry, readOpencodeMcpEntry } from './hostInstall.mjs';
 import { resolveMemorixPathCli } from './memorix-hook.mjs'; // PATH 兜底单源(转发器与托盘同一实现;本文件不被 hook 反向 import,无环)
 import { resolveLayout, PROXY_PORT, QODER_USER_DIR, OLLAMA_NUM_CTX } from './config.mjs'; // auto 灯数据目录兜底单源(20261126;config 不 import 本文件,无环)
 import { resolveBase, gpuOptions } from './ollamaGuard.mjs'; // 探活请求的加载参数单源(2026-12-05):与 embed/search/warm 同组;ollamaGuard 不 import 本文件,无环
@@ -309,17 +310,15 @@ export function normalizeMemorixStatus({ status = null, doctor = null, cli = nul
   };
 }
 
-/** 判 Memorix MCP 是否在位(只读,三宿主):ZCode mcp.servers.memorix、Qoder mcpServers.memorix
- *  (国内版 ~/.qoder-cn;2026-12-04 裁定不再看国际版)或 Cursor ~/.cursor/mcp.json 的 mcpServers.memorix,
- *  任一在位即算注册——面板单灯口径,不按宿主细分。 */
+/** 任一宿主的 Memorix MCP 在位即算注册——面板单灯口径。 */
 export function memorixMcpRegistered({ home = os.homedir() } = {}) {
   const per = memorixMcpPerHost({ home });
-  return per.zcode || per.qoder || per.cursor || per.trae;
+  return Object.values(per).some(Boolean);
 }
 
-/** 读四宿主已注册的 memorix MCP 条目(未装/未配/非法 JSON=null)。在位判定与漂移判定共用这一次读取;
+/** 读各宿主已注册的 memorix MCP 条目(未装/未配/非法 JSON=null)。在位判定与漂移判定共用这一次读取;
  *  Qoder 只看国内版 ~/.qoder-cn(2026-12-04 裁定,国际版目录不参与判定)。 */
-function readHostMcpEntries({ home, appData }) {
+function readHostMcpEntries({ home, appData = path.join(home, 'AppData', 'Roaming') }) {
   const read = (file, pick) => {
     try { const cfg = JSON.parse(fs.readFileSync(file, 'utf8')); return pick(cfg) || null; } catch { return null; }
   };
@@ -328,13 +327,22 @@ function readHostMcpEntries({ home, appData }) {
     qoder: read(path.join(home, QODER_USER_DIR, 'settings.json'), (c) => c?.mcpServers?.memorix),
     cursor: read(path.join(home, '.cursor', 'mcp.json'), (c) => c?.mcpServers?.memorix),
     trae: read(path.join(appData, 'Trae CN', 'User', 'mcp.json'), (c) => c?.mcpServers?.memorix),
+    'claude-code': readJsonMcpEntry(HOSTS['claude-code'].mcpPathOf(home)),
+    codex: readCodexMcpEntry(home),
+    pi: readJsonMcpEntry(HOSTS.pi.mcpPathOf(home)),
+    opencode: readOpencodeMcpEntry(home),
   };
 }
 
+/** 空壳、禁用条目不能点亮在位灯;兼容用户自装的远程 MCP。 */
+function mcpPresent(entry) {
+  return entry?.enabled !== false && entry?.disabled !== true
+    && [entry?.command, entry?.url].some((s) => typeof s === 'string' && !!s.trim());
+}
+
 /** per-host MCP 在位判定(阶段C 面板「工具接入状态」用):各宿主独立判,供 per-tool 记忆灯。 */
-export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming') } = {}) {
-  const e = readHostMcpEntries({ home, appData });
-  return { zcode: !!e.zcode, qoder: !!e.qoder, cursor: !!e.cursor, trae: !!e.trae };
+export function memorixMcpPerHost({ home = os.homedir(), appData, entries = readHostMcpEntries({ home, appData }) } = {}) {
+  return Object.fromEntries(HOST_IDS.map((id) => [id, mcpPresent(entries[id])]));
 }
 
 /** per-host MCP 入口漂移(2026-12-05 用户裁定 B 方案):条目在位、但 JS 入口与「修复」将写入的入口不同
@@ -343,22 +351,20 @@ export function memorixMcpPerHost({ home = os.homedir(), appData = path.join(hom
  *  在开发布局优先 staged,与 init(local 优先)不同步,拿它比会出现「点修复也灭不掉」的假黄。
  *  漂移判定单源=init.memorixMcpEntryStale(恒重接口径)。解析不出 CLI / 条目无 .js 入口(用户自装形态)
  *  ⇒ 不判漂移(fail-open)。resolved 可注入供单测;纯读,不写宿主配置(tray 修复仍走 init.mjs CLI)。 */
-export function memorixMcpStalePerHost({ home = os.homedir(), appData = path.join(home, 'AppData', 'Roaming'), moduleDir = here, resolved = null } = {}) {
-  const entries = readHostMcpEntries({ home, appData });
+export function memorixMcpStalePerHost({ home = os.homedir(), appData, entries = readHostMcpEntries({ home, appData }), moduleDir = here, resolved = null } = {}) {
   const cur = resolved || resolveMemorixCliForInit({ moduleDir });
-  const stale = (entry) => !!(entry && cur && memorixMcpEntryStale(entry, cur));
-  return { zcode: stale(entries.zcode), qoder: stale(entries.qoder), cursor: stale(entries.cursor), trae: stale(entries.trae) };
+  const stale = (entry) => !!(mcpPresent(entry) && cur && memorixMcpEntryStale(entry, cur));
+  return Object.fromEntries(HOST_IDS.map((id) => [id, stale(entries[id])]));
 }
 
 /** per-host 动态路由 auto 灯(2026-11-28 用户裁定口径重定):
  *  「auto 档动态模型路由」的基本要求(用户定档):auto 虚拟模型必须能被写进**工具内自定义模型清单**,
  *  由本地代理透传做难度定档与换模型;工具的模型清单取不到(清单在服务端)或没有可透传的本地代理,
  *  就**不做 auto 档虚拟模型的自动配置导入**,该工具的 auto 灯恒灰(不支持)。
- *  ⇒ 支持 auto 路由的工具只有 ZCode 与 Qoder(各自模型清单本地可读+本地可写,可播种 auto 虚拟条目);
- *    Cursor 与 TRAE 恒 absent(灰)。
+ *  支持方从 HostSpec 派生,其余宿主恒 absent(灰)。
  *  支持端的口径(用户裁定):该工具有 auto 虚拟条目 + 快照里有带 Key 的路由供应商 + 代理在跑 = 绿;
  *    有条目与供应商但代理没跑 = 红(代理离线);缺可路由供应商 = 黄(未配置供应商)。
- *  返回 {zcode,qoder,cursor,trae} 各 green/yellow/red/absent。纯读快照+探活,fail-open。 */
+ *  返回各宿主 green/yellow/red/absent。纯读快照+探活,fail-open。 */
 export async function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT, probeProxy = null, home = os.homedir(), healthFn = null } = {}) {
   // 支持 auto 档动态模型路由的宿主:注册表派生(HostSpec.routing.supported,阶段三 2026-12-04;此前为手抄清单)。
   // 准入(2026-11-28 用户裁定):模型清单本地可读可写 ⇒ 可播种 auto 虚拟条目并由本地代理透传做难度定档与换模型。
@@ -381,24 +387,27 @@ export async function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT,
   // 快照里有「带 Key 且启用」的可路由供应商的宿主(仅支持方计入)
   const hostHas = {};
   for (const p of Object.values(snap?.providers || {})) {
-    if (p?.enabled === false || !p?.apiKey) continue;
+    if (p?.enabled === false || typeof p?.apiKey !== 'string' || !p.apiKey.trim()) continue;
+    // 快照生成时会剔除虚拟档及停用的模型,空池不能只凭 Key 亮绿。
+    if (!Array.isArray(p.models) || !p.models.some((m) => typeof m === 'string' && m.trim() && !isAutoModelName(m))) continue;
+    if (typeof p.baseUrl !== 'string' || !p.baseUrl.trim()) continue;
     const h = p?.host;
     if (AUTO_SUPPORTED.includes(h)) hostHas[h] = true;
   }
   // auto 虚拟入口是否在位(用户口径:入口在位才算「接入了 auto」):各宿主 HostSpec.routing.hasAutoEntry 判定
   // (ZCode=provider_config.json 的 providerRules 含 auto 名;Qoder=settings.json 的 providers 含 auto 模型名),
   // 核心能力经 ctx 注入;读不到 ⇒ 视为未注入。次序=注册表序(zcode 先于 qoder),与迁移前一致。
-  const entryCtx = { home, dataDir: dir, defaultHome: os.homedir(), resolveZcodeV2Dir, isAutoModelName };
+  const entryCtx = { home, dataDir: dir, proxyPort, defaultHome: os.homedir(), resolveZcodeV2Dir, isAutoModelName };
   const autoEntry = {};
   for (const h of AUTO_SUPPORTED) autoEntry[h] = HOSTS[h].routing.hasAutoEntry(entryCtx) === true;
   // 代理可达性:注入 probeProxy 供单测;默认走 proxyKeepalive 的身份对账单源(2026-12-08 修)——
   // 原先此处裸读 proxy.pid 只判「pid 活着」且不校验 port,pid 被复用时会把无关进程认成代理而亮假绿灯。
   // 三态:对账相符=绿;/health 回报的接入 pid ≠ 登记 pid(登记失真)=红;端口不通/身份不可辨=红(代理离线)。
   let proxyUp = false;
-  if (typeof probeProxy === 'function') proxyUp = !!probeProxy(proxyPort);
+  if (typeof probeProxy === 'function') proxyUp = (await probeProxy(proxyPort)) === true;
   else {
     const { proxyIdentityUp } = await import('./proxyKeepalive.mjs'); // 懒加载:proxyKeepalive 不反向依赖本文件,无环
-    proxyUp = (await proxyIdentityUp(dataDir, proxyPort, { healthFn })) === true;
+    proxyUp = (await proxyIdentityUp(dir, proxyPort, { healthFn })) === true;
   }
   for (const h of AUTO_SUPPORTED) {
     if (!autoEntry[h]) { out[h] = 'yellow'; continue; }        // 未注入 auto 入口(点「修复」可补)
@@ -600,14 +609,15 @@ export function probeMemorixWorker({ home = os.homedir(), now = Date.now() } = {
 
 export async function collectMemorixStatus({ home = os.homedir(), resourcesPath = null, project = null, timeoutMs = 30_000, dataDir = null } = {}) {
   // project 解析单源(20261127):显式参数 > env > 配置 roots 首个 git 目录 > cwd。
-  const proj = resolveMemorixProject({ project });
+  const proj = resolveMemorixProject({ project, home });
   const cli = resolveMemorixCli({ resourcesPath, home });
-  const mcpRegistered = memorixMcpRegistered({ home });
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
-  const mcpPerHost = memorixMcpPerHost({ home });
+  const entries = readHostMcpEntries({ home });
+  const mcpPerHost = memorixMcpPerHost({ entries });
+  const mcpRegistered = Object.values(mcpPerHost).some(Boolean);
   // 入口漂移(2026-12-05 B 方案):期望入口与「修复」写入侧同解析器 ⇒ 灯黄 ⇔ 点修复会改写条目
-  const stalePerHost = memorixMcpStalePerHost({ home });
-  const autoPerHost = await autoRoutePerHost({ dataDir });
+  const stalePerHost = memorixMcpStalePerHost({ entries });
+  const autoPerHost = await autoRoutePerHost({ dataDir, home });
   // [memory.llm] 蒸馏 LLM 配置回显(2026-11-30 起单源;托盘面板回显用,平铺只读无 key)
   const memoryLlm = memorixMemoryLlmConfig({ home });
   // 蒸馏端点探活(2026-12-05 假绿修复):配置齐才探,30min 缓存;结果只进快照 distillProbe 位。

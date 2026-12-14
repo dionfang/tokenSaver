@@ -55,7 +55,8 @@ export function evaluateNudge({ hookEventName, toolName, toolInput, toolResponse
   if (!config.enabled) return { history: h };
   if (toolName !== 'Read' && toolName !== 'Bash' && toolName !== 'Shell') return { history: h };
   const ti = toolInput || {};
-  const resp = toolResponse || {};
+  // Pi/OpenCode 桥的读文件和命令结果可以直接是文本。
+  const resp = typeof toolResponse === 'string' ? { stdout: toolResponse } : (toolResponse || {});
 
   if (hookEventName === 'PostToolUseFailure' || hookEventName === 'postToolUseFailure') {
     if (Number.isFinite(h.lastFailureNudgeAt) && now - h.lastFailureNudgeAt < FAILURE_WINDOW_MS) return { history: h };
@@ -67,7 +68,7 @@ export function evaluateNudge({ hookEventName, toolName, toolInput, toolResponse
   }
 
   if (toolName === 'Read') {
-    const rawPath = ti.file_path || ti.path || ti.target_file;
+    const rawPath = ti.file_path || ti.filePath || ti.path || ti.target_file;
     if (!rawPath || typeof rawPath !== 'string') return { history: h };
     const ranged = ti.offset != null || ti.limit != null;
     const bytes = Number(resp.stdoutBytes) || Number(resp.contentBytes)
@@ -141,7 +142,7 @@ function respond(obj) {
  * 兼容两种载荷:ZCode(toolResponse.stdoutBytes/stdout)与 Cursor(tool_output 为字符串或 {output})。
  * opts: stateDir 覆盖状态目录(测试密闭);account=false 跳过记账(测试)。
  */
-export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, 'read-guard'), account = true, statusRefresh = true, host = 'zcode' } = {}) {
+export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, 'read-guard'), account = true, statusRefresh = true, host } = {}) {
   let payload = {};
   try {
     payload = JSON.parse(String(stdinText != null ? stdinText : await new Promise((resolve) => {
@@ -156,7 +157,7 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
   try {
     const config = nudgeConfig();
     // 会话标识各宿主不同:ZCode=sessionId/session_id;Cursor=conversation_id;取不到才用 unknown
-    const sessionId = payload.sessionId || payload.session_id || payload.conversation_id || payload.conversationId || 'unknown';
+    const sessionId = payload.sessionId || payload.session_id || payload.sessionID || payload.conversation_id || payload.conversationId || payload.thread_id || 'unknown';
     const stateFile = path.join(stateDir, `${String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}.reads.json`);
     const history = readJson(stateFile) || {};
     const now = Date.now();
@@ -167,11 +168,18 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
       toolResponse = typeof to === 'string' ? { stdout: to }
         : (typeof to.output === 'string' ? { stdout: to.output, stdoutBytes: Number(to.outputBytes) || undefined } : to);
     }
-    const toolName = payload.llm_tool_name || payload.llmToolName || payload.toolName || payload.tool_name;
+    let toolName = payload.llm_tool_name || payload.llmToolName || payload.toolName || payload.tool_name;
+    if (host === 'codex' && toolName === 'exec_command') toolName = 'Bash';
+    if (host === 'opencode' || host === 'pi') {
+      if (toolName === 'bash' || toolName === 'shell') toolName = 'Bash';
+      if (toolName === 'read') toolName = 'Read';
+    }
+    const toolInput = payload.toolInput || payload.tool_input;
+    const hookEv = payload.hookEventName || payload.hook_event_name;
     const r = evaluateNudge({
-      hookEventName: payload.hookEventName || payload.hook_event_name,
+      hookEventName: hookEv,
       toolName,
-      toolInput: payload.toolInput || payload.tool_input,
+      toolInput,
       toolResponse,
       history,
       now,
@@ -193,17 +201,16 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
     // 检索事件归属:Bash 里跑的 search.mjs 先落了无主 Search 事件;主会话的 PostToolUse 按命令原文认领,
     // 之后 modelStatus 才能对该事件做会话累计修正。子代理无钩子,检索事件保持无主(只记入口一次)。
     try {
-      const cmd = (payload.toolInput || payload.tool_input)?.command;
-      if ((toolName === 'Bash' || toolName === 'Shell') && typeof cmd === 'string' && cmd.includes('search.mjs')) {
+      const cmd = toolInput?.command ?? toolInput?.cmd;
+      if (account && sessionId !== 'unknown' && !/failure$/i.test(hookEv) && (toolName === 'Bash' || toolName === 'Shell') && typeof cmd === 'string' && cmd.includes('search.mjs')) {
         const ref = findSearchEventRef(readReadEvents(), cmd, Date.now());
-        if (ref != null) appendReadEvent({ at: Date.now(), session: sessionId, kind: 'SearchClaim', refAt: ref });
+        if (ref != null) appendReadEvent({ at: Date.now(), session: sessionId, host: host === 'trae' ? undefined : host, kind: 'SearchClaim', refAt: ref });
       }
     } catch { /* 认领失败不影响注入 */ }
     // 轮内状态句刷新(2026-11-04 用户拍板):新轮第一发请求完成后,真实模型已可查——
     // 注入最新一条状态句,模型回复末尾照抄的就是本轮模型(修"模型名滞后一轮");渲染过程顺带结算放大节约。
     // Cursor 成功事件不带 hook_event_name,按成功处理;失败事件不刷新。
     let context = r.context || '';
-    const hookEv = payload.hookEventName || payload.hook_event_name;
     if (statusRefresh && (!hookEv || hookEv === 'PostToolUse') && sessionId && sessionId !== 'unknown') {
       try {
         const { freshStatusLine } = await import('./turnStatus.mjs');
@@ -211,9 +218,8 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
         if (fresh) context = context ? `${context}\n${fresh}` : fresh;
       } catch { /* 刷新失败不影响导航注入 */ }
     }
-    const hookEventName = payload.hookEventName || payload.hook_event_name || 'PostToolUse';
-    // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一):trae 包 hookSpecificOutput、其余裸 additionalContext
-    const result = !context ? {} : wrapCoreInjection(host, hookEventName, context);
+    // 旧转发器未传 host 时只回退注入形状,不能把默认值写入账本。
+    const result = !context ? {} : wrapCoreInjection(host || 'zcode', hookEv || 'PostToolUse', context);
     respond(result);
     return result;
   } catch { respond({}); return {}; }
@@ -221,7 +227,7 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
 
 async function main() {
   const hostIdx = process.argv.indexOf('--host');
-  const host = hostIdx >= 0 ? process.argv[hostIdx + 1] : (process.env.CODE_INDEX_HOST || 'zcode');
+  const host = hostIdx >= 0 ? process.argv[hostIdx + 1] : process.env.CODE_INDEX_HOST;
   await runReadNudge({ host });
   process.exit(0);
 }

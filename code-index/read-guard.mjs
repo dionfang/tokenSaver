@@ -56,10 +56,12 @@ export function formatDecision(dialect, permission, reason) {
 }
 
 /** 判定宿主。环境变量优先,事件名只能区分 Cursor 与 Claude 系。 */
+const REWRITE_HOSTS = new Set(['zcode', 'qoder', 'cursor', 'trae', 'claude-code', 'codex', 'opencode', 'pi']);
+
 export function detectAgentType(input, env = process.env) {
   const hostIdx = process.argv.indexOf('--host');
   const explicitHost = String((hostIdx >= 0 ? process.argv[hostIdx + 1] : env.CODE_INDEX_HOST) || '').toLowerCase();
-  if (explicitHost === 'trae') return 'trae';
+  if (REWRITE_HOSTS.has(explicitHost)) return explicitHost;
   if (env.ZCODE_PROJECT_DIR || env.ZCODE_SESSION_ID || env.ZCODE_PLUGIN_ROOT) return 'zcode';
   if (env.QODER_PROJECT_DIR || env.QODER_CONFIG_DIR || env.QODER_SESSION_ID || env.QODER_CWD) return 'qoder';
   if (env.CURSOR_AGENT || env.CURSOR_CONVERSATION_ID) return 'cursor';
@@ -69,8 +71,7 @@ export function detectAgentType(input, env = process.env) {
 
 /** 改写入参:ZCode/Qoder 的 updatedInput,Cursor preToolUse 的 updated_input。无宿主标记则不改。 */
 export function supportsRewrite(input, env = process.env) {
-  const t = detectAgentType(input, env);
-  return t === 'zcode' || t === 'qoder' || t === 'cursor' || t === 'trae';
+  return REWRITE_HOSTS.has(detectAgentType(input, env));
 }
 
 export function evaluateReadGuard({
@@ -164,7 +165,8 @@ function expandTarget(t, cwd) {
     // 20261120-S3-F2(夜审):Windows 8.3 短名(XXXX~N)绕过——只对**命令里字面带短名段**的目标做
     // realpathSync.native 归一(rm -rf AGENT_~1 曾全 allow);cwd 前缀自带的短名(如 ADMINI~1)不动,
     // 避免归一后与 cwd 两侧异形、相对比较全失效。归一出的真实路径照走 PROTECTED_DATA/protectedUnder。
-    if (/[~][0-9]/.test(s) && fs.existsSync(abs)) {
+    // 联接/符号链接别名与 8.3 短名一样,字面路径对不上保护目录。存在则归一;失败维持字面判断。
+    if (fs.existsSync(abs)) {
       try { abs = fs.realpathSync.native(abs); } catch { /* 归一失败走字面 */ }
     }
     return abs;
@@ -187,7 +189,7 @@ export function evaluateCleanGuard({ command, cwd = process.cwd(), hasProtected 
   if (!cmd.trim()) return { permission: 'allow' };
   // 20261120-S3-F2(夜审):cwd 自身含 8.3 短名段(如 ADMINI~1 前缀)先归一长形——expandTarget 对字面
   // 短名目标做 realpath 归一会得到整条长形路径,两侧异形则 covers/path.relative 全失效误放行。
-  try { if (/[~][0-9]/.test(cwd) && fs.existsSync(cwd)) cwd = fs.realpathSync.native(cwd); } catch { /* 归一失败走原样 */ }
+  try { if (cwd && fs.existsSync(cwd)) cwd = fs.realpathSync.native(cwd); } catch { /* 归一失败走原样 */ }
   // 20261120-S3-F1(夜审):分割正则补单管道 |——旧分割只切 &&/||/;/换行,管道右侧的 rm/git clean 整段逃判
   // (echo x | rm -rf test/ab 与 cat f | xargs rm -rf agent_reports/ab-logs 曾 allow)。
   // alternation 左优先:模式串里 \|\| 在裸 \| 之前,双管道整体先匹配,不会被拆成两个单管道。
@@ -432,11 +434,14 @@ export function rewriteBody(updatedInput, context) {
 }
 
 /** 按方言选改写体。Cursor 用 updated_input;agent_message 把选段说明送回模型。 */
-export function rewriteFor(dialect, updatedInput, context) {
+export function rewriteFor(dialect, updatedInput, context, host) {
   if (dialect === 'cursor') {
     return { permission: 'allow', updated_input: updatedInput, agent_message: context };
   }
-  return rewriteBody(updatedInput, context);
+  const body = rewriteBody(updatedInput, context);
+  // Codex 要求 updatedInput 与 permissionDecision:allow 同返;ZCode/Qoder 故意不带,以免短路权限链。
+  if (host === 'codex') body.hookSpecificOutput.permissionDecision = 'allow';
+  return body;
 }
 
 export function rewriteGuidance({ file, lines, size, range, searchCmd }) {
@@ -539,6 +544,7 @@ function grepGuard(input, dialect) {
       { ...ti, head_limit: GREP_HEAD_LIMIT },
       `[code-index] 已给本次 Grep 补 head_limit=${GREP_HEAD_LIMIT} 封顶输出(原调用未带)。` +
       `要更多命中请分目录或加 glob 缩小,确需更多时显式带 head_limit 重发。`,
+      detectAgentType(input),
     );
     respond(body);
     return body;
@@ -629,7 +635,13 @@ export async function runReadGuard({ stdinText } = {}) {
   }
   const dialect = detectDialect(input || {});
   const ev = String(input?.hook_event_name || input?.hookEventName || '');
-  const tool = input?.llm_tool_name || input?.llmToolName || input?.tool_name || input?.toolName;
+  const host = detectAgentType(input || {});
+  let tool = input?.llm_tool_name || input?.llmToolName || input?.tool_name || input?.toolName;
+  // Codex 的统一执行工具名是 exec_command,钩子匹配名仍是 Bash。Pi/OpenCode 用小写工具名。
+  if (host === 'codex' && tool === 'exec_command') tool = 'Bash';
+  if ((host === 'opencode' || host === 'pi') && (tool === 'bash' || tool === 'shell')) tool = 'Bash';
+  if ((host === 'opencode' || host === 'pi') && tool === 'read') tool = 'Read';
+  if ((host === 'opencode' || host === 'pi') && tool === 'grep') tool = 'Grep';
   // TRAE 终端的 tool_name=RunCommand,语义工具名在 llm_tool_name;Bash/Shell 与 Cursor beforeShellExecution 走整读拦截。
   // Grep 四端补 head_limit。
   if (tool === 'Bash' || tool === 'Shell' || ev === 'beforeShellExecution') {
@@ -709,6 +721,7 @@ export async function runReadGuard({ stdinText } = {}) {
             dialect,
             { ...ti, offset: s, limit },
             rewriteGuidance({ file, lines, size: st.size, range, searchCmd: searchCmd() }),
+            host,
           );
           const claim = await takePrefetchClaimSafe(convId, file, now);
           const compressed = claim ? (Number(claim.injectedTokens) || 0) : Math.ceil(rangeBytes / 4);

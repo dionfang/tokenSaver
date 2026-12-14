@@ -3,6 +3,27 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.2.2(2026-12-14)
+
+### 修复
+
+**夜审 2026-12-13 修复批次**
+- 模型健康表跨进程覆盖:两路进程同时读写 `model-health.json` 时,一方刚写下的模型冷却键会被另一方整表覆盖,导致代理再去打刚失败的模型;现改为带锁读改写+按键合并。
+- 读取守卫遇到 junction/symlink 路径时先取真实路径再判定,避免绕过多读防护。
+- Qoder 钩子包装在异常路径上固定 `exit(0)` 放行,不因钩子自身故障阻断用户会话。
+- 嵌入行写入前校验(超长/非有限值直接拦截),防坏行污染向量库。
+- `search.mjs --json` 输出带实际 `backend` 与 `model` 字段,便于核对降级路径。
+- 疑问句判定词倍率低于 1 时,疑问分至少按 1 计,不再被倍率压没。
+- 路由日志 `fullAt` 水位在未来的场景改为走全量并重写水位(此前会一直跳过)。
+- 维护就绪重扫/哨兵心跳/reconcile 写盘等后台路径的健壮性修复(临时文件+rename 原子写、心跳只改时间字段)。
+
+### 新增
+
+**Claude Code、Codex、Pi、OpenCode 接入**
+- 省耗记账与 Memorix：四端都接。Claude Code、Codex 走命令钩子；Pi、OpenCode 走进程内桥。
+- 动态模型路由：Pi（`models.json`，前缀 `/apps/pi`）与 OpenCode（`opencode.json` 的 providers，前缀 `/apps/opencode`）可播种虚拟模型 `auto`。Claude Code、Codex 不满足「本地可读写的多供应商清单」，auto 灯恒灰。
+- 状态面板「工具接入状态」增加这四行。主力模型配置增加「Pi 主力模型」「OpenCode 主力模型」两个 tab，窗口改为 760×620。
+
 ## v1.2.0(2026-12-13)
 
 ### 修复

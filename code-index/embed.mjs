@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ensureOllama, gpuOptions, resolveGpuMode, ensureModelPlacement, releaseReplacedOllamaModels } from './ollamaGuard.mjs';
 import { loadConfig, DATA_DIR, HF_CACHE_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX, decisionLocalWanted } from './config.mjs';
-import { vectorPaths, readVectorMeta, writeVectorMeta, wantEmbedModel } from './vectorStore.mjs';
+import { vectorPaths, readVectorMeta, writeVectorMeta, wantEmbedModel, assertEmbedRow } from './vectorStore.mjs';
 import { ensureLocalResident, residentEmbed } from './localResident.mjs';
 import { takeJsonLock, releaseJsonLock, pidAlive } from './proc.mjs';
 import { onnxWeightsJson } from './onnxWeights.mjs';
@@ -483,7 +483,11 @@ if (misses.length) {
       const tb = Date.now();
       const rowsPart = await emb.embed(idxs.map(i => chunks[i].t));
       if (rowsPart.length !== idxs.length) { console.error(`[err] 嵌入返回 ${rowsPart.length} 行,期望 ${idxs.length}`); clearProgress(); process.exit(1); }
-      rowsPart.forEach((row, k) => { vec.set(row, idxs[k] * emb.dim); doneRows.push(row); });
+      rowsPart.forEach((row, k) => {
+        assertEmbedRow(row, emb.dim);
+        vec.set(row, idxs[k] * emb.dim);
+        doneRows.push(row);
+      });
       doneIdx.push(...idxs);
       doneCost += cost;
       const left = misses.length - doneRows.length;

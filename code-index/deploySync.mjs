@@ -15,7 +15,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findGitRoot, DATA_DIR, PACKED_INSTALL } from './config.mjs';
 import { disciplineBlock, DIET_MARK, dietBlock, GUIDANCE_MARK, guidanceBlock, USER_FORWARDER_FILES, traeHookPlan, rewriteTraeUserHooks, ensureTraeMemorixMcp, resolveMemorixCliForInit, memorixMcpServerEntry, isCodeIndexHookRef } from './init.mjs';
-import { CURSOR_FORWARDERS, QODER_FORWARDERS } from './uninit.mjs';
+import { CURSOR_FORWARDERS, QODER_FORWARDERS, BRIDGE_FORWARDERS } from './uninit.mjs';
+import { HOSTS } from './hosts/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -99,7 +100,13 @@ export function checkForwarderSync({ initSource = '' } = {}) {
   for (const f of parseInitForwarders(initSource)) {
     if (!allCurrent.has(f)) issues.push(`hooks:init 安装的转发器 ${f} 未登记进 USER_FORWARDER_FILES(卸载会漏,请先登记再装)`);
   }
-  const uninitLists = { cursor: CURSOR_FORWARDERS, qoder: QODER_FORWARDERS };
+  for (const spec of Object.values(HOSTS).filter(s => s.bridgeKind)) {
+    const file = path.basename(spec.configPathOf(os.homedir()));
+    if (!USER_FORWARDER_FILES[spec.id]?.current.includes(file) || !BRIDGE_FORWARDERS[spec.id]?.includes(file)) {
+      issues.push(`hooks:${spec.id} 的桥 ${file} 未同步登记安装/卸载清单`);
+    }
+  }
+  const uninitLists = { cursor: CURSOR_FORWARDERS, qoder: QODER_FORWARDERS, ...BRIDGE_FORWARDERS };
   for (const [host, list] of Object.entries(uninitLists)) {
     const reg = [...(USER_FORWARDER_FILES[host]?.current || []), ...(USER_FORWARDER_FILES[host]?.legacy || [])];
     for (const f of reg) if (!list.includes(f)) issues.push(`hooks:${host} 的 uninit 清理清单缺 ${f}(卸载会残留)`);

@@ -17,7 +17,7 @@
  *   遵循 agent-memorix-integration.md 的 fail-open 铁律:未知宿主不阻断、按最可能兼容的形状透传。
  * 后续阶段二把 HOST_INJECTION_SHAPES 迁入各宿主 HostSpec 文件,本函数成为唯一消费点。
  */
-const CLAUDE_WRAP_HOSTS = Object.freeze(new Set(['trae'])); // 本体族:包 hookSpecificOutput 的宿主
+const CLAUDE_WRAP_HOSTS = Object.freeze(new Set(['trae', 'claude-code', 'codex'])); // 本体族:包 hookSpecificOutput 的宿主
 
 /** 本体族形状(prompt-guard/read-nudge/session-start 用):trae 包、其余裸。
  *  与原实现字节等价:host==='trae' ? { hookSpecificOutput:{ hookEventName: event, additionalContext } } : { additionalContext }。 */
@@ -40,7 +40,7 @@ export function wrapMemorixInjection(host, event, context) {
  *  additionalContext 为 string 时才包 hookSpecificOutput(保留其余字段不动,如 continue),
  *  非字符串时原对象原样返回(不喂给宿主一个空壳)。与原实现字节等价。 */
 export function sessionStartOutputOf(out, host) {
-  if (String(host || '').toLowerCase() !== 'trae' || typeof out?.additionalContext !== 'string') return out;
+  if (!CLAUDE_WRAP_HOSTS.has(String(host || '').toLowerCase()) || typeof out?.additionalContext !== 'string') return out;
   const { additionalContext, ...rest } = out;
   return { ...rest, hookSpecificOutput: { ...(out.hookSpecificOutput || {}), hookEventName: 'SessionStart', additionalContext } };
 }

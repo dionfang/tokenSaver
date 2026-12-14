@@ -359,9 +359,23 @@ function getSqlite() {
   return nodeSqlite;
 }
 
+// 只取钩子显式传来的宿主。旧转发器不传 --host,不能把默认 zcode 当作归属证据。
+function hookHost() {
+  const i = process.argv.indexOf('--host', 2);
+  return String((i < 0 ? process.env.CODE_INDEX_HOST : process.argv[i + 1]) || '').trim().toLowerCase();
+}
+
+// 只有这三类宿主提供逐轮用量源;未知来源的历史记录仍走原有会话键推断。
+const hasUsageSource = (host) => !host || host === 'zcode' || host === 'cursor' || host === 'qoder';
+
 /** 事件留痕:一行一 JSON(拦截 deny、Search、SearchClaim;void 仅历史遗留,read-guard 已不再产生)。失败静默,不影响主流程。 */
 export function appendReadEvent(entry) {
   try {
+    // 检索认领由转发器指定归属;其余事件补取钩子入口的显式参数。
+    if (!entry.host && entry.kind !== 'SearchClaim') {
+      const host = hookHost();
+      if (host) entry = { ...entry, host };
+    }
     fs.mkdirSync(path.dirname(READ_EVENTS_PATH), { recursive: true });
     fs.appendFileSync(READ_EVENTS_PATH, JSON.stringify(entry) + '\n');
   } catch { /* 留痕失败不影响主流程 */ }
@@ -434,12 +448,16 @@ export function attributeSearchEvents(events) {
   for (const ev of events) {
     if (ev.kind === 'SearchClaim' && ev.session && Number.isFinite(Number(ev.refAt))) {
       const ref = Number(ev.refAt);
-      if (!claimed.has(ref)) claimed.set(ref, ev.session);
+      if (!claimed.has(ref)) claimed.set(ref, ev);
     }
   }
   return events
     .filter((ev) => ev.kind !== 'SearchClaim')
-    .map((ev) => (ev.kind === 'Search' && !ev.session && claimed.has(Number(ev.at)) ? { ...ev, session: claimed.get(Number(ev.at)) } : ev));
+    .map((ev) => {
+      const claim = claimed.get(Number(ev.at));
+      if (ev.kind !== 'Search' || ev.session || !claim) return ev;
+      return { ...ev, session: claim.session, ...(claim.host ? { host: claim.host } : {}) };
+    });
 }
 
 /** Bash 命令认领检索事件:命令含查询原文、120s 窗口内、未被认领,返回其 at;否则 null。 */
@@ -670,7 +688,7 @@ function readTailLines(file, maxLines = 256, maxBytes = 512 * 1024) {
   } catch { return []; }
 }
 
-/** 代理账本就近配对:与锚点时间差最小的 zcode 行(±windowMs 内;qoder 行不配对)。
+/** 代理账本就近配对:只允许 zcode 或旧版无 host 的行,避免混入其他宿主的路由。
  *  优先取 target(决策改写目标=快照配置名,2026-11-04 加记),旧账本行无该字段退回 served(网关回报的规范名)。 */
 function nearestProxyServed(at, windowMs, usageFile) {
   let best = null;
@@ -678,7 +696,7 @@ function nearestProxyServed(at, windowMs, usageFile) {
   for (const line of readTailLines(usageFile)) {
     let j;
     try { j = JSON.parse(line); } catch { continue; }
-    if (!j || j.host === 'qoder') continue;
+    if (!j || (j.host != null && j.host !== 'zcode')) continue;
     const ts = Number(j.ts);
     if (!Number.isFinite(ts)) continue;
     const diff = Math.abs(ts - at);
@@ -753,11 +771,12 @@ export function qoderTranscriptModel(sessionId, opts = {}) {
  * Qoder 转录为虚拟档(…/auto,auto 档位制)时,用 proxy-usage 最近一条 qoder 行的真实模型替换显示(2026-11-05)。
  * 查无任何记录 → null(状态句省略【】段,不虚构)。
  */
-export function currentRemoteModel(sessionId, { dbPath = ZCODE_DB_PATH, agentUsagePath = AGENT_USAGE_PATH, proxyUsageFile = path.join(DATA_DIR, 'usage', 'proxy-usage.jsonl'), windowMs = 300000, home = os.homedir() } = {}) {
-  if (!sessionId) return null;
+export function currentRemoteModel(sessionId, { dbPath = ZCODE_DB_PATH, agentUsagePath = AGENT_USAGE_PATH, proxyUsageFile = path.join(DATA_DIR, 'usage', 'proxy-usage.jsonl'), windowMs = 300000, home = os.homedir(), host = hookHost() } = {}) {
+  // TRAE 历史记账可按 conversationId 读模型，但不能按 UUID 套用 Cursor 的累计算法。
+  if (!sessionId || (!hasUsageSource(host) && host !== 'trae')) return null;
   const DatabaseSync = getSqlite();
   let anchor = null; // {at, modelId}
-  if (DatabaseSync && fs.existsSync(dbPath)) {
+  if ((!host || host === 'zcode') && DatabaseSync && fs.existsSync(dbPath)) {
     try {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -786,7 +805,8 @@ export function currentRemoteModel(sessionId, { dbPath = ZCODE_DB_PATH, agentUsa
     const served = nearestProxyServed(Number(anchor.at) || 0, windowMs, proxyUsageFile);
     if (served) return served;
   }
-  const entry = qoderTranscriptEntry(sessionId, { home });
+  if (host === 'zcode') return null;
+  const entry = !host || host === 'qoder' ? qoderTranscriptEntry(sessionId, { home }) : null;
   if (entry && entry.model) {
     // Qoder 虚拟档(auto 档位制,2026-11-07 起条目名可为 …/auto×0.026 带倍率形态):取最后一段
     // isAutoModelName 判定,虚拟档即用代理账本就近真实服务模型替换显示;查不到保持原样。
@@ -805,12 +825,12 @@ export function currentRemoteModel(sessionId, { dbPath = ZCODE_DB_PATH, agentUsa
   for (const line of readTailLines(agentUsagePath).reverse()) {
     let j;
     try { j = JSON.parse(line); } catch { continue; }
-    if (j && j.conversationId === sessionId && j.model) {
+    if (j && j.conversationId === sessionId && j.model && (!host || !j.tool || j.tool === host)) {
       const m = String(j.model);
       // agent-usage 记的也可能是虚拟档名(auto×0.026)——归一:虚拟档走代理账本就近替换,
       // 锚点=该行自身 ts(2026-11-20 同回归:锚 Date.now() 在长间隔后 fail-open 裸名)。
       if (isAutoModelName(m)) {
-        const served = latestQoderProxyServed(Number(j.ts) || Date.now(), windowMs, proxyUsageFile);
+        const served = (j.tool || host || 'qoder') === 'qoder' && latestQoderProxyServed(Number(j.ts) || Date.now(), windowMs, proxyUsageFile);
         if (served) return served;
         return autoDisplaySafe(m);
       }
@@ -830,8 +850,8 @@ function autoDisplaySafe(m) {
  * 轮内第一个请求一完成就有行可查,所以"最新完成的主请求"在回合中段即属于当前轮。
  * 非 ZCode 宿主(无 db.sqlite)或库不可用 → null,调用方按时间+模型节流兜底。
  */
-export function latestCompletedTurn(sessionId, { dbPath = ZCODE_DB_PATH } = {}) {
-  if (!sessionId) return null;
+export function latestCompletedTurn(sessionId, { dbPath = ZCODE_DB_PATH, host = hookHost() } = {}) {
+  if (!sessionId || (host && host !== 'zcode')) return null;
   const DatabaseSync = getSqlite();
   if (!DatabaseSync || !fs.existsSync(dbPath)) return null;
   let db = null;
@@ -989,7 +1009,7 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
   // 每个会话只拉一次数据(按该会话所有事件的最小边界)
   const bounds = new Map();
   for (const ev of events) {
-    if (!ev.session || ev.void || ev.kind === 'SearchClaim') continue;
+    if (!ev.session || ev.void || ev.kind === 'SearchClaim' || !hasUsageSource(ev.host)) continue;
     if (seen.has(eventKey(ev))) continue;
     if (voided.has(`${ev.session}|${ev.file}|${ev.at}`)) continue;
     const wm = watermarks[eventKey(ev)] || null;
@@ -1057,10 +1077,11 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
     }
     const sinceMs = wm && Number.isFinite(wm.lastAt) ? wm.lastAt : Number(ev.at);
     const sinceKey = wm ? String(wm.lastKey || '') : '';
-    const rows = rowsBySession.get(ev.session);
-    const res = countIterationsFor(ev.session, rows, sinceMs, sinceKey, agentUsagePath, compactionOf(ev.session));
+    const rows = hasUsageSource(ev.host) ? rowsBySession.get(ev.session) : null;
+    const res = rows && countIterationsFor(ev.session, rows, sinceMs, sinceKey, agentUsagePath, compactionOf(ev.session));
+    const identity = { session: ev.session, at: Number(ev.at), ...(ev.host ? { host: ev.host } : {}) };
     if (!res) {
-      detail.push({ key, kind: ev.kind, file: ev.file, tokens, newIterations: 0, delta: 0, accumulated: wm?.accumulated || 0, rolloutMissing: true, source: null });
+      detail.push({ key, ...identity, kind: ev.kind, file: ev.file, tokens, newIterations: 0, delta: 0, accumulated: wm?.accumulated || 0, rolloutMissing: true, source: null });
       continue;
     }
     const delta = tokens * res.count;
@@ -1075,8 +1096,7 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
       accumulated: (wm?.accumulated || 0) + delta,
       lastAt: res.lastAt,
       lastKey: res.lastKey,
-      session: ev.session,
-      at: Number(ev.at),
+      ...identity,
       source: isUuidSession(ev.session) ? 'agent-usage' : 'db',
     });
   }
@@ -1156,21 +1176,24 @@ export function applySessionAccumulation() {
     }
     if (d.rolloutMissing) {
       // 数据源不可用:不放大,但入口一次仍要留痕(会话总计要含这一笔)。
-      // rolloutMissing 仅在数据源整体不可用(agent-usage 不可读 / db 不可用)时出现:只计入口一次、不放大。
-      // Cursor 会话已有 agent-usage 行(afterAgentResponse 每轮一行,2026-11-30 实测 cursor 放大约 28.8M),
-      // 正常走 countIterationsFor 放大,不再恒落本分支。原 PU-004 口径注释(2026-11-18,当时 Cursor 无 usage 行)已作废。
-      if (!watermarks[d.key]) {
-        watermarks[d.key] = { at: d.at, session: d.session, kind: d.kind, file: d.file, tokens: d.tokens, counted: 0, lastAt: d.at || 0, lastKey: '', accumulated: 0, voided: false };
+      // 无逐轮用量源或源不可读时不放大。旧水位缺失 session/host 时只补归属,不重复累计。
+      const prev = watermarks[d.key];
+      if (!prev?.session || (d.host && !prev.host)) {
+        watermarks[d.key] = {
+          kind: d.kind, file: d.file, tokens: d.tokens, counted: 0, lastAt: d.at || 0, lastKey: '', accumulated: 0, voided: false,
+          ...prev, at: d.at, session: d.session, ...(d.host ? { host: d.host } : {}),
+        };
         changed = true;
       }
       continue;
     }
     const prev = watermarks[d.key] || {};
-    if (!d.newIterations && prev.counted != null) continue; // 已有水位且无新增 → 不动
+    if (!d.newIterations && prev.counted != null && prev.session && (!d.host || prev.host)) continue;
     watermarks[d.key] = {
       ...prev,
       at: d.at,
       session: d.session,
+      ...(d.host ? { host: d.host } : {}),
       kind: d.kind,
       file: d.file,
       tokens: d.tokens,

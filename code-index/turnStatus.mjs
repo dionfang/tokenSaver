@@ -76,7 +76,7 @@ export async function freshStatusLine({ stateDir = path.join(DATA_DIR, 'read-gua
 export function settleTurn({ dataDir = DATA_DIR, sid, host = 'unknown', at = Date.now(), deps = defaultStatusDeps() } = {}) {
   try {
     const settled = deps.applySettlement();
-    const model = sid ? deps.currentModel(sid) : null;
+    const model = sid ? deps.currentModel(sid, host === 'unknown' ? undefined : host) : null;
     const rec = {
       ts: at,
       host,
@@ -103,7 +103,7 @@ export function totalSavingsOf(dataDir = DATA_DIR) {
 
 /**
  * 通用回合末结算入口(HostSpec 阶段一,2026-12-04):stdin 为宿主 stop 载荷,按宿主取公共会话 id
- * 字段(conversation_id/conversationId/session_id/sessionId),回合结算并以 host 归属落 turns.jsonl。
+ * 字段(含 OpenCode sessionID、Codex thread_id),回合结算并以 host 归属落 turns.jsonl。
  * 取代此前按宿主各写专用函数的形态(runCursorTurnClose 2026-11-30 引入,新宿主接入曾需要再加一个
  * runXxxTurnClose——HostSpec 化后本函数成为唯一入口,宿主差异=参数 host + 载荷字段归一)。
  * 不返回 followup_message(不续写对话)。缺会话 id → null。
@@ -112,7 +112,7 @@ export function runHostTurnClose({ stdinText = '', dataDir = DATA_DIR, host = 'c
   let payload = {};
   try { payload = JSON.parse(String(stdinText || '{}')); } catch { payload = {}; }
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) payload = {};
-  const sid = String(payload.conversation_id || payload.conversationId || payload.session_id || payload.sessionId || '').trim();
+  const sid = String(payload.conversation_id || payload.conversationId || payload.session_id || payload.sessionId || payload.sessionID || payload.thread_id || '').trim();
   if (!sid) return null;
   return settleTurn({ dataDir, sid, host, deps });
 }
@@ -137,7 +137,7 @@ function defaultStatusDeps() {
       fs.appendFileSync(f, JSON.stringify(v) + '\n');
     },
     latestTurn: (sid) => latestCompletedTurn(sid),
-    currentModel: (sid) => currentRemoteModel(sid),
+    currentModel: (sid, host) => currentRemoteModel(sid, { host }),
     relayFor: async (sid, phase = null) => {
       const { assessModelStatusCached } = await import('./modelStatus.mjs');
       return (await assessModelStatusCached(sid, { phase }))?.relay || null;

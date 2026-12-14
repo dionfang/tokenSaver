@@ -230,7 +230,8 @@ export async function buildCandidates({ logFile = DEFAULT_LOG, dbPath = DEFAULT_
   // 水位判定:有水位且未到期且非强制全量 → 增量。水位缺省(首装/刚清空)→ 全量一次(自愈)。
   const sinceTs = Number(wm.maxTs) || 0;
   const age = Date.now() - (Number(wm.fullAt) || 0);
-  const fullDue = !sinceTs || age >= FULL_VERIFY_INTERVAL_MS;
+  // fullAt 落在未来时 age 为负,旧判断会一直走增量,全量重验被关掉。负龄视为到期,全量轮会重写 fullAt。
+  const fullDue = !sinceTs || age < 0 || age >= FULL_VERIFY_INTERVAL_MS;
   const doFull = wantFull || fullDue;
   const candidates = doFull ? allCandidates : allCandidates.filter((c) => (Number(c.ts) || 0) > sinceTs);
   const { rows, missed, error } = await alignAndLabel(candidates, { dbPath });

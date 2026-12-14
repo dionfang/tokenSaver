@@ -26,6 +26,10 @@ import { pidAlive, spawnLogged, LOCK_TTL_MS } from './proc.mjs';
 import { embedIntent } from './rangePick.mjs';
 import { appendPrefetchClaim } from './modelStatus.mjs';
 import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
+import piHostSpec from './hosts/pi.mjs';
+import opencodeHostSpec from './hosts/opencode.mjs';
+
+const EXTRA_ROUTING = { pi: piHostSpec, opencode: opencodeHostSpec };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const self = fileURLToPath(import.meta.url);
@@ -49,6 +53,11 @@ export function routingHostsOf(cfg, { home = os.homedir(), exists = fs.existsSyn
   const detected = [];
   if (exists(path.join(home, '.zcode', 'cli', 'config.json'))) detected.push('zcode');
   if (exists(path.join(home, QODER_USER_DIR, 'settings.json'))) detected.push('qoder'); // 2026-12-04 裁定:只认国内版
+  // Pi / OpenCode 的清单文件在位才算路由宿主。路径判断放在各 HostSpec.routing.configExists,这里只消费。
+  for (const id of ['pi', 'opencode']) {
+    const fn = EXTRA_ROUTING[id]?.routing?.configExists;
+    if (typeof fn === 'function' && fn({ home, exists })) detected.push(id);
+  }
   return detected;
 }
 
