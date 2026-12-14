@@ -25,7 +25,7 @@ import { vectorStoreNeedsEmbed, wantEmbedModel } from './vectorStore.mjs';
 import { pidAlive, spawnLogged, LOCK_TTL_MS } from './proc.mjs';
 import { embedIntent } from './rangePick.mjs';
 import { appendPrefetchClaim } from './modelStatus.mjs';
-import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
+import { wrapCoreInjection, withStatusDirective } from './hosts/injectionShapes.mjs';
 import piHostSpec from './hosts/pi.mjs';
 import opencodeHostSpec from './hosts/opencode.mjs';
 
@@ -370,7 +370,9 @@ async function main() {
   // 每轮实时状态句(最新值,模型原样搬运;会话开始那句仅作首轮兜底);无 prompt 时不注入。
   // 2026-11-28 用户定:只注入 ⚙ 状态句本身,去掉前缀"[code-index] 状态(本轮实时值,回复末尾原样附上):";
   // 取不到模型(relay 无【】段,如 Trae)时仍注入 ⚙ 文案,只是没有【模型】段。
-  const statusLine = extractPrompt(payload) ? await liveStatusLine(payload) : null;
+  // 2026-12-14 用户裁定方案 B:新四端(claude-code/codex/pi/opencode)的 AGENTS.md 不覆盖仓外会话,
+  // 状态句自带一句行动指令(withStatusDirective),否则模型收到了也不复述。
+  const statusLine = extractPrompt(payload) ? withStatusDirective(host, await liveStatusLine(payload)) : null;
   if (statusLine) parts.push(statusLine);
   const context = parts.join('\n');
   // 宿主注入形状单源(hosts/injectionShapes.mjs,阶段一):trae 包 hookSpecificOutput、其余裸 additionalContext
