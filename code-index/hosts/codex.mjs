@@ -1,9 +1,14 @@
 /**
  * hosts/codex.mjs — Codex CLI 宿主描述。
  * hooks.json 与 Claude Code 同形（session_id、hook_event_name、hookSpecificOutput）。
- * shell 在钩子里匹配名为 Bash（含 exec_command 别名）。协议 wire_api 只有 responses，
- * 但模型目录 schema 未在本机 dump 前不实现 readProviders：routing.supported=false。
- * ChatGPT 内置模型不进路由。叶子模块：只 import node 内置。
+ * shell 在钩子里匹配名为 Bash；桌面端真实执行工具名是 exec（旧版 CLI exec_command），
+ * matcher 三者全列（2026-12-14 实弹：只写 Bash 时载荷侧失配会整条失效）。
+ * 协议 wire_api 只有 responses，但模型目录 schema 未在本机 dump 前不实现
+ * readProviders：routing.supported=false。ChatGPT 内置模型不进路由。叶子模块：只 import node 内置。
+ *
+ * ⚠ 部署注意：改完本文件（或任何 hookPlan）后，用户须在 Codex 客户端**重新审核并信任**钩子，
+ *   否则 hooks.json 虽被重写、hook/started 事件也照常出现，但 PreToolUse 不会对 exec 生效
+ *   （2026-12-14 实弹踩坑：改配置后首轮测试仍放行，重新审核信任后才拦下）。
  */
 import path from 'node:path';
 
