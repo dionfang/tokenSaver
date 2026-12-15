@@ -33,6 +33,7 @@ const files = {
   qoder: path.join(home, QODER_USER_DIR, 'settings.json'),
   pi: path.join(home, '.pi', 'agent', 'models.json'),
   opencode: HOSTS.opencode.mcpPathOf(home), // 与宿主共用 json/jsonc 优先序
+  codex: path.join(DATA_DIR, 'routing', 'codex-pool.json'), // Codex auto 池单源(2026-12-15 B 案):改池即重抓快照
 };
 const bridgeHosts = ROUTING_HOST_IDS.filter((id) => HOSTS[id].bridgeKind);
 const zcodeHooks = HOSTS.zcode.configPathOf(home);
@@ -64,6 +65,7 @@ function validSource(id, cfg) {
   if (!record(cfg)) return false;
   if (id === 'zcode') return Array.isArray(cfg.config?.providerConfigRules?.providerRules);
   if (id === 'opencode' && 'provider' in cfg && !record(cfg.provider)) return false;
+  if (id === 'codex') return Array.isArray(cfg.providers); // 池文件形态=providers 数组(与宿主 settings 的 record 形态不同)
   return !('providers' in cfg) || record(cfg.providers);
 }
 

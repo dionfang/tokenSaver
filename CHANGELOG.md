@@ -3,6 +3,17 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.2.4(2026-12-15)
+
+### 新增
+
+**Codex 接入 auto 档动态模型路由(独立池)**
+- Codex 从「不支持」转为支持方:在 `~/.codex/config.toml` 追加一个 `[model_providers.tokensaver]` 条目指向本地代理,**官方 openai provider 与默认模型一字不动**,随时可在模型列表里切回官方内置模型。
+- Codex 的 auto 池独立于其它工具(单源 `data/routing/codex-pool.json`,首装从 ZCode 的 Responses 协议供应商播种,可手工增删),与 ZCode/Qoder/Pi/OpenCode 的池互不混用。
+- 本地代理新增模型目录端点(`/apps/codex/models`),为 Codex 的模型下拉供数——自定义供应商此前在 Codex 下拉里会回落显示 OpenAI 模型、选不到 auto。
+- Codex 端的 auto 调用已进入省耗记账(档位、实际服务模型、缓存分段与协议锁齐全),计入 auto 综合倍率。
+- 支持 auto 路由的工具现为:ZCode、Qoder、Codex、Pi、OpenCode。Claude Code 与 Cursor 维持不支持:它们只有一把全局入口地址,指向代理会把官方内置模型一并挤掉。
+
 ## v1.2.3(2026-12-15)
 
 ### 修复

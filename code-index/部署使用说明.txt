@@ -19,12 +19,15 @@ TokenSaver 部署使用说明
    Cursor        省耗记账 ✓    动态模型路由 ✗    Memorix ✓
    TRAE          省耗记账 ✓    动态模型路由 ✗    Memorix ✓
    Claude Code   省耗记账 ✓    动态模型路由 ✗    Memorix ✓
-   Codex         省耗记账 ✓    动态模型路由 ✗    Memorix ✓
+   Codex         省耗记账 ✓    动态模型路由 ✓    Memorix ✓
    Pi            省耗记账 ✓    动态模型路由 ✓    Memorix ✓
    OpenCode      省耗记账 ✓    动态模型路由 ✓    Memorix ✓
    动态模型路由准入:auto 档虚拟模型能写入该工具的自定义模型清单,并经本地代理透传做难度定档与换模型。
-   支持方为 ZCode、Qoder、Pi(读 models.json)、OpenCode(读 opencode.json 的 providers)。
-   Cursor、TRAE、Claude Code、Codex 不满足,auto 状态灯恒灰,只保留省耗记账与 memorix。
+   支持方为 ZCode、Qoder、Codex(独立池 data/routing/codex-pool.json)、Pi(读 models.json)、
+   OpenCode(读 opencode.json 的 providers)。Cursor、TRAE、Claude Code 不满足,auto 状态灯恒灰,
+   只保留省耗记账与 memorix。Codex 要点(2026-12-15):auto 入口=config.toml 追加
+   [model_providers.tokensaver](不动官方 openai provider,切回官方内置零配置);池首装从 ZCode
+   的 responses 协议供应商播种;模型下拉由代理端点 /apps/codex/models 供数;只调度 responses 协议池。
    模型须以自定义模型接入(协议不限:Anthropic Messages / OpenAI Chat Completions / OpenAI
    Responses);内置模型不参与路由。
 
@@ -241,9 +244,14 @@ TokenSaver deployment guide
    Dynamic model routing requires that the auto virtual model can be written into
    that tool's custom-model list and passed through the local proxy for difficulty
    grading and model switching. Supported: ZCode, Qoder, Pi (reads models.json),
-   and OpenCode (reads the providers block in opencode.json). Cursor, TRAE,
-   Claude Code, and Codex do not qualify: their auto lamp stays grey; they keep
-   the token ledger and Memorix. Models must be wired in as custom models
+   OpenCode (reads the providers block in opencode.json), and Codex (own pool in
+   data/routing/codex-pool.json). Cursor, TRAE, and Claude Code do not qualify:
+   their auto lamp stays grey; they keep the token ledger and Memorix. Codex
+   notes (2026-12-15): the auto entry is a [model_providers.tokensaver] block
+   appended to config.toml (the official openai provider stays untouched, so
+   switching back to built-in models needs no config change); the pool is seeded
+   from ZCode responses-protocol providers; the model dropdown is served by the
+   proxy endpoint /apps/codex/models; only responses-protocol providers are routed. Models must be wired in as custom models
    (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses). Built-in
    models never take part in routing.
 

@@ -67,12 +67,18 @@ import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS 
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
 import { isAutoModelName, normalizeAutoModel, resolveZcodeV2Dir } from './virtualProvider.mjs';
 import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):快照引擎按路由支持方读各宿主供应商清单;注册表与规格均为叶子,无环
+import { validPoolProvider } from './codexPool.mjs'; // Codex auto 池条目合法性(readProviders 与 catalog 共用同一谓词,下拉模型≡可路由模型)
 import { createShutdownGuard, SHUTDOWN_AUTH_TOKEN } from './shutdownToken.mjs'; // 控制通道鉴权单源(2026-12-04 S1-N1):/health 环回门 + /shutdown 令牌门
 
 const self = fileURLToPath(import.meta.url);
 const here = path.dirname(self);
 const HOME = os.homedir();
 const UPSTREAMS_FILE = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
+/** Codex auto 池与模型目录(2026-12-15 用户裁定 B 案):Codex 的 config.toml 没有可供 auto 调度的自有池,
+ *  池单源于 TokenSaver 自维护文件;catalog 由代理端点 /apps/codex/models 供数(Codex 自定义 provider
+ *  无 model_catalog_url 时下拉回落 OpenAI 模型,选不到 auto)。 */
+const CODEX_POOL_FILE = path.join(DATA_DIR, 'routing', 'codex-pool.json');
+const CODEX_CATALOG_FILE = path.join(DATA_DIR, 'routing', 'codex-catalog.json');
 const PROXY_USAGE_LOG = path.join(DATA_DIR, 'usage', 'proxy-usage.jsonl');
 
 function num(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
@@ -1003,7 +1009,7 @@ export function prunePhases(state, now = Date.now(), { idleMs = PHASE_IDLE_MS, m
  * 核心能力经 ctx 注入规格文件(readJson/resolveZcodeV2Dir):规格是叶子模块,不反向 import 核心(防环)。
  */
 
-export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [] } = {}) {
+export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [], poolFile = CODEX_POOL_FILE } = {}) {
   // 旧快照:入口供应商的继承源(生产路径=snapshot-refresh 先把旧快照拷到临时文件再调本函数;首装无快照 ⇒ 空表)
   const old = readJson(outFile) || { providers: {} };
   const providers = {};
@@ -1025,8 +1031,8 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
       continue;
     }
     // 未安装的可选宿主不生成空排序键,旧双端快照保持原形。
-    if (routing.configExists && !routing.configExists({ home, exists: fs.existsSync })) continue;
-    const res = routing.readProviders({ ...ctx, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
+    if (routing.configExists && !routing.configExists({ ...ctx, poolFile, exists: fs.existsSync })) continue;
+    const res = routing.readProviders({ ...ctx, poolFile, validPoolProvider, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
     // 宿主 UI 供应商优先序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
     // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。同名模型取序 = providerPriority(配置)
     // 优先,未进表者按此序——UI 把谁排前,冷却滑动就先耗谁的额度。键序=ROUTING_HOST_IDS 序(zcode 先于 qoder)。
@@ -1894,7 +1900,7 @@ export function hostOfUrl(url = '') {
 
 // ---------- HTTP 服务 ----------
 
-export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS_FILE, basePath = '/apps/anthropic', chainsOverride = null, usageFile = PROXY_USAGE_LOG, healthDataDir = DATA_DIR, configPath = path.join(DATA_DIR, 'code-index.config.json'), l2Override = null } = {}) {
+export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS_FILE, basePath = '/apps/anthropic', chainsOverride = null, usageFile = PROXY_USAGE_LOG, healthDataDir = DATA_DIR, configPath = path.join(DATA_DIR, 'code-index.config.json'), l2Override = null, catalogFile = CODEX_CATALOG_FILE } = {}) {
   // chainsOverride:测试注入的四档位链(生产恒走快照派生)
   const state = new Map(); // convKey → {model,baseRequested,humanTurns}:升档阶段驻留(#1/#5 阶段粘住)
   const autoProtocolLocks = new Map(); // autoSegmentKey → {protocol,generation,pending,established,at};独立于阶段状态
@@ -1934,6 +1940,19 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       try { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, pid: process.pid })); } catch { /* 已断开 */ }
       try { server.close(); } catch { /* 已关闭 */ }
       setTimeout(() => process.exit(0), 50);
+      return;
+    }
+    // Codex 模型目录端点(2026-12-15):GET /apps/codex/models → data/routing/codex-catalog.json(Codex 原生
+    // catalog schema,由 init 从 codex-pool.json 生成)。Codex 要求 <1s 返回且必须 HTTP(S),故由本代理
+    // 直接供数,不再另起进程。GET 无 body,须在 32MB 收集逻辑之前早返回(与 /health 同款)。
+    if (req.method === 'GET' && /^\/apps\/codex\/models(\?|$)/.test(req.url)) {
+      try {
+        const body = fs.readFileSync(catalogFile);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(body);
+      } catch {
+        try { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'catalog not built' })); } catch { /* 已断开 */ }
+      }
       return;
     }
     const chunks = [];

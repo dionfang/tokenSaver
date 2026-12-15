@@ -1,6 +1,6 @@
 # TokenSaver
 客户端下载 
-[TokenSaver-Setup-1.2.3.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.3/TokenSaver-Setup-1.2.3.exe)
+[TokenSaver-Setup-1.2.4.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.4/TokenSaver-Setup-1.2.4.exe)
 
 ![6fef6c29bd276909955f0554c53376b.png](https://raw.gitcode.com/user-images/assets/11189521/a7a5a091-4e8e-41dc-aa34-1b01e1c23e52/6fef6c29bd276909955f0554c53376b.png '6fef6c29bd276909955f0554c53376b.png')
 ## 中文项目简介
@@ -18,13 +18,13 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。�
 | Cursor | ✓ | ✗ | ✓ |
 | TRAE | ✓ | ✗ | ✓ |
 | Claude Code | ✓ | ✗ | ✓ |
-| Codex | ✓ | ✗ | ✓ |
+| Codex | ✓ | ✓ | ✓ |
 | Pi | ✓ | ✓ | ✓ |
 | OpenCode | ✓ | ✓ | ✓ |
 
 - **✓ 支持**:该工具由安装程序自动接线(`init` 写入用户级钩子与 MCP 注册),装完即用。
 - **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
-  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code、Codex 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers。内置模型一律不参与路由。
+  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers；Codex 走独立池 `data/routing/codex-pool.json`（auto 入口写进 config.toml 的 `[model_providers.tokensaver]`，官方 openai provider 不动，可随时切回内置模型）。内置模型一律不参与路由。
 
 ### 环境
 
@@ -92,7 +92,7 @@ ollama pull tev1:0.8b
 
 #### 客户端安装(托盘守护程序,推荐)
 
-安装包随 Release 发布:在线包 ≈257MB(1.2.3 实物口径 269,444,108 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
+安装包随 Release 发布:在线包 ≈257MB(1.2.4 实物口径 269,447,587 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
 首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
@@ -222,13 +222,13 @@ TokenSaver is a local agent productivity tool with three core feature modules.
 | Cursor | ✓ | ✗ | ✓ |
 | TRAE | ✓ | ✗ | ✓ |
 | Claude Code | ✓ | ✗ | ✓ |
-| Codex | ✓ | ✗ | ✓ |
+| Codex | ✓ | ✓ | ✓ |
 | Pi | ✓ | ✓ | ✓ |
 | OpenCode | ✓ | ✓ | ✓ |
 
 - **✓ supported**: the installer wires this tool automatically (init writes the user-level hooks and MCP registration) — it works right after install.
 - **✗ not supported**: the capability does not hold on that tool, its status lamp stays grey, and nothing is auto-injected.
-  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, Claude Code, and Codex do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`. Built-in models never take part in routing.
+  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, and Claude Code do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`; Codex uses its own pool in `data/routing/codex-pool.json` (the auto entry is a `[model_providers.tokensaver]` block in config.toml; the official openai provider stays untouched, so built-in models remain one switch away). Built-in models never take part in routing.
 
 ### Requirements
 
@@ -296,7 +296,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 #### Client install (tray guardian, recommended)
 
-The installer ships with the Release: the online package ≈257MiB (v1.2.3 actual size, 269,444,108 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
+The installer ships with the Release: the online package ≈257MiB (v1.2.4 actual size, 269,447,587 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
 First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 

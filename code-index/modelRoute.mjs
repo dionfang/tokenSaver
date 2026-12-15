@@ -38,6 +38,7 @@ import zcodeHostSpec from './hosts/zcode.mjs'; // 路由支持方(阶段三 2026
 import qoderHostSpec from './hosts/qoder.mjs'; // 派生。此处直接取叶子规格而非 import 注册表整表(免连带加载 cursor 规格);两处须同步,由 hostSpec 契约测试断言。
 import piHostSpec from './hosts/pi.mjs';
 import opencodeHostSpec from './hosts/opencode.mjs';
+import codexHostSpec from './hosts/codex.mjs';
 
 /** auto 档动态模型路由支持方(≡ hosts/index.mjs ROUTING_HOST_IDS;primaryOptions 的 host='all' 合并池)。
  *  导出仅为 test/hooks/hostSpec.test.mjs 断言其与注册表派生值一致(局部镜像的同步守卫)。
@@ -45,12 +46,13 @@ import opencodeHostSpec from './hosts/opencode.mjs';
 export const ROUTING_HOSTS = [
   ...(zcodeHostSpec.routing?.supported ? ['zcode'] : []),
   ...(qoderHostSpec.routing?.supported ? ['qoder'] : []),
+  ...(codexHostSpec.routing?.supported ? ['codex'] : []),
   ...(piHostSpec.routing?.supported ? ['pi'] : []),
   ...(opencodeHostSpec.routing?.supported ? ['opencode'] : []),
 ];
 
 /** 宿主显示名(2026-12-12 主力模型 tab 页用):取自宿主规格 label 叶子,不引注册表整表。 */
-const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label, pi: piHostSpec.label, opencode: opencodeHostSpec.label };
+const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label, pi: piHostSpec.label, opencode: opencodeHostSpec.label, codex: codexHostSpec.label };
 
 const HOME = os.homedir();
 // 向量库分层(2026-11-10 分发架构):base=服务器下发整包(客户端**只读**),local=本地增量层。
