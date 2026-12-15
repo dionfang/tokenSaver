@@ -5,6 +5,11 @@
 
 ## v1.2.4(2026-12-15)
 
+### 修复
+
+**Codex auto 入口缺环境变量报错**
+- 新增 Codex 自定义供应商时会报 `Missing environment variable: TOKENSAVER_PROXY_KEY`。现在四处补齐:安装包安装侧在未设时写入用户级占位值、卸载侧仅删除该占位值;CLI 模式 `init.mjs` 播种 auto 入口时同步确保该变量在位、`uninit.mjs` 对称清理入口与占位变量;托盘工具接入表「修复」按钮走同一条 init 链路自动补写并提示重启 Codex。已有用户自定义值一律不覆盖、不删除。
+
 ### 新增
 
 **Codex 接入 auto 档动态模型路由(独立池)**

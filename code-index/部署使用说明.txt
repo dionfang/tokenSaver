@@ -26,7 +26,8 @@ TokenSaver 部署使用说明
    支持方为 ZCode、Qoder、Codex(独立池 data/routing/codex-pool.json)、Pi(读 models.json)、
    OpenCode(读 opencode.json 的 providers)。Cursor、TRAE、Claude Code 不满足,auto 状态灯恒灰,
    只保留省耗记账与 memorix。Codex 要点(2026-12-15):auto 入口=config.toml 追加
-   [model_providers.tokensaver](不动官方 openai provider,切回官方内置零配置);池首装从 ZCode
+   [model_providers.tokensaver](不动官方 openai provider,切回官方内置零配置);env_key 为
+   TOKENSAVER_PROXY_KEY,init/安装器在未设时写占位用户级环境变量(已有自定义值不动),卸载只删占位值;池首装从 ZCode
    的 responses 协议供应商播种;模型下拉由代理端点 /apps/codex/models 供数;只调度 responses 协议池。
    模型须以自定义模型接入(协议不限:Anthropic Messages / OpenAI Chat Completions / OpenAI
    Responses);内置模型不参与路由。
@@ -76,9 +77,9 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
               anthropic|openai|openai-responses,默认 anthropic;别名 responses 也认。
               决定 auto 虚拟条目的协议标签(客户端按它发对应协议报文,auto 档只在同协议池选上游)。
               显式传值才写 config 的 autoProtocol 键;日常切换也可用托盘状态面板
-              「参数配置 → auto 动态路由协议」菜单(切换即重播种各支持方 ZCode/Qoder/Pi/OpenCode 的虚拟条目,幂等)。
+              「参数配置 → auto 动态路由协议」菜单(切换即重播种各支持方 ZCode/Qoder/Codex/Pi/OpenCode 的虚拟条目,幂等)。
   --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode;只装指定客户端的钩子。省略时按兼容范围:
-              省耗记账与 Memorix 八个已接入工具都装(ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),动态模型路由只装 ZCode、Qoder、Pi、OpenCode。
+              省耗记账与 Memorix 八个已接入工具都装(ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),动态模型路由只装 ZCode、Qoder、Codex、Pi、OpenCode。
   --routing-on 显式开路由记账闭环(写 modelRouting.enabled=true;向导完成步携带;
               已有配置人工改的 false 原样保留)。
   --memorix-llm-* 配置记忆蒸馏独立 LLM,provider/model/base-url/api-key 四参成组;provider 取
@@ -238,7 +239,7 @@ TokenSaver deployment guide
    Cursor        token ledger yes    dynamic routing no     Memorix yes
    TRAE          token ledger yes    dynamic routing no     Memorix yes
    Claude Code   token ledger yes    dynamic routing no     Memorix yes
-   Codex         token ledger yes    dynamic routing no     Memorix yes
+   Codex         token ledger yes    dynamic routing yes    Memorix yes
    Pi            token ledger yes    dynamic routing yes    Memorix yes
    OpenCode      token ledger yes    dynamic routing yes    Memorix yes
    Dynamic model routing requires that the auto virtual model can be written into
@@ -249,7 +250,10 @@ TokenSaver deployment guide
    their auto lamp stays grey; they keep the token ledger and Memorix. Codex
    notes (2026-12-15): the auto entry is a [model_providers.tokensaver] block
    appended to config.toml (the official openai provider stays untouched, so
-   switching back to built-in models needs no config change); the pool is seeded
+   switching back to built-in models needs no config change); its env_key is
+   TOKENSAVER_PROXY_KEY — init / the installer write a placeholder user-level
+   value if unset (custom values are kept), uninstall removes only the placeholder;
+   the pool is seeded
    from ZCode responses-protocol providers; the model dropdown is served by the
    proxy endpoint /apps/codex/models; only responses-protocol providers are routed. Models must be wired in as custom models
    (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses). Built-in
@@ -312,11 +316,11 @@ init options:
               only from the same-protocol pool). An explicit value writes the
               autoProtocol key in the config; day-to-day switching is also available
               from the tray panel's Settings -> "auto dynamic routing protocol" menu (switching
-              re-seeds virtual entries on ZCode/Qoder/Pi/OpenCode, idempotently).
+              re-seeds virtual entries on ZCode/Qoder/Codex/Pi/OpenCode, idempotently).
   --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode; install hooks for the selected client
               only. When omitted, the token ledger and Memorix install on all eight
               connected tools (ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),
-              and dynamic model routing on ZCode, Qoder, Pi, and OpenCode only.
+              and dynamic model routing on ZCode, Qoder, Codex, Pi, and OpenCode only.
   --routing-on Explicitly enable the routing-accounting loop (writes
               modelRouting.enabled=true; carried by the wizard's finish step; a manual
               false in an existing config is preserved).

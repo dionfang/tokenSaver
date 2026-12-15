@@ -137,6 +137,57 @@ export function ensureOllamaMaxLoaded({ platform = process.platform, env = proce
   }
 }
 
+/** Codex auto 入口占位密钥(2026-12-15):[model_providers.tokensaver] 的 env_key=TOKENSAVER_PROXY_KEY,
+ *  Codex 启动时要求该用户级环境变量非空(否则报 Missing environment variable)。本地代理不校验入站密钥
+ *  (真实上游凭据在路由快照里),故值恒为占位串。名称/值单源在此:init 写入、uninit 清理(仅删占位值)、
+ *  安装器/卸载器受控镜像(跨侧一致性由 test/tray/appUpdater.test.mjs 断言)。 */
+export const CODEX_PROXY_KEY_NAME = 'TOKENSAVER_PROXY_KEY';
+export const CODEX_PROXY_KEY_VALUE = 'local-proxy-placeholder';
+
+/** 写用户级 TOKENSAVER_PROXY_KEY(win32: reg query→add + PowerShell 广播;已有非空用户值不覆盖)。
+ *  幂等、失败不抛;注入 run 供单测。CODE_INDEX_NO_ENV_WRITE=1 时跳过(门禁套件隔离真实注册表)。 */
+export function ensureCodexProxyKey({ platform = process.platform, env = process.env, run = spawnSync } = {}) {
+  const KEY = CODEX_PROXY_KEY_NAME, WANT = CODEX_PROXY_KEY_VALUE;
+  if (String(env.CODE_INDEX_NO_ENV_WRITE || '') === '1') return { ok: true, already: true, skipped: true, note: `已跳过 ${KEY} 写入(测试隔离)` };
+  if (platform !== 'win32') {
+    return env[KEY]
+      ? { ok: true, already: true, note: `环境变量已设 ${KEY}` }
+      : { ok: true, already: false, note: `Linux/macOS:建议设 ${KEY}=${WANT}(Codex auto 入口 env_key 需要)` };
+  }
+  try {
+    const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    const cur = ((/REG_SZ\s+(.+?)\s*$/m.exec(String(q.stdout || '')) || [])[1] || '').trim();
+    if (q.status === 0 && cur) {
+      return { ok: true, already: true, note: cur === WANT ? `${KEY} 已配置(${WANT})` : `${KEY} 已有用户自定义值,保留不覆盖` };
+    }
+    const set = run('reg', ['add', 'HKCU\\Environment', '/v', KEY, '/t', 'REG_SZ', '/d', WANT, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    if (set.status !== 0) return { ok: false, already: false, note: `${KEY} 写入失败(可手工设用户环境变量 ${KEY}=${WANT})` };
+    try { run('powershell', ['-NoProfile', '-Command', `[Environment]::SetEnvironmentVariable("${KEY}","${WANT}","User")`], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
+    return { ok: true, already: false, note: `已写入用户级 ${KEY}=${WANT}(Codex auto 入口占位密钥)` };
+  } catch (e) {
+    return { ok: false, already: false, note: `${KEY} 配置异常(${e?.message || e})` };
+  }
+}
+
+/** 卸载时移除用户级 TOKENSAVER_PROXY_KEY:仅值等于本模块占位串才删(防误删用户自定义),并广播。 */
+export function removeCodexProxyKey({ platform = process.platform, env = process.env, run = spawnSync } = {}) {
+  const KEY = CODEX_PROXY_KEY_NAME, WANT = CODEX_PROXY_KEY_VALUE;
+  if (String(env.CODE_INDEX_NO_ENV_WRITE || '') === '1') return { removed: false, skipped: true, note: `已跳过 ${KEY} 移除(测试隔离)` };
+  if (platform !== 'win32') return { removed: false, note: `Linux/macOS:如需移除请手工 unset ${KEY}` };
+  try {
+    const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    const cur = ((/REG_SZ\s+(.+?)\s*$/m.exec(String(q.stdout || '')) || [])[1] || '').trim();
+    if (q.status !== 0 || !cur) return { removed: false, note: `${KEY} 未设置` };
+    if (cur !== WANT) return { removed: false, note: `${KEY} 为用户自定义值,保留` };
+    const del = run('reg', ['delete', 'HKCU\\Environment', '/v', KEY, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    if (del.status !== 0) return { removed: false, note: `${KEY} 删除失败(可手工移除用户环境变量)` };
+    try { run('powershell', ['-NoProfile', '-Command', `[Environment]::SetEnvironmentVariable("${KEY}",$null,"User")`], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
+    return { removed: true, note: `已移除用户级 ${KEY}(占位值)` };
+  } catch (e) {
+    return { removed: false, note: `${KEY} 移除异常(${e?.message || e})` };
+  }
+}
+
 /** 解析 init 参数。错误时返回 { error },不写配置。同一参数出现多次时后者生效。 */
 export function parseInitArgs(argv) {
   const out = { roots: null, modelIn: null, hooks: null, memorixLlm: null, interactive: false };
@@ -2724,6 +2775,14 @@ for (const id of ['claude-code', 'codex']) {
     const seed = HOSTS[id].routing.seedAuto({ home: os.homedir(), proxyPort: PROXY_PORT, writeFile: atomicWriteFileSync });
     if (seed.seeded || seed.refreshed) ok(`[user] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
     else console.log(`  [note] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
+    // Codex 的 env_key 要求用户级环境变量非空(2026-12-15):入口属于本模块即确保占位密钥在位
+    // (托盘修复按钮走 init --hooks codex,同样经此补齐;用户自定义同名供应商时不碰)。
+    if (seed.active) {
+      const key = ensureCodexProxyKey();
+      if (key.ok && !key.already) ok(`[user] Codex 环境变量:${key.note}`);
+      else if (key.ok) console.log(`  [note] Codex 环境变量:${key.note}`);
+      else console.error(`  [warn] Codex 环境变量:${key.note}`);
+    }
   }
 }
 for (const id of ['pi', 'opencode']) {

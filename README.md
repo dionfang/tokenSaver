@@ -24,7 +24,7 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。�
 
 - **✓ 支持**:该工具由安装程序自动接线(`init` 写入用户级钩子与 MCP 注册),装完即用。
 - **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
-  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers；Codex 走独立池 `data/routing/codex-pool.json`（auto 入口写进 config.toml 的 `[model_providers.tokensaver]`，官方 openai provider 不动，可随时切回内置模型）。内置模型一律不参与路由。
+  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers；Codex 走独立池 `data/routing/codex-pool.json`（auto 入口写进 config.toml 的 `[model_providers.tokensaver]`，官方 openai provider 不动，可随时切回内置模型；其 `env_key=TOKENSAVER_PROXY_KEY` 由 init/安装器在未设时写入占位用户级环境变量，卸载只删占位值）。内置模型一律不参与路由。
 
 ### 环境
 
@@ -130,7 +130,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--set-roots`:逗号分隔目录**整表替换**(与 `--roots` 的合并语义相反;可重复传,传空=清空)。
 
-`--hooks`:`all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围接线:动态模型路由只装 ZCode、Qoder、Pi、OpenCode。
+`--hooks`:`all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围接线:动态模型路由只装 ZCode、Qoder、Codex、Pi、OpenCode。
 
 `--model-in`:`ollama` 或 `local`,写入 `modelIn`,不改模型名。新建配置时不传则为 `local`,已有配置不传则保持原路径。
 
@@ -228,7 +228,7 @@ TokenSaver is a local agent productivity tool with three core feature modules.
 
 - **✓ supported**: the installer wires this tool automatically (init writes the user-level hooks and MCP registration) — it works right after install.
 - **✗ not supported**: the capability does not hold on that tool, its status lamp stays grey, and nothing is auto-injected.
-  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, and Claude Code do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`; Codex uses its own pool in `data/routing/codex-pool.json` (the auto entry is a `[model_providers.tokensaver]` block in config.toml; the official openai provider stays untouched, so built-in models remain one switch away). Built-in models never take part in routing.
+  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, and Claude Code do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`; Codex uses its own pool in `data/routing/codex-pool.json` (the auto entry is a `[model_providers.tokensaver]` block in config.toml; the official openai provider stays untouched, so built-in models remain one switch away; its `env_key=TOKENSAVER_PROXY_KEY` gets a placeholder user-level value written by init/the installer when unset, and uninstall removes only the placeholder). Built-in models never take part in routing.
 
 ### Requirements
 
@@ -334,7 +334,7 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--set-roots`: comma-separated directories that **replace the whole list** (opposite of `--roots`, which merges; repeatable; an empty value clears it).
 
-`--hooks`: `all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": dynamic model routing installs on ZCode, Qoder, Pi, and OpenCode only.
+`--hooks`: `all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": dynamic model routing installs on ZCode, Qoder, Codex, Pi, and OpenCode only.
 
 `--model-in`: `ollama` or `local`. It writes `modelIn` and does not change model names. Omitted on a new config, the path is `local`; omitted when a config already exists, the current path is kept.
 

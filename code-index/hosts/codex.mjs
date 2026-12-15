@@ -103,7 +103,7 @@ export default {
      *  只追加本段,不动官方 openai provider 与顶层 model/model_provider ⇒ 用户切回官方零配置。 */
     seedAuto: ({ home, proxyPort, writeFile = fs.writeFileSync }) => {
       const dir = path.join(home, '.codex');
-      if (!fs.existsSync(dir)) return { seeded: false, refreshed: false, note: '宿主未装' };
+      if (!fs.existsSync(dir)) return { seeded: false, refreshed: false, active: false, note: '宿主未装' };
       const file = path.join(dir, 'config.toml');
       let toml = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
       const want = [
@@ -116,12 +116,12 @@ export default {
       ].join('\n');
       const re = /\[model_providers\.tokensaver\][^\[]*(?:\n|$)/;
       const cur = toml.match(re)?.[0].trimEnd();
-      if (cur === want) return { seeded: false, refreshed: false, note: '已在位' };
-      if (cur && !/^base_url = "http:\/\/127\.0\.0\.1:\d+\/apps\/codex"$/m.test(cur)) return { seeded: false, refreshed: false, note: '同名用户供应商,不动' };
+      if (cur === want) return { seeded: false, refreshed: false, active: true, note: '已在位' };
+      if (cur && !/^base_url = "http:\/\/127\.0\.0\.1:\d+\/apps\/codex"$/m.test(cur)) return { seeded: false, refreshed: false, active: false, note: '同名用户供应商,不动' };
       if (!fs.existsSync(file + '.bak-tokensaver') && fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-tokensaver', fs.constants.COPYFILE_EXCL);
       const next = cur ? toml.replace(re, want + '\n') : toml + (toml.endsWith('\n') || !toml ? '' : '\n') + '\n' + want + '\n';
       writeFile(file, next);
-      return { seeded: !cur, refreshed: !!cur, note: cur ? '已刷新 tokensaver' : '已播种 tokensaver' };
+      return { seeded: !cur, refreshed: !!cur, active: true, note: cur ? '已刷新 tokensaver' : '已播种 tokensaver' };
     },
     removeAuto: ({ home, writeFile = fs.writeFileSync }) => {
       const file = path.join(home, '.codex', 'config.toml');
