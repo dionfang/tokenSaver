@@ -131,7 +131,15 @@ function openCode(ctx) {
   async function event(e) {
     const p = base(e.properties || e.data || e);
     if (e.type === 'session.created') await flow.start(p);
-    if (e.type === 'session.idle') await flow.stop(p);
+    // 新版 OpenCode 回合结束发 session.execution.*(durable);session.idle 已弃用不再发射,
+    // session.status 的 idle 态是同一边界的 ephemeral 镜像——三者都收敛到 stop(active 集合幂等去重)。
+    if (e.type === 'session.idle'
+      || e.type === 'session.execution.succeeded'
+      || e.type === 'session.execution.failed'
+      || e.type === 'session.execution.interrupted'
+      || (e.type === 'session.status' && (e.data?.status?.type ?? e.properties?.status?.type) === 'idle')) {
+      await flow.stop(p);
+    }
     if (e.type === 'session.deleted') flow.forget(p.session_id);
   }
   async function before(e, input) {
@@ -180,10 +188,12 @@ export const opencodeBridge = {
       else if (Array.isArray(e.result.content)) e.result = { ...e.result, content: [...e.result.content, { type: 'text', text: extra }] };
     });
     const controller = new AbortController();
-    const types = ['session.created', 'session.idle', 'session.deleted'];
+    const types = ['session.created', 'session.idle', 'session.deleted',
+      'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted', 'session.status'];
     void (async () => {
       for await (const e of ctx.event.subscribe({ types, signal: controller.signal })) {
-        if (e.type !== 'session.created') contexts.delete(base(e.data || e).session_id);
+        const payload = e.data || e.properties || e;
+        if (e.type !== 'session.created') contexts.delete(base(payload).session_id);
         await event(e);
       }
     })().catch(err => { if (!controller.signal.aborted) console.warn('[TokenSaver] OpenCode event stream:', err.message); });
