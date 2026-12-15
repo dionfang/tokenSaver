@@ -16,7 +16,7 @@ import { DATA_DIR, DEFAULT_CONFIG, loadConfig, decisionLocalWanted, QODER_USER_D
 import { ollamaProcessesRunning, resolveBase } from './ollamaGuard.mjs';
 import { localOnnxCached } from './localRerank.mjs';
 import { activeBackend, vectorPaths, readVectorMeta, vectorSignatureStale, pairedSnapshotUsable } from './vectorStore.mjs';
-import { residentHealth } from './localResident.mjs';
+import { residentHealth, residentProcessServing } from './localResident.mjs';
 import { pidAlive, LOCK_TTL_MS, atomicWriteFileSync, takeJsonLock, releaseJsonLock } from './proc.mjs';
 import { isAutoModelName } from './virtualProvider.mjs';
 import { readCompactionMap } from './agent-usage.mjs';
@@ -32,6 +32,39 @@ const TOKEN_MODEL = 'qwen'; // exact,与本仓库 Qwen 嵌入/精排同一族
 // search --symbol 的记账路径会因此永不返回(闸门里 search-symbol 套件 60s 超时的根因)。
 // 6s/主机:两主机(官方+镜像)各 6s,失败即抛,调用方 catch 跳过记账,工具链不再被网络拖死。
 const TOKEN_FETCH_TIMEOUT_MS = 6000;
+
+/** local 常驻分项失败的确认次数(2026-12-15 用户裁定:去抖——探活失败连续三次才认账)。
+ *  消费端(托盘灯)只读 health.residentFailConfirmed 布尔,不重复实现阈值。 */
+export const RESIDENT_FAIL_CONFIRM = 3;
+/** 连续失败计数上限(防无界增长;已达确认次数后保持不变)。 */
+export const RESIDENT_FAIL_STREAK_MAX = 99;
+
+/** 去抖计数纯函数(2026-12-15 用户裁定:分项明确失败**连续三次**才认账)。
+ *  probe 三项取三态:true=该模型 /health 明确在跑 / false=明确失败 / null=未知(探活超时、进程不在)。
+ *  规则:明确失败 → 计数 +1;明确成功 → 清零;未知 → **保持原值**(超时不是失败证据,也不抹掉已攒的证据)。
+ *  返回 { streak, confirmed }:confirmed=是否已达确认次数(消费端只吃这个布尔)。 */
+export function stepResidentFailStreak(prev = {}, probe = {}, confirm = RESIDENT_FAIL_CONFIRM) {
+  const step = (key, ok) => {
+    const p = Math.max(0, Math.floor(Number(prev?.[key]) || 0));
+    if (ok === true) return 0;
+    if (ok === false) return Math.min(RESIDENT_FAIL_STREAK_MAX, p + 1);
+    return p;
+  };
+  const streak = {
+    embedding: step('embedding', probe.embedding),
+    reranker: step('reranker', probe.reranker),
+    decision: step('decision', probe.decision),
+  };
+  const threshold = Math.max(1, Math.floor(Number(confirm) || RESIDENT_FAIL_CONFIRM));
+  return {
+    streak,
+    confirmed: {
+      embedding: streak.embedding >= threshold,
+      reranker: streak.reranker >= threshold,
+      decision: streak.decision >= threshold,
+    },
+  };
+}
 
 function fileReady(p) {
   try { return fs.statSync(p).size > 0; } catch { return false; }
@@ -985,6 +1018,14 @@ export function contextCapOf(opts = {}) {
   return DEFAULT_CONFIG.contextCapTokens;
 }
 
+/** 放大结算轮内会话级封顶取值(2026-12-14):opts.sessionCapMultiplier 显式注入(测试用) >
+ *  默认 DEFAULT_CONFIG.sessionCapMultiplier=5。非正数按默认。封顶额 = multiplier × contextCap。 */
+export function sessionCapOf(opts = {}) {
+  const n = Number(opts?.sessionCapMultiplier);
+  const m = Number.isFinite(n) && n > 0 ? n : DEFAULT_CONFIG.sessionCapMultiplier;
+  return Math.max(1, Math.floor(m)) * contextCapOf(opts);
+}
+
 /**
  * 纯计算:每个事件还差多少 iteration 没入账,以及应追加多少。
  * 单次节约:Read/Bash = bytes/4;Search = 命中块原文 tokens − 结果 tokens。
@@ -1005,6 +1046,12 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
   const detail = [];
   let total = 0;
   let refund = 0;
+  // 轮内会话级封顶(2026-12-14,用户确认):一个结算轮内按事件处理序分配额度(先到先得)。
+  // 已用额依据 detail 的 delta(含后续可能发生的截断),封顶作用在口算前。
+  // 只记截断后的净值:水位写 accumulated=prev+d,已产生的 iteration 经 lastAt 推进后不再重放,
+  // 「因封顶放弃的部分」就此水过——封顶语义就是放弃高估的记账。
+  const sessionCap = sessionCapOf(opts);
+  const sessionUsed = new Map();
 
   // 每个会话只拉一次数据(按该会话所有事件的最小边界)
   const bounds = new Map();
@@ -1084,7 +1131,15 @@ export function computeAccumulation(events, watermarks = {}, opts = {}) {
       detail.push({ key, ...identity, kind: ev.kind, file: ev.file, tokens, newIterations: 0, delta: 0, accumulated: wm?.accumulated || 0, rolloutMissing: true, source: null });
       continue;
     }
-    const delta = tokens * res.count;
+    // 单事件放大封顶(2026-12-14 节约账本异常修复):一次 Read/Search 进上下文后被重复携带的量
+    // 至多一个上下文上限——与 tokens 同源封顶。此前只封 tokens 不封 tokens×count,长会话老事件
+    // (host 缺失、边界落到事件出生点)会乘上会话全生命周期数百次 iteration,单事件放大到数十 M、
+    // 全量重放一次滚出近 G,把当日桶顶穿(2026-12-14 982M 事故根因)。
+    // 再套一轮会话级封顶(2026-12-14,用户确认):同轮内同一会话的 delta 合计 ≤ sessionCap
+    // (默认 5×contextCap;截断=放弃高估部分)。正常历史单会话单轮增量最大 5.01M,零误伤。
+    const used = sessionUsed.get(ev.session) || 0;
+    const delta = Math.max(0, Math.min(tokens * res.count, contextCap, sessionCap - used));
+    sessionUsed.set(ev.session, used + delta);
     total += delta;
     detail.push({
       key,
@@ -1316,6 +1371,9 @@ function likelyReason(p, emb, rr) {
     if (p.signatureStale && p.snapshotOk === false) return '向量与嵌入快照不一致,检索已降级 bm25';
     if (!p.localEmbeddingReady) return `嵌入模型 ${p.models.localEmbedding} 的权重不在 hf-cache`;
     if (!p.localRerankerReady) return `精排模型 ${p.models.localReranker} 的权重不在 hf-cache`;
+    // 忙窗让行(2026-12-15 用户裁定):常驻进程在跑但 /health 探活超时(批量嵌入占住主线程)——进程没掉,
+    // 只是这一轮没问到。不报「常驻进程未拉起」(会误导去重启),如实说探活超时、稍后自动确认。
+    if (p.residentServing === true && p.residentEmbedOk == null && p.residentRerankOk == null) return 'local 常驻进程在跑,探活超时(忙窗),稍后自动确认';
     if (!p.residentReady) return 'local 常驻进程未拉起';
     if (p.decisionWanted === true && p.decisionOk !== true) return `决策模型 ${p.models.localDecision} 拉起失败(判定弃权 fail-open)`;
     if (p.embedPid && !p.indexOk) return `${embedProgress()}(正常后台任务,模型已就绪)`;
@@ -1436,21 +1494,46 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
   // =rerankOk false 但进程仍活)。常驻不在/探活失败=null(未知,消费端回落 residentReady 旧口径)。
   let residentEmbedOk = null;
   let residentRerankOk = null;
+  // 常驻进程存在性 + 分项失败去抖(2026-12-15 用户裁定):
+  //  · residentServing=常驻进程真在跑(状态文件 pid 存活+模型匹配,不探 /health)——面板灯的保底判据,
+  //    进程在就默认绿,探活超时/未知不再算「未加载」(实测批量嵌入占住主线程时 3s 探针必超时)。
+  //  · residentFailStreak=某模型 /health **明确**报失败(非超时未知)的连续次数;探活成功即清零。
+  //  · residentFailConfirmed=连续失败达 RESIDENT_FAIL_CONFIRM(3)次才认账——消费端(托盘灯)只吃这个布尔,
+  //    阈值单源在本文件,不在消费侧重复实现。
+  let residentServing = false;
+  let residentFailStreak = { embedding: 0, reranker: 0, decision: 0 };
+  let residentFailConfirmed = { embedding: false, reranker: false, decision: false };
   let psLoadingWindow = false; // 2026-11-25:ollama 分支置位(探针撞冷加载窗口);local 分支恒 false
   if (modelIn === 'local') {
+    residentServing = residentProcessServing();
     const health = await residentHealth();
     residentReady = !!(health?.embedOk && health?.rerankOk);
     // 分项就绪落 health(2026-12-12):常驻活但某一端没起来时,面板能显出「嵌入绿/精排红」而非两盏同色。
     // 探活失败(health=null)保持 null=未知,消费端回落 residentReady。
     residentEmbedOk = health ? (health.embedOk === true) : null;
     residentRerankOk = health ? (health.rerankOk === true) : null;
-    decisionOk = decisionLocalWanted() ? (health?.decisionOk === true) : null;
+    const decisionWantedForLamp = decisionLocalWanted();
+    decisionOk = decisionWantedForLamp ? (health?.decisionOk === true) : null;
+    // 去抖计数(2026-12-15):只对「探活拿到 /health 且该项明确 false」累加;探活超时/进程不在=未知,
+    // 既不加也不清零(超时不是失败证据,清零会抹掉已攒的证据);探活成功立即清零。纯函数 stepResidentFailStreak。
+    const stepped = stepResidentFailStreak(readHealthCache()?.health?.residentFailStreak, {
+      embedding: health ? health.embedOk === true : null,
+      reranker: health ? health.rerankOk === true : null,
+      decision: decisionWantedForLamp && health ? health.decisionOk === true : null,
+    });
+    residentFailStreak = stepped.streak;
+    residentFailConfirmed = stepped.confirmed;
     // local 常驻自愈(2026-11-03):常驻进程按 OLLAMA_KEEP_ALIVE(默认 24h)空闲自退或崩溃后,原设计靠下次检索懒拉起(冷启动数秒);
     // 这里借每轮健康评估判定,缺位即 detached 后台跑 warm.mjs(其 local 分支=ensureLocalResident);fail-open。
     // 2026-11-08:decisionOk 并入判定——嵌入/精排就绪但决策模型未拉起时周期补预热;
     // decisionWanted=false(开关关/显式远程)时不传决策字段 → 决策闸整体失效,不因"预期无决策"反复补拉。
     const decisionWanted = decisionLocalWanted();
-    try { maybeWarmReranker({ health: { modelIn, embedOk: health?.embedOk === true, rerankOk: health?.rerankOk === true, decisionWanted, decisionOk: decisionWanted ? (health?.decisionOk == null ? undefined : health.decisionOk === true) : undefined, localDecisionReady: decisionWanted ? localOnnxCached(models.localDecision) : undefined }, minIntervalMs: warmMinIntervalMs }); } catch { /* 拉起失败不影响状态句 */ }
+    // 忙窗让行(2026-12-15):常驻进程在跑但 /health 探活超时(批量嵌入占住主线程)= 未知,不是缺位——
+    // 此时不补预热(warm 幂等但白起一个进程排队等 180s);真缺位/明确失败才补。
+    const probeUnknown = residentServing && !health;
+    if (!probeUnknown) {
+      try { maybeWarmReranker({ health: { modelIn, embedOk: health?.embedOk === true, rerankOk: health?.rerankOk === true, decisionWanted, decisionOk: decisionWanted ? (health?.decisionOk == null ? undefined : health.decisionOk === true) : undefined, localDecisionReady: decisionWanted ? localOnnxCached(models.localDecision) : undefined }, minIntervalMs: warmMinIntervalMs }); } catch { /* 拉起失败不影响状态句 */ }
+    }
   } else {
     // 2026-11-25 修复(加载窗口容错):/api/ps 2s 竞速探针在模型冷加载窗口会被 sched 锁阻塞必超时,
     // 旧代码把 psRes.ok=false 直接跳过自愈两闸 → 下轮重试撞同一窗口;且 tags/version 活着=服务在,
@@ -1522,6 +1605,10 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     residentReady,
     residentEmbedOk, // 分项就绪(2026-12-12):托盘嵌入/精排灯各吃各的
     residentRerankOk,
+    // 常驻存在性 + 失败去抖(2026-12-15 用户裁定):进程在=保底绿;分项明确失败连续 3 次才认账。
+    residentServing,
+    residentFailStreak,
+    residentFailConfirmed,
     embedPid: readEmbedPid(),
     models,
     modelIn,
@@ -1640,8 +1727,10 @@ export function maybeWarmReranker({ health = null, dataDir = DATA_DIR, now = Dat
 export async function assessModelStatusCached(sessionId = null, { healthMaxAgeMs = 300000, phase = null } = {}) {
   const cached = readHealthCache();
   // 模型后端缺位时不吃缓存:每轮现算(本地=轻量常驻 /health 探测),让自愈补拉与状态句即时反映,不留空窗(2026-11-08 修)
+  // 2026-12-15:探活预算放宽到 10s 后,「进程在跑但探活超时」若仍按后端 down 每轮重探,钩子每轮白等 10s——
+  // 常驻进程真在跑(residentServing=true)就不算后端缺位,交给下面 30s 的未健康 TTL 即可。
   const backendDown = cached?.health && (cached.health.modelIn === 'local'
-    ? cached.health.residentReady !== true
+    ? (cached.health.residentServing !== true && cached.health.residentReady !== true)
     : cached.health.ollama !== 'up');
   // B(2026-11-14 用户定案):未健康快照的 TTL 压到 30s——自愈/预热把模型拉回后,状态句
   // 最多 30s 内翻正;健康快照维持原 5 分钟(省每轮探针)。

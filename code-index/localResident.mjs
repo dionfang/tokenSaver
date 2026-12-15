@@ -347,14 +347,25 @@ async function postJson(pathname, body, ms = 600000) {
 
 /** 常驻进程已加载且模型与配置一致时返回 /health,否则 null。
  *  ⚠️ 预算别给太小(2026-11-09 实测):undici 首次建连要 ~600ms,800ms 预算一冷就超时
- *  → 误判"常驻没就绪" → 自愈去拉起第二个常驻(实测双常驻 4.8GB 的起因)。 */
-export async function residentHealth(ms = 3000) {
+ *  → 误判"常驻没就绪" → 自愈去拉起第二个常驻(实测双常驻 4.8GB 的起因)。
+ *  2026-12-15 用户裁定:默认预算 3s → 10s。/embed 与 /health 同跑一个事件循环,批量嵌入占住主线程时
+ *  3s 探针必超时(实测 4×16 并发嵌入连续超时),面板据此把三盏灯打成「未加载」而模型其实全在跑。 */
+export const RESIDENT_HEALTH_TIMEOUT_MS = 10_000; // 2026-12-15 用户裁定:探活预算 3s → 10s(见 residentHealth 注释)
+export async function residentHealth(ms = RESIDENT_HEALTH_TIMEOUT_MS) {
   const state = readStateFile();
   if (!state?.port || !pidAlive(state.pid) || !modelsMatch(state)) return null;
   try {
     const health = await fetchHealth(state, ms);
     return health?.ready ? health : null;
   } catch { return null; }
+}
+
+/** 常驻进程是否在跑(只看状态文件 pid 存活 + 模型与配置一致,**不探 /health**)。
+ *  2026-12-15 用户裁定:面板灯的保底判据——进程在就默认绿,探活超时/未知不再算「未加载」。
+ *  与 residentHealth 的区别:后者可能被忙窗拖超时,本函数只答「服务在不在」。 */
+export function residentProcessServing() {
+  const state = readStateFile();
+  return !!(state?.port && pidAlive(state.pid) && modelsMatch(state));
 }
 
 /** 常驻进程可用时返回向量行,否则 null(调用方改在本进程加载)。 */

@@ -188,6 +188,11 @@ export const DEFAULT_CONFIG = {
   // 也会被上游 context-length 拒绝,全量 bytes/4 记账高估。单事件节约 = min(bytes/4, 本上限)。
   // 覆盖入口一次与 computeAccumulation 放大/退款同源封顶;data/code-index.config.json 顶层键可覆盖。
   contextCapTokens: 1000000,
+  // 放大结算轮内会话级封顶(× contextCapTokens,2026-12-14):单事件乘积封顶仍挡不住
+  // 「同会话数百老事件同时被重放」的近 G 事故(982M),故一个结算轮内同一会话的放大
+  // 净增量合计也封顶。实测历史单会话单轮增量最大 5.01M(427 条中 ≥2M 仅 1 条),
+  // 5× 几乎零误伤;寿命级累计不封(误伤法律长会话,如 3152 轮那种)。
+  sessionCapMultiplier: 5,
   chunk: { targetLines: 70, maxLines: 120, overlapLines: 10, minTail: 15 },
   // L2 样本库配额(2026-11-10 配置化;2026-11-14 起默认不限):
   //   capPerLabel=单类硬上限;totalCap=全库总预算。两者默认 0=不限。

@@ -384,6 +384,40 @@ export function profileSignature(profile) {
   return JSON.stringify(sig);
 }
 
+/** 一致性自检(2026-12-14 用户裁定 #2 加固):live 签名必须能在台账里找到来源。
+ *  法规:live 由 promote 写入,或由 rollback 恢复 prev;两条路径都会留一行带该签名的台账行。
+ *  若 live 签名在台账中完全无匹配 → 「失明」状态(自动回滚的冷却网对当前 live 失配),
+ *  要么是未入台账的晋升(手工/shell 改写),要么是旧代码缺 restoredSignature(20261214-S5-N1)。
+ *  只读,不改任何文件;返回结构化结论供 --profile 打印与夜审/人工核对。 */
+export function profileLedgerConsistency({ dataDir = DATA_DIR } = {}) {
+  const live = readJson(f(dataDir, 'profile'));
+  const prev = readJson(f(dataDir, 'prev'));
+  const rows = readJsonl(f(dataDir, 'promotion'));
+  const liveSig = live ? profileSignature(live) : null;
+  const prevSig = prev ? profileSignature(prev) : null;
+  if (!liveSig) return { ok: null, reason: '无 live 档案', live: null, prev: prevSig, rows: rows.length };
+  // 台账认可的来源签名集合:promote 行的 signature + rollback 行的 restoredSignature(新形态)
+  const recognized = new Set();
+  for (const r of rows) {
+    if (r && r.signature) recognized.add(String(r.signature));
+    if (r && r.restoredSignature) recognized.add(String(r.restoredSignature));
+  }
+  const match = recognized.has(liveSig);
+  const lastRow = rows.length ? rows[rows.length - 1] : null;
+  return {
+    ok: match,
+    liveSig, prevSig, rows: rows.length,
+    liveEqPrev: liveSig === prevSig,
+    lastRow: lastRow ? { ts: lastRow.ts, type: lastRow.type, signature: lastRow.signature, restoredSignature: lastRow.restoredSignature || null } : null,
+    recognizedCount: recognized.size,
+    verdict: match
+      ? 'live 签名在台账中有来源(正常)'
+      : (liveSig === prevSig
+        ? 'live==prev 但台账无该签名行:疑似未入台账的晋升(手工/shell 改写)或旧代码缺 restoredSignature —— 自动回滚冷却网对当前 live 失配'
+        : 'live 签名在台账中完全缺失:自动回滚冷却网对当前 live 失配,需人工核对晋升来源'),
+  };
+}
+
 /** 候选档案落盘(恒 enabled:false,**绝不写 live**)。迭代优化器唯一的档案落盘面。 */
 export function writeTierCandidate({ dataDir = DATA_DIR, profile = {} } = {}) {
   writeJson(f(dataDir, 'candidate'), { ...profile, enabled: false });
@@ -729,8 +763,10 @@ export async function maybePromoteTier({ dataDir = DATA_DIR, lastRun = null, opt
     const ledger = readJsonl(f(dataDir, 'promotion'));
     // 回滚冷却全量扫描(2026-11-09 夜审 S5-F2):旧实现只看台账最后一条 rollback——
     // 另一签名完成一轮 promote+rollback 后,先前已回滚签名的冷却即失效,可在冷却期内被重新晋升。
+    // 20261214-S5-N1:被回滚恢复的 prev(restoredSignature)也纳入匹配——否则恢复后 live 的签名
+    // 在台账里没有冷却行,可在冷却期内被重新晋升同一份 prev。
     const cooldownUntil = ledger
-      .filter((e) => e && e.type === 'rollback' && e.signature === sig)
+      .filter((e) => e && e.type === 'rollback' && (e.signature === sig || e.restoredSignature === sig))
       .reduce((mx, e) => Math.max(mx, Number(e.cooldownUntil) || 0), 0);
     if (cooldownUntil && now < cooldownUntil) {
       return { state: 'skipped', reason: `该签名在回滚冷却期(至 ${new Date(cooldownUntil).toISOString()})` };
@@ -816,7 +852,10 @@ export async function maybeRollbackTier({ dataDir = DATA_DIR, opt = {}, now = Da
     // S5-F2(20261118):live 损坏/缺失时 cur=null → signature=null,冷却过滤 e.signature===sig 永不命中,
     // 同解法可绕冷却再晋升。归因最近一次 promote 的签名,冷却保护不蒸发。
     const lastPromoteSig = cur ? null : ([...readJsonl(f(dataDir, 'promotion'))].reverse().find((e) => e && e.type === 'promote' && e.signature) || {}).signature || null;
-    appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', signature: cur ? profileSignature(cur) : lastPromoteSig, beforeMedian: r3(beforeM), afterMedian: r3(afterM), cooldownUntil });
+    // N1(20261214 用户裁定 #2):回滚把 live 恢复成 prev —— 被恢复的 prev 签名也必须在台账里可查,
+    // 否则「同签名 7 天冷却」对恢复后的 live 失配(prev≠cur 多轮晋升场景可绕冷却立即再晋升)。
+    const restoredSignature = prev ? profileSignature(prev) : null;
+    appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', signature: cur ? profileSignature(cur) : lastPromoteSig, restoredSignature, beforeMedian: r3(beforeM), afterMedian: r3(afterM), cooldownUntil });
     return { state: 'rolled-back', before: r3(beforeM), after: r3(afterM), restoredPrev: !!prev };
   } catch (e) { return { state: 'failed', reason: String(e && e.message ? e.message : e) }; }
 }
@@ -851,7 +890,7 @@ if (directRun) {
       if (has('--enable')) console.log(JSON.stringify(promoteCandidate({ dataDir, reason: 'manual --enable' }), null, 1));
       else console.log(JSON.stringify(setTierProfileEnabled({ dataDir, enabled: false, reason: 'manual --disable' }), null, 1));
     } else if (has('--profile')) {
-      console.log(JSON.stringify({ live: readJson(f(dataDir, 'profile')), candidate: readJson(f(dataDir, 'candidate')), prev: readJson(f(dataDir, 'prev')), promotion: readJsonl(f(dataDir, 'promotion')).slice(-20) }, null, 1));
+      console.log(JSON.stringify({ live: readJson(f(dataDir, 'profile')), candidate: readJson(f(dataDir, 'candidate')), prev: readJson(f(dataDir, 'prev')), consistency: profileLedgerConsistency({ dataDir }), promotion: readJsonl(f(dataDir, 'promotion')).slice(-20) }, null, 1));
     } else if (has('--history')) {
       for (const h of readJsonl(f(dataDir, 'history'))) console.log(JSON.stringify(h));
     } else if (has('--report')) {

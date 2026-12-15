@@ -241,8 +241,9 @@ export function parseAnswers(json, items = [], { valid = null } = {}) {
  *     否则本地——生产默认路径零远程调用。
  * 远程路径的行为不变:分片并发(默认 2),每请求一个 AbortController 超时;单分片失败只跳过该片,
  * **全部**分片失败才算 error;429/503/网络抖动指数退避(最多 2 次、最长 400ms)。
- * 本地路径:ollama 判定分片**有界并发**(2026-12-14:tev1 服务端已是 -np 16;实测默认 2 路最优,args.concurrency 可覆盖、上限 8);
- * 常驻 strands 进程内单前向,恒 1 路串行。两端判定批大小恒 1 题一判(v2.7:chunkSize 不支持配置)。
+ * 本地路径:ollama 判定分片**默认 1 路串行**(2026-12-14 用户裁定:多客户端默认须保守,小显存机可能只 1 槽);
+ * `args.concurrency` 可显式开到 2~8(本机 16GB 实测 2 路 1.3×,但收益不足以让所有客户端承担风险);
+ * 常驻 strands 进程内单前向,恒 1 路。两端判定批大小恒 1 题一判(v2.7:chunkSize 不支持配置)。
  * 返回 {answers, usage, latencyMs(只覆盖已判分片;零判出=null,消费方记 fail/na), endpoint, chunks, failedChunks, retriedChunks, backend, error?}。
  */
 export async function judgeBatch(args = {}) {
@@ -268,15 +269,16 @@ export async function judgeBatch(args = {}) {
     const parsedAll = [];
     let judgeMs = 0; // S16-F1(20261120 夜):延迟只覆盖已判分片——失败分片的快败耗时(冷启动 2-4ms)不得进延迟样本(dm-bench 曾记伪延迟)
     const judgeStart = Date.now();
-    // 分片有界并发(2026-12-14,用户裁定):ollama 侧 tev1 已是 -np 16(--kv-unified),原实现恒串行逐片 await
-    // ⇒ 16 槽只用 1 槽。RX 6800 实测扫描(48 题 × 2 轮,取中位):cc=1 9843ms / cc=2 7380ms(1.36×)/ cc=4 7713ms(1.30×);
-    // 单题延迟 cc=1 208ms → cc=2 304ms → cc=4 621ms。**默认 2** 是吞吐/延迟的转折点,cc≥4 起 GPU 算力饱和、
-    // 只增单题延迟;argv.concurrency 可覆盖(上限 8)。常驻 strands 是进程内单前向,恒 1 路。
-    // 注意:单题热路径(judgeTier/一次一题)并发数被 min(concurrency, chunks.length)=1 钳住,零影响。
+    // 分片并发(2026-12-14,**用户裁定默认恒 1 路**):保留有界 worker 池结构以便显式覆盖,但默认单路——
+    // 软件面向多客户端,小显存机上 Ollama 可能只给 1 槽,此时多路纯排队(墙钟不变、单题延迟翻倍、极端会超时)。
+    // 本机 16GB 实测多路有效:48 题 cc=1 2478ms → cc=2 1965ms(1.26×)、480 题 25494 → 19674ms(1.30×);
+    // 但收益(~1.3×、每日约 45~70s)不足以让小显存机器承担风险,故默认 1。
+    // 需要提速时显式传 args.concurrency=2(上限 8;常驻 strands 恒 1,进程内单前向)。
+    // 注意:单题热路径(judgeTier/一次一题)本就只有 1 片,并发数被 min(concurrency, chunks.length) 钳住。
     const cfgBase = loadConfig({ soft: true });
     const effCfg = config ? { ...cfgBase, ...config } : cfgBase;
     const isOllamaBackend = localBackendOf(effCfg) === 'ollama';
-    const concurrency = Math.max(1, Math.min(isOllamaBackend ? Math.floor(Number(args.concurrency) || 2) : 1, 8));
+    const concurrency = Math.max(1, Math.min(isOllamaBackend ? Math.floor(Number(args.concurrency) || 1) : 1, 8));
     const runChunkTask = async (chunk) => {
       const cStart = Date.now();
       const lr = await judgeLocal({

@@ -94,11 +94,20 @@ export function probeHealth(port = MEMORIX_BG_PORT, timeoutMs = HEALTH_TIMEOUT_M
   });
 }
 
-/** memorix CLI 入口:优先 TokenSaver 内 vendor 包(与 mcp.json 同源),其次 tray 暂存副本。 */
-export function resolveMemorixCliEntry() {
+/** memorix CLI 入口(2026-12-15 修「cli not found」自愈失效):候选与 resolveMemorixCli/resolveMemorixCliForInit 对齐。
+ *  原实现只有 vendor+staged 两个开发态候选——装机布局 vendor 被 extraResources 排除、memorix 随包放在
+ *  resources/node_modules/(packed),守护每次拉起恒 `memorix cli not found`(watchdog.log 12-06 起 758 连败),
+ *  控制面死了拉不活,维护灯恒红。新增 packed 候选:本文件恒在 <resources>/node_modules/code-index/,
+ *  按模块目录后缀自推 resources 根(与 memorixStatus.resolveMemorixCli 同一推导,免调用方接线)。
+ *  moduleDir 注入供单测模拟装机布局。 */
+export function resolveMemorixCliEntry(moduleDir = here) {
   const candidates = [
-    path.join(here, 'vendor', 'memorix', 'node_modules', 'memorix', 'dist', 'cli', 'index.js'),
-    path.join(here, '..', 'tray', 'build', 'memorix-staged', 'node_modules', 'memorix', 'dist', 'cli', 'index.js'),
+    // 装机 packed 布局:resources/node_modules/memorix(dist/cli/index.js)
+    path.join(moduleDir, '..', 'memorix', 'dist', 'cli', 'index.js'),
+    // CLI 本地安装态:code-index/vendor/memorix(init installMemorixLocal 隔离区产物)
+    path.join(moduleDir, 'vendor', 'memorix', 'node_modules', 'memorix', 'dist', 'cli', 'index.js'),
+    // 开发态 tray 暂存副本
+    path.join(moduleDir, '..', 'tray', 'build', 'memorix-staged', 'node_modules', 'memorix', 'dist', 'cli', 'index.js'),
   ];
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
