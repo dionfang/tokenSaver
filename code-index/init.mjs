@@ -58,6 +58,7 @@ import { DEFAULT_CONFIG, DATA_DIR, CONFIG_PATH, PACKED_INSTALL, PROXY_PORT, RESI
 import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
 import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
+import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Claude Desktop MCP 配置路径解析(动态包族名)
 
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -1007,6 +1008,62 @@ export function removeCursorMemorixMcp({ home = os.homedir() } = {}) {
   } catch { return { removed: false }; }
 }
 
+/** 注册 Memorix MCP 到 Claude Desktop(2026-12-15):写 claude_desktop_config.json 的 mcpServers.memorix。
+ *  路径单源=hosts/claude-desktop.mjs 的 resolveClaudeDesktopConfig(动态包族名,新布局 %LOCALAPPDATA%\Claude-Data\
+ *  claude_*\ → 旧布局 %APPDATA%\Claude\ → env.CLAUDE_USER_DATA_DIR 覆盖)。
+ *  Desktop 主界面没有命令钩子(只有内嵌 Code 会话走 ~/.claude/settings.json,由 claude-code 宿主覆盖),故本函数
+ *  只管 MCP;形态与 Cursor/TRAE 同构(标准 {mcpServers:{<name>:{command,args,env}}};Desktop 要求 command 而非 URL)。
+ *  宿主未装(解析不到数据目录)→ 跳过,**不新建目录**(fail-open)。文件不存在 → 新建只含 mcpServers;
+ *  已存在 → 保留 preferences 等全部其他顶层键与他牌 MCP 条目,写前备份 .bak-tokensaver + 原子写;
+ *  非法 JSON 不动。同入口幂等、入口漂移恒刷新(2026-12-05 裁定);CLI 探不到跳过。
+ *  ⚠ Desktop 退出时会回写本文件——写入须在应用未运行时进行,否则会被覆盖。 */
+export function ensureClaudeDesktopMcp({ home = os.homedir(), cli = null, env = process.env, localAppData = null, appData = null } = {}) {
+  const loc = resolveClaudeDesktopConfig({ home, env, localAppData, appData });
+  if (!loc) return { registered: false, note: '无 Claude Desktop 数据目录(宿主未装)', file: null };
+  const { file } = loc;
+  let raw = null;
+  let cfg = {};
+  if (fs.existsSync(file)) {
+    try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { return { registered: false, note: `读失败:${e.message}`, file }; }
+    try { cfg = JSON.parse(raw); } catch { return { registered: false, note: 'Claude Desktop claude_desktop_config.json 非合法 JSON,不动', file }; }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { registered: false, note: 'Claude Desktop 配置非对象,不动', file };
+  }
+  const resolved = cli || resolveMemorixCliForInit();
+  const existing = cfg.mcpServers?.memorix;
+  if (existing && !memorixMcpEntryStale(existing, resolved)) return { registered: true, note: '已注册,不覆盖', file };
+  if (!resolved) return { registered: false, note: 'memorix CLI 未探到,跳过 MCP 注册', file };
+  cfg.mcpServers = cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) ? cfg.mcpServers : {};
+  cfg.mcpServers.memorix = memorixMcpServerEntry(resolved);
+  try {
+    if (raw != null) fs.copyFileSync(file, file + '.bak-tokensaver');
+    const eol = raw == null || raw.endsWith('\n') ? '\n' : '';
+    atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + eol);
+    return { registered: true, note: raw == null ? '已新建 claude_desktop_config.json 并注册 mcpServers.memorix' : (existing ? '入口漂移已刷新 mcpServers.memorix' : '已注册 mcpServers.memorix'), file };
+  } catch (e) { return { registered: false, note: `写失败:${e.message}`, file }; }
+}
+
+/** 摘除 Claude Desktop 端 Memorix MCP 注册(对称清理,uninit 消费):删 mcpServers.memorix。
+ *  preferences 等其余顶层键与他牌条目原样保留;**不删文件**(该文件是宿主活跃配置,含登录态与偏好)。 */
+export function removeClaudeDesktopMcp({ home = os.homedir(), env = process.env, localAppData = null, appData = null } = {}) {
+  const loc = resolveClaudeDesktopConfig({ home, env, localAppData, appData });
+  if (!loc) return { removed: false, file: null };
+  const { file } = loc;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { removed: false, file }; }
+  let cfg;
+  try { cfg = JSON.parse(raw); } catch { return { removed: false, file }; }
+  if (!cfg?.mcpServers?.memorix) return { removed: false, file };
+  delete cfg.mcpServers.memorix;
+  if (cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) && Object.keys(cfg.mcpServers).length === 0) {
+    delete cfg.mcpServers;
+  }
+  try {
+    fs.copyFileSync(file, file + '.bak-tokensaver');
+    atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
+    return { removed: true, file };
+  } catch { return { removed: false, file }; }
+}
+
 /** 卸载 Memorix(阶段A 对称清理,uninit 消费;2026-11-25 本地化:删本地包目录,不碰全局 npm——
  *  用户自装的全局 memorix 属用户环境,不代卸)+删 ~/.memorix/config.toml;数据目录
  *  ~/.memorix/(SQLite 记忆)保留——与 data/「部署卸载≠数据卸载」同口径。fail-open 不阻卸载。 */
@@ -1731,6 +1788,12 @@ log(`\n[3/5] 端口清场 + 后台启动首版索引构建(不等待)`);
       const mcp = ensureHostMcp({ id, home: os.homedir(), entry: resolved ? memorixMcpServerEntry(resolved) : null });
       console.error(`  [${mcp.registered ? 'ok' : 'note'}] Memorix MCP(${HOSTS[id].label}):${mcp.note}`);
     }
+    // Claude Desktop(2026-12-15):与 claude-code 共用一条 per-host 修复链——托盘「Claude Code」行的「修复」
+    // 按钮跑的是 `init.mjs --hooks claude-code`,Desktop 侧 MCP 随之一起修好,不另开参数/IPC。
+    if (hookTools.includes('claude-code')) {
+      const dmcp = ensureClaudeDesktopMcp({ cli: packedCli });
+      console.error(`  [${dmcp.registered ? 'ok' : 'note'}] Memorix MCP(Claude Desktop):${dmcp.note}${dmcp.file ? `(${dmcp.file})` : ''}`);
+    } else console.error('  [note] Memorix MCP(Claude Desktop):本次 --hooks 未含 claude-code,跳过(per-host 修复语义)');
   }
 }
 }

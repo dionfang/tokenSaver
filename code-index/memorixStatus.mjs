@@ -26,6 +26,7 @@ import { resolveLayout, PROXY_PORT, QODER_USER_DIR, OLLAMA_NUM_CTX } from './con
 import { resolveBase, gpuOptions } from './ollamaGuard.mjs'; // 探活请求的加载参数单源(2026-12-05):与 embed/search/warm 同组;ollamaGuard 不 import 本文件,无环
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 import { HOSTS, HOST_IDS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):auto 灯支持方与入口探测单源(init 已传递加载,无环)
+import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Claude Desktop MCP 配置路径解析(2026-12-15;叶子模块,无环)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -317,11 +318,15 @@ export function memorixMcpRegistered({ home = os.homedir() } = {}) {
 }
 
 /** 读各宿主已注册的 memorix MCP 条目(未装/未配/非法 JSON=null)。在位判定与漂移判定共用这一次读取;
- *  Qoder 只看国内版 ~/.qoder-cn(2026-12-04 裁定,国际版目录不参与判定)。 */
-function readHostMcpEntries({ home, appData = path.join(home, 'AppData', 'Roaming') }) {
+ *  Qoder 只看国内版 ~/.qoder-cn(2026-12-04 裁定,国际版目录不参与判定)。
+ *  'claude-desktop'(2026-12-15)是**非注册表键**:Desktop 主界面没有命令钩子,只做 MCP,故不进 HOSTS;
+ *  它的结果由 foldDesktopEntry 折叠进 'claude-code' 键(托盘 Claude Code 行同一盏灯),不单独占键。
+ *  appData/localAppData 可注入供单测(默认 %APPDATA% / %LOCALAPPDATA%)。 */
+function readHostMcpEntries({ home, appData = path.join(home, 'AppData', 'Roaming'), localAppData = path.join(home, 'AppData', 'Local') }) {
   const read = (file, pick) => {
     try { const cfg = JSON.parse(fs.readFileSync(file, 'utf8')); return pick(cfg) || null; } catch { return null; }
   };
+  const desktopLoc = resolveClaudeDesktopConfig({ home, localAppData, appData });
   return {
     zcode: read(path.join(home, '.zcode', 'cli', 'config.json'), (c) => c?.mcp?.servers?.memorix),
     qoder: read(path.join(home, QODER_USER_DIR, 'settings.json'), (c) => c?.mcpServers?.memorix),
@@ -331,6 +336,31 @@ function readHostMcpEntries({ home, appData = path.join(home, 'AppData', 'Roamin
     codex: readCodexMcpEntry(home),
     pi: readJsonMcpEntry(HOSTS.pi.mcpPathOf(home)),
     opencode: readOpencodeMcpEntry(home),
+    // 非注册表键:供 foldDesktopEntry 折叠;同时把解析到的配置文件路径带出去(面板悬停明细用)
+    'claude-desktop': { entry: desktopLoc ? readJsonMcpEntry(desktopLoc.file) : null, file: desktopLoc?.file ?? null, installed: !!desktopLoc },
+  };
+}
+
+/** 把 Claude Desktop 的条目折叠进 claude-code 键(2026-12-15):托盘只有「Claude Code」一行,
+ *  该行的「记忆MCP」灯=CLI 与 Desktop 任一在位即绿、任一在位且漂移即黄。
+ *  返回值仍按 HOST_IDS 出键(8 键形状不变,既有 deepEqual 断言零改动)。 */
+function foldDesktopEntry(entries, valueOf) {
+  const d = entries?.['claude-desktop'];
+  if (!d) return entries;
+  const merged = { ...entries, 'claude-code': valueOf(entries['claude-code'], d.entry) };
+  delete merged['claude-desktop'];
+  return merged;
+}
+
+/** Claude Desktop 侧明细(面板悬停用):present/stale/file/installed。不进 per-host 键集。 */
+export function claudeDesktopMcpDetail({ home = os.homedir(), appData, localAppData, entries = readHostMcpEntries({ home, appData, localAppData }), resolved = null, moduleDir = here } = {}) {
+  const d = entries?.['claude-desktop'] || { entry: null, file: null, installed: false };
+  const cur = resolved || resolveMemorixCliForInit({ moduleDir });
+  return {
+    installed: d.installed === true,
+    file: d.file,
+    present: mcpPresent(d.entry),
+    stale: !!(mcpPresent(d.entry) && cur && memorixMcpEntryStale(d.entry, cur)),
   };
 }
 
@@ -340,9 +370,12 @@ function mcpPresent(entry) {
     && [entry?.command, entry?.url].some((s) => typeof s === 'string' && !!s.trim());
 }
 
-/** per-host MCP 在位判定(阶段C 面板「工具接入状态」用):各宿主独立判,供 per-tool 记忆灯。 */
-export function memorixMcpPerHost({ home = os.homedir(), appData, entries = readHostMcpEntries({ home, appData }) } = {}) {
-  return Object.fromEntries(HOST_IDS.map((id) => [id, mcpPresent(entries[id])]));
+/** per-host MCP 在位判定(阶段C 面板「工具接入状态」用):各宿主独立判,供 per-tool 记忆灯。
+ *  Claude Desktop 折叠进 'claude-code'(CLI 或 Desktop 任一在位即 true),键集仍按 HOST_IDS。 */
+export function memorixMcpPerHost({ home = os.homedir(), appData, localAppData, entries = readHostMcpEntries({ home, appData, localAppData }) } = {}) {
+  // 折叠:Desktop 条目在位 ⇒ claude-code 视为在位(同一盏灯;用户不需区分是 CLI 还是 Desktop 缺配置)
+  const folded = foldDesktopEntry(entries, (cli, desktop) => (mcpPresent(cli) || mcpPresent(desktop) ? (cli || desktop) : (cli ?? desktop)));
+  return Object.fromEntries(HOST_IDS.map((id) => [id, mcpPresent(folded[id])]));
 }
 
 /** per-host MCP 入口漂移(2026-12-05 用户裁定 B 方案):条目在位、但 JS 入口与「修复」将写入的入口不同
@@ -351,10 +384,12 @@ export function memorixMcpPerHost({ home = os.homedir(), appData, entries = read
  *  在开发布局优先 staged,与 init(local 优先)不同步,拿它比会出现「点修复也灭不掉」的假黄。
  *  漂移判定单源=init.memorixMcpEntryStale(恒重接口径)。解析不出 CLI / 条目无 .js 入口(用户自装形态)
  *  ⇒ 不判漂移(fail-open)。resolved 可注入供单测;纯读,不写宿主配置(tray 修复仍走 init.mjs CLI)。 */
-export function memorixMcpStalePerHost({ home = os.homedir(), appData, entries = readHostMcpEntries({ home, appData }), moduleDir = here, resolved = null } = {}) {
+export function memorixMcpStalePerHost({ home = os.homedir(), appData, localAppData, entries = readHostMcpEntries({ home, appData, localAppData }), moduleDir = here, resolved = null } = {}) {
   const cur = resolved || resolveMemorixCliForInit({ moduleDir });
   const stale = (entry) => !!(mcpPresent(entry) && cur && memorixMcpEntryStale(entry, cur));
-  return Object.fromEntries(HOST_IDS.map((id) => [id, stale(entries[id])]));
+  // 折叠:CLI 与 Desktop 任一在位且漂移 ⇒ claude-code 判漂移(点「修复」会一并重接两边)
+  const folded = foldDesktopEntry(entries, (cli, desktop) => (stale(cli) || stale(desktop) ? (cli || desktop) : (cli ?? desktop)));
+  return Object.fromEntries(HOST_IDS.map((id) => [id, stale(folded[id])]));
 }
 
 /** per-host 动态路由 auto 灯(2026-11-28 用户裁定口径重定):
@@ -517,6 +552,21 @@ export function memorixMemoryLlmRaw({ home = os.homedir() } = {}) {
  *  后三者 up=false(灯黄),2xx/400/404(端点在、只是请求形态不对)up=true。
  *  30 分钟 TTL 缓存(与 doctor 缓存同思路;「立即同步」清缓存强制重探)。fail-open:探测自身抛错按 null(不降级灯)。 */
 export const DISTILL_PROBE_CACHE_TTL_MS = 30 * 60 * 1000;
+/** 失败结果短 TTL(2026-12-15 用户裁定):up=false 且属瞬时类(unreachable/server/原因未知)时 60s 即过期,
+ *  下一轮轮询(蒸馏黄灯期 memorix 节拍同步降到 60s,见 tray/src/poller.mjs MX_LAMP_INTERVAL_MS)即真重探,
+ *  引擎重启/冷加载这类瞬时故障一分钟内自愈,不必等用户点「立即同步」。
+ *  quota/auth 属"真坏"(配额恢复以小时计,重探无意义)保持 30min 长 TTL,不被高频重试打爆端点。 */
+export const DISTILL_PROBE_FAIL_CACHE_TTL_MS = 60 * 1000;
+const LONG_TTL_FAIL_REASONS = new Set(['quota', 'auth']);
+/** 失败是否属「瞬时类、值得加快重探」——reason 分类的**单源**(2026-12-15 用户裁定:区分 reason)。
+ *  true  = unreachable/server/原因未知:引擎重启、冷加载这类瞬时故障,配短 TTL(60s)与采集节拍降档
+ *          (tray/src/poller.mjs MX_LAMP_INTERVAL_MS)一分钟内自愈,不必等用户点「立即同步」。
+ *  false = quota/auth:配额恢复以小时计、api_key 坏了重探也无用 ⇒ 长 TTL + 常规节拍,不打爆端点。
+ *  探活结果带 transient 位随快照透出,tray 侧只读不算(架构铁律:核心语义单源在 code-index)。 */
+export const isTransientDistillFailure = (probe) => (probe?.up === false && !LONG_TTL_FAIL_REASONS.has(probe?.reason));
+/** 缓存条目的有效 TTL:up=true 或 quota/auth 失败=30min;其余失败(unreachable/server/无 reason)=60s。 */
+const distillProbeCacheTtl = (probe) => (isTransientDistillFailure(probe)
+  ? DISTILL_PROBE_FAIL_CACHE_TTL_MS : DISTILL_PROBE_CACHE_TTL_MS);
 const QUOTA_RE = /quota|credit|balance|billing|429|402/i;
 export async function probeDistillEndpoint(memoryLlm, { cachePath = null, timeoutMs = 15_000, fetchFn = null, now = Date.now() } = {}) {
   const provider = String(memoryLlm?.provider || '').trim().toLowerCase();
@@ -526,7 +576,11 @@ export async function probeDistillEndpoint(memoryLlm, { cachePath = null, timeou
   if (cachePath) {
     try {
       const j = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      if (j && Number.isFinite(j.at) && now - j.at < DISTILL_PROBE_CACHE_TTL_MS && j.probe) return j.probe;
+      // 2026-12-15:TTL 按缓存内容分档——失败条目(非 quota/auth)60s 即过期,成功与"真坏"仍 30min
+      if (j && Number.isFinite(j.at) && now - j.at < distillProbeCacheTtl(j.probe) && j.probe) {
+        // 旧版本写的缓存无 transient 位 ⇒ 按单源现算补齐,否则升级前的失败记录会被误当"真坏"
+        return { ...j.probe, transient: isTransientDistillFailure(j.probe) };
+      }
     } catch { /* 无缓存/坏缓存 → 真探 */ }
   }
   // 20261210-S14-N1:路径/头/body 三形态按协议分派——旧实现把 response 拼成 {base}/v1/messages +
@@ -561,6 +615,8 @@ export async function probeDistillEndpoint(memoryLlm, { cachePath = null, timeou
   } catch {
     probe = { up: false, reason: 'unreachable', status: null };
   }
+  // transient 位随结果落盘/透出(分类单源 isTransientDistillFailure):tray 侧据此决定是否降采集节拍
+  probe.transient = isTransientDistillFailure(probe);
   if (cachePath) {
     try { fs.mkdirSync(path.dirname(cachePath), { recursive: true }); fs.writeFileSync(cachePath, JSON.stringify({ at: now, probe })); } catch { /* 缓存失败不影响主流程 */ }
   }
@@ -617,6 +673,8 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   const mcpRegistered = Object.values(mcpPerHost).some(Boolean);
   // 入口漂移(2026-12-05 B 方案):期望入口与「修复」写入侧同解析器 ⇒ 灯黄 ⇔ 点修复会改写条目
   const stalePerHost = memorixMcpStalePerHost({ entries });
+  // Claude Desktop 侧明细(2026-12-15):折叠进 claude-code 灯,这里只给面板悬停区分「CLI 缺/Desktop 缺」
+  const claudeDesktopMcp = claudeDesktopMcpDetail({ entries });
   const autoPerHost = await autoRoutePerHost({ dataDir, home });
   // [memory.llm] 蒸馏 LLM 配置回显(2026-11-30 起单源;托盘面板回显用,平铺只读无 key)
   const memoryLlm = memorixMemoryLlmConfig({ home });
@@ -633,7 +691,7 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   const storeReady = probeMemorixStore({ home });
   // 维护 worker 存活(2026-12-06):心跳文件直读,零 spawn;维护灯判据单源
   const worker = probeMemorixWorker({ home });
-  const extra = { mcpPerHost, autoPerHost, stalePerHost, ...(memoryLlm ? { memoryLlm } : {}), ...(distillProbe ? { distillProbe } : {}), ...(perProject ? { perProject } : {}) };
+  const extra = { mcpPerHost, autoPerHost, stalePerHost, claudeDesktopMcp, ...(memoryLlm ? { memoryLlm } : {}), ...(distillProbe ? { distillProbe } : {}), ...(perProject ? { perProject } : {}) };
   if (!cli) return { ...normalizeMemorixStatus({ cli: null, mcpRegistered }), ...extra };
   // 2026-12-05 锁竞争治理(实弹:maintenance 任务因 database is locked 8/8 耗尽):
   // ①status/doctor 并行 spawn——两个独立子进程同时起,墙钟 ≈ max(2.1s,3.2s)≈3.2s,原串行 ≈5.3s;
