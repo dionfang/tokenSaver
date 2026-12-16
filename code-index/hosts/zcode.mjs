@@ -51,22 +51,27 @@ export default {
     resolveV2Dir: ({ home, defaultHome, zcodeV2Dir, resolveZcodeV2Dir }) => zcodeV2Dir
       || (home && home !== defaultHome ? path.join(home, '.zcode', 'v2') : resolveZcodeV2Dir().dir),
 
-    /** 读自定义供应商清单 → 统一条目(原文迁自 snapshotUpstreams 的 ZCode 分支,逐表达式等价)。
+    /** 读自定义供应商清单 → 统一条目(原文迁自 snapshotUpstreams 的 ZCode 分支,逐表达式等价;
+     *  2026-12-16 共享清单重构:providerId 加 zcode: 前缀——qoder:/codex:/pi:/opencode:/tokensaver: 同规则,
+     *  前缀使各源条目在统一清单里全局可辨;`#` 双写转义与 pi/opencode 同规则(# 是合成 id 的组分隔符)。
      *  返回 { providerOrder, providers:[{ providerId, baseUrl(未 trim,引擎统一 trim), apiKey, models(未滤 auto),
      *  enabled, protocolHint:{apiType}, modelEnabled(m) }] }。
-     *  providerOrder=宿主 UI 拖动序原样(String 化、去空,含已不存在的 id);
+     *  providerOrder=宿主 UI 拖动序原样(String 化、去空,含已不存在的 id;快照侧按前缀映射消费);
      *  modelEnabled=单模型开关(config.modelConfigRules.providerModelRules,键 providerId/modelId;无记录默认开)。 */
     readProviders: ({ v2Dir, readJson }) => {
       const pc = readJson(path.join(v2Dir, 'provider_config.json'));
       const rules = pc?.config?.providerConfigRules?.providerRules || [];
       const modelEnabled = new Map();
       for (const x of pc?.config?.modelConfigRules?.providerModelRules || []) {
-        if (x?.providerId && x?.modelId) modelEnabled.set(`${x.providerId}/${x.modelId}`, x.config?.enabled !== false);
+        if (x?.providerId && x?.modelId) modelEnabled.set(`${String(x.providerId).replaceAll('#', '##')}/${x.modelId}`, x.config?.enabled !== false);
       }
       return {
-        providerOrder: (Array.isArray(pc?.config?.providerOrder) ? pc.config.providerOrder : []).map(String).filter(Boolean),
+        providerOrder: (Array.isArray(pc?.config?.providerOrder) ? pc.config.providerOrder : []).map(String).filter(Boolean).map((id) => `zcode:${id.replaceAll('#', '##')}`),
         providers: rules.map((rule) => {
-          const pid = rule.providerId;
+          const pid = `zcode:${String(rule.providerId).replaceAll('#', '##')}`;
+          // 单模型开关查表键仍用**原始 providerId/modelId**(modelConfigRules.providerModelRules 的键不含 zcode: 前缀,
+          // 2026-12-16 前缀只加在快照 providerId 上;查表键误用前缀 pid 会让开关滤除失效,golden 回归曾红)。
+          const rawId = String(rule.providerId);
           return {
             providerId: pid,
             providerName: rule?.providerName != null ? rule.providerName : '', // 客户端显示名(2026-12-12 用户令);缺失空串
@@ -75,7 +80,7 @@ export default {
             models: rule.config?.personalModelIds || rule.models || [],
             enabled: rule.enabled !== false,
             protocolHint: { apiType: rule.config?.api?.type },
-            modelEnabled: (m) => (modelEnabled.has(`${pid}/${m}`) ? modelEnabled.get(`${pid}/${m}`) : true),
+            modelEnabled: (m) => (modelEnabled.has(`${rawId}/${m}`) ? modelEnabled.get(`${rawId}/${m}`) : true),
           };
         }),
       };

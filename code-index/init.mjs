@@ -63,7 +63,7 @@ import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Clau
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae', 'claude-code', 'codex', 'pi', 'opencode'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [host:]r2=模型|品牌(四档主力模型,按工具各自配置;裸档位=各支持方同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [protocol:]r2=模型|品牌(四档主力模型,按模型协议分表 anthropic|openai|openai-responses;裸档位=三协议同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -1298,7 +1298,7 @@ export function modelRoutingScaffold() {
     // **不影响档位归属**(tierOfModel/classifyDifficulty/resolveTier 级联照旧)= 不影响动态路由的调用档位。
     // 未列出的品牌排到所有已列品牌之后;改这里即可覆盖默认序。tier 模式(或四档影子)消费。
     brandPriority: ['glm', 'deepseek', 'qwen', 'minimax', 'kimi', 'grok', 'claude', 'gpt', 'gemini'],
-    // 四档主力模型(2026-11-30 用户需求;2026-12-12 按工具分表):每档可单独配一个先调的主力模型,主力不可用再按上面的品牌优先序走默认链。
+    // 四档主力模型(2026-11-30 用户需求;2026-12-16 按协议分表):每档可单独配一个先调的主力模型,主力不可用再按上面的品牌优先序走默认链。
     // 写法 {zcode:{r1:'模型', r2:'模型@供应商', ...}, qoder:{...}}:外层键=工具(支持 auto 路由的宿主),内层键=档位、
     // 值=模型名(可带 @供应商 钉死一家);留空/不写=该档不设主力。旧全局形态 {r1..r4}(无工具外层键)仍可读:按「双宿主同表」回落。
     // 值写品牌名(如 'glm')=把该档里这个品牌的模型整体提到链头(只重排本档,不从别的档拉模型)。
@@ -1362,6 +1362,8 @@ export function ensureModelRoutingSection(cfg) {
 }
 
 const PRIMARY_MODEL_TIERS = ['r1', 'r2', 'r3', 'r4'];
+/** 主力模型分表的协议轴(2026-12-16 用户裁定:工具分表改模型协议分表;序=modelRoute.mjs PRIMARY_PROTOCOLS 同序)。 */
+const PRIMARY_PROTOCOLS = ['anthropic', 'openai', 'openai-responses'];
 const primaryModelSummary = (table) => (Object.keys(table).length ? Object.entries(table).map(([k, v]) => `${k}=${v}`).join(' ') : '(全部不设)');
 
 /** 品牌优先序校验(2026-12-12 --brand-priority):只重排不增删——集合须与默认 9 品牌完全一致。
@@ -1378,81 +1380,96 @@ export function validateBrandPriority(raw) {
 }
 
 /**
- * --primary-model 参数归一(2026-11-30 用户需求;2026-12-12 按工具分表):
- *   每条可写 `[host:]档位=值`,host ∈ ROUTING_HOST_IDS(zcode|qoder);**裸档位=给全部支持方同款赋值**
- *   (等价旧全局语义,双宿主同写,存量命令行脚本零破坏)。值=模型名(可带 @供应商)或品牌名,去首尾空白;
- *   传空=清掉该档该 host。返回 {host1:{r1..r4}, host2:{...}}(只含非空档);写法不对抛 Error。纯函数可测。
+ * --primary-model 参数归一(2026-11-30 用户需求;2026-12-16 按协议分表——共享模型清单后主力随协议走):
+ *   每条可写 `[protocol:]档位=值`,protocol ∈ PRIMARY_PROTOCOLS(anthropic|openai|openai-responses);
+ *   **裸档位=给全部协议同款赋值**(等价旧全局语义,三协议同写,存量命令行脚本零破坏)。
+ *   值=模型名(可带 @供应商)或品牌名,去首尾空白;传空=清掉该档该协议。
+ *   返回 {protocol1:{r1..r4}, protocol2:{...}}(只含非空档);写法不对抛 Error。纯函数可测。
+ *   ⚠ 前缀解析用第一个冒号(协议名自身不含冒号);旧工具前缀(zcode: 等)显式报错,不静默当协议。
  */
 export function parsePrimaryModelArgs(values) {
   const table = {};
   for (const raw of Array.isArray(values) ? values : []) {
     const s = String(raw ?? '');
     const eq = s.indexOf('=');
-    if (eq <= 0) throw new Error(`--primary-model 要写成 [host:]档位=模型或品牌,如 r2=glm-5.3、zcode:r1=deepseek、qoder:r3=(留空=不设),收到「${s}」`);
+    if (eq <= 0) throw new Error(`--primary-model 要写成 [protocol:]档位=模型或品牌,如 r2=glm-5.3、anthropic:r1=deepseek、openai-responses:r3=(留空=不设),收到「${s}」`);
     const left = s.slice(0, eq).trim();
     const value = s.slice(eq + 1).trim();
-    let host = null;
+    let protocol = null;
     let tier = left;
-    const colon = left.lastIndexOf(':');
+    const colon = left.indexOf(':');
     if (colon >= 0) {
-      host = left.slice(0, colon).toLowerCase();
+      protocol = left.slice(0, colon).toLowerCase();
       tier = left.slice(colon + 1);
     }
-    if (host && !ROUTING_HOST_IDS.includes(host)) throw new Error(`--primary-model 工具名只能是 ${ROUTING_HOST_IDS.join('|')}(支持 auto 动态路由的工具),收到「${s}」`);
+    if (protocol && !PRIMARY_PROTOCOLS.includes(protocol)) {
+      throw new Error(protocol && ROUTING_HOST_IDS.includes(protocol)
+        ? `--primary-model 已改按协议分表(2026-12-16),工具前缀 ${protocol}: 不再支持;协议只能是 ${PRIMARY_PROTOCOLS.join('|')},收到「${s}」`
+        : `--primary-model 协议只能是 ${PRIMARY_PROTOCOLS.join('|')},收到「${s}」`);
+    }
     if (!PRIMARY_MODEL_TIERS.includes(tier.toLowerCase())) throw new Error(`--primary-model 档位只能是 r1|r2|r3|r4,收到「${s}」`);
     if (/[\x00-\x1f]/.test(value) || value.length > 120) throw new Error(`--primary-model ${tier} 的取值不合法(不能有控制字符,最长 120 字符)`);
-    const hosts = host ? [host] : ROUTING_HOST_IDS;
-    for (const h of hosts) {
-      if (!table[h]) table[h] = {};
+    const protocols = protocol ? [protocol] : PRIMARY_PROTOCOLS;
+    for (const p of protocols) {
+      if (!table[p]) table[p] = {};
       // 空值保留为 ''(显式「清该档」标记):applyPrimaryModels 只遍历表里存在的键,直接删掉会让清档语义丢失
-      table[h][tier.toLowerCase()] = value;
+      table[p][tier.toLowerCase()] = value;
     }
   }
   return table;
 }
 
 /**
- * 把 --primary-model 的分表并进 modelRouting(2026-12-12 按工具分表):
- *   primaryModels 落盘形态 = { zcode:{r1..r4}, qoder:{r1..r4} }(新形态);
- *   旧全局形态 {r1..r4} 读入时按「双宿主同表」向外展开(一次显式写入即迁移为新形态,代理侧行为不变)。
- *   **按 host+档合并**:传了非空值写入、传空清除、没传的档原样保留;各宿主独立,互不冲掉。
+ * 把 --primary-model 的分表并进 modelRouting(2026-12-16 按协议分表):
+ *   primaryModels 落盘形态 = { anthropic:{r1..r4}, openai:{r1..r4}, 'openai-responses':{r1..r4} }(新形态);
+ *   旧形态读入时向外展开(一次显式写入即迁移为新形态,代理侧行为不变):
+ *   - 扁平 {r1..r4} = 协议无关老全局表 ⇒ 三协议同表(primaryModelsForProtocol 同口径回落);
+ *   - 工具分表 {zcode:{...},...}(2026-12-12 形态)⇒ 回落 zcode 子表(原双端同表口径)。
+ *   **按协议+档合并**:传了非空值写入、传空清除、没传的档原样保留;各协议独立,互不冲掉。
  * 现表先归一(只认 r1..r4 的非空字符串),归一后同值=未变更(不重写文件)。返回 {modelRouting, changed, summary}。纯函数可测。
  */
 export function applyPrimaryModels(modelRouting, table) {
   const base = modelRouting && typeof modelRouting === 'object' && !Array.isArray(modelRouting) ? modelRouting : {};
   const raw = base.primaryModels && typeof base.primaryModels === 'object' && !Array.isArray(base.primaryModels) ? base.primaryModels : {};
-  // 旧全局形态识别:顶层键全 ∈ 档位键(无宿主键)⇒ 双宿主同表(primaryModelsForHost 同口径回落)
-  const legacy = Object.keys(raw).length > 0 && !Object.keys(raw).some((k) => ROUTING_HOST_IDS.includes(k));
-  const prev = {}; // 映射前视图(只含真实配置的宿主;未配的宿主=空表)
-  for (const h of [...ROUTING_HOST_IDS]) {
-    const per = (legacy ? raw : raw[h]) && typeof (legacy ? raw : raw[h]) === 'object' ? (legacy ? raw : raw[h]) : {};
+  const keys = Object.keys(raw);
+  // 旧形态识别(与 primaryModelsForProtocol 同口径):扁平=顶层键全 ∈ 档位键;工具分表=顶层键含宿主名。
+  const isFlat = keys.length > 0 && keys.every((k) => PRIMARY_MODEL_TIERS.includes(String(k).toLowerCase()));
+  const isPerHost = !isFlat && keys.some((k) => ROUTING_HOST_IDS.includes(k));
+  const sourceOf = (p) => {
+    if (isFlat) return raw;
+    if (isPerHost) return raw.zcode && typeof raw.zcode === 'object' ? raw.zcode : {};
+    return raw[p] && typeof raw[p] === 'object' ? raw[p] : {};
+  };
+  const prev = {}; // 映射前视图(只含真实配置的协议;未配的协议=空表)
+  for (const p of PRIMARY_PROTOCOLS) {
+    const per = sourceOf(p);
     for (const [k, v] of Object.entries(per)) {
       const t = String(k).toLowerCase();
-      if (PRIMARY_MODEL_TIERS.includes(t) && typeof v === 'string' && v.trim()) (prev[h] = prev[h] || {})[t] = v.trim();
+      if (PRIMARY_MODEL_TIERS.includes(t) && typeof v === 'string' && v.trim()) (prev[p] = prev[p] || {})[t] = v.trim();
     }
   }
   const next = {}; // 目标视图
-  for (const h of ROUTING_HOST_IDS) next[h] = { ...(prev[h] || {}) };
-  for (const [h, sub] of Object.entries(table || {})) {
-    if (!ROUTING_HOST_IDS.includes(h)) continue;
+  for (const p of PRIMARY_PROTOCOLS) next[p] = { ...(prev[p] || {}) };
+  for (const [p, sub] of Object.entries(table || {})) {
+    if (!PRIMARY_PROTOCOLS.includes(p)) continue;
     for (const t of Object.keys(sub)) {
-      if (sub[t] && String(sub[t]).trim()) next[h][t] = String(sub[t]).trim();
-      else delete next[h][t]; // 空串=显式清该档该 host
+      if (sub[t] && String(sub[t]).trim()) next[p][t] = String(sub[t]).trim();
+      else delete next[p][t]; // 空串=显式清该档该协议
     }
   }
-  const perHostPlain = {};
-  for (const h of ROUTING_HOST_IDS) {
+  const perProtocolPlain = {};
+  for (const p of PRIMARY_PROTOCOLS) {
     const ordered = {};
-    for (const t of PRIMARY_MODEL_TIERS) if (next[h] && next[h][t]) ordered[t] = next[h][t];
-    perHostPlain[h] = ordered;
+    for (const t of PRIMARY_MODEL_TIERS) if (next[p] && next[p][t]) ordered[t] = next[p][t];
+    perProtocolPlain[p] = ordered;
   }
   const prevPlain = {};
-  for (const h of ROUTING_HOST_IDS) prevPlain[h] = {};
-  for (const h of ROUTING_HOST_IDS) {
-    for (const t of PRIMARY_MODEL_TIERS) if (prev[h] && prev[h][t]) prevPlain[h][t] = prev[h][t];
+  for (const p of PRIMARY_PROTOCOLS) prevPlain[p] = {};
+  for (const p of PRIMARY_PROTOCOLS) {
+    for (const t of PRIMARY_MODEL_TIERS) if (prev[p] && prev[p][t]) prevPlain[p][t] = prev[p][t];
   }
-  const summary = ROUTING_HOST_IDS.map((h) => `${h}:${primaryModelSummary(perHostPlain[h])}`).join('; ');
-  return { modelRouting: { ...base, primaryModels: perHostPlain }, changed: JSON.stringify(prevPlain) !== JSON.stringify(perHostPlain), summary };
+  const summary = PRIMARY_PROTOCOLS.map((p) => `${p}:${primaryModelSummary(perProtocolPlain[p])}`).join('; ');
+  return { modelRouting: { ...base, primaryModels: perProtocolPlain }, changed: JSON.stringify(prevPlain) !== JSON.stringify(perProtocolPlain), summary };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

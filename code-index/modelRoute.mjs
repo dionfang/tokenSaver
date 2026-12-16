@@ -548,19 +548,23 @@ export function normalizePrimaryModels(primaryModels) {
 }
 
 /**
- * 按宿主取主力模型配置(2026-12-12 用户裁定:主力模型按 agent 工具各自独立,auto 档不跨工具路由)。
- *  新形态:primaryModels = { zcode: {r1..r4}, qoder: {r1..r4}, ... }——每宿主只看自己的子表,互不可见。
- *  旧全局形态:{r1..r4}(顶层键全 ∈ 档位键)同表回落,**只读兼容,不落盘迁移**,且回落仅限
- *  legacyRoutingHost(zcode/qoder 原双宿主);pi/opencode 不回退,取空表——
- *  既有用户配置零行为变化;下一次任一宿主显式保存后自然切为新形态。
- *  host 须 ∈ ROUTING_HOSTS(不支持路由的宿主无主力语义);未知 host 取空表。
+ * 按协议取主力模型配置(2026-12-16 用户裁定:共享模型清单后主力模型改按**模型协议**分表——
+ * 各端只按参数配置选中的协议筛可路由清单,主力钉档随协议走,Codex 恒 openai-responses)。
+ *  新形态:primaryModels = { anthropic: {r1..r4}, openai: {r1..r4}, 'openai-responses': {r1..r4} }——每协议只看自己的子表。
+ *  旧形态只读兼容,**不落盘迁移**:
+ *   - 扁平 {r1..r4}(顶层键全 ∈ 档位键)= 协议无关的老全局表,各协议同表回落(2026-11-30 原语义);
+ *   - 工具分表 {zcode:{...}, qoder:{...}}(2026-12-12 形态)仅 zcode/qoder 回落同表(legacyRoutingHost 口径),其余协议取空表。
+ *  下一次任一协议显式保存后自然切为新形态。
  */
-export function primaryModelsForHost(primaryModels, host) {
-  if (!ROUTING_HOSTS.includes(host) || !primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return normalizePrimaryModels(null);
+export function primaryModelsForProtocol(primaryModels, protocol) {
+  if (!primaryModels || typeof primaryModels !== 'object' || Array.isArray(primaryModels)) return normalizePrimaryModels(null);
   const keys = Object.keys(primaryModels);
+  if (keys.some((k) => PROTOCOL_ALIASES[String(k).toLowerCase()])) return normalizePrimaryModels(primaryModels[protocol]);
+  const isFlat = keys.length > 0 && keys.every((k) => [`R1`, `R2`, `R3`, `R4`].includes(String(k).toUpperCase()));
+  if (isFlat) return normalizePrimaryModels(primaryModels);
   const isPerHost = keys.some((k) => ROUTING_HOSTS.includes(k));
-  if (isPerHost) return normalizePrimaryModels(primaryModels[host]);
-  return normalizePrimaryModels(legacyRoutingHost(host) ? primaryModels : null);
+  if (isPerHost) return normalizePrimaryModels(legacyRoutingHost('zcode') ? primaryModels.zcode : null); // 原双端同表 → 回落 zcode 子表
+  return normalizePrimaryModels(null);
 }
 
 function tierOptsOf(modelTiers, lightSuffixes) {
@@ -672,19 +676,23 @@ export function resolvePrimaryModels(upstreams, { brandPriority = DEFAULT_BRAND_
   return out;
 }
 
+/** 主力模型分表的协议轴(2026-12-16 用户裁定:工具分表改模型协议分表;序=页面 tab 序)。 */
+export const PRIMARY_PROTOCOLS = ['anthropic', 'openai', 'openai-responses'];
+
 /**
  * 主力模型配置页数据(托盘「参数配置 → 主力模型配置」经 CLI `--primary-options` 消费;2026-11-30):只读,不改任何文件。
- *  2026-12-12 用户裁定改形:主力模型按 agent 工具各自独立配置——
- *   host='all' → {host:'all', hosts:[{id,label,primaries,tiers,models,resolved,chains}…(按 ROUTING_HOSTS 序)],
+ *  2026-12-16 用户裁定改形:共享模型清单后主力模型按**模型协议**分表——
+ *   protocol='all' → {protocol:'all', protocols:[{id,label,primaries,tiers,models,resolved,chains}…(按 PRIMARY_PROTOCOLS 序)],
  *                 brandPriority, defaultBrandPriority}(页面 tab/品牌排序页数据);
- *   host=<单宿主> → 该宿主自己的 {host, primaries,tiers,models,resolved,chains, brandPriority}(primaries/models 都只含该宿主)。
+ *   protocol=<单协议> → 该协议自己的 {protocol, primaries,tiers,models,resolved,chains, brandPriority}
+ *                 (models=共享池里声明该协议的条目;protocols 为空的未知协议条目宽松入列,与转发同口径)。
  *   brandPriority=生效数组(配置误配时回落默认),defaultBrandPriority=9 品牌默认序(品牌排序页的对照/恢复)。
- *   host 列表单源自 ROUTING_HOSTS + 宿主规格 label(core 只引叶子规格,不引注册表整表)。
  */
-export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode', upstreamsFile = null } = {}) {
+export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'anthropic', upstreamsFile = null } = {}) {
   const c = cfg || readJson(path.join(dataDir, 'code-index.config.json')) || {};
   const mr = c.modelRouting || {};
   const snap = readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json'));
+  const shared = upstreamsForHost(snap); // 共享清单:全量 providers(2026-12-16)
   const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length === DEFAULT_BRAND_PRIORITY.length
     ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
   const tco = tierClassifyOptions(c, dataDir);
@@ -694,17 +702,14 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode',
     providerPriority: mr.providerPriority || [],
     aliases: mr.aliases,
   };
-  const perHost = {
-    brandPriority,
-  };
-  const hostEntry = (h, merged) => {
+  const protocolEntry = (p) => {
     const opts = {
       ...baseOpts,
-      providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(snap?.providerOrder?.[h]) ? snap.providerOrder[h] : []),
+      providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(snap?.providerOrder || {}).flat(),
     };
-    const pool = routablePool(merged, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes));
-    const pm = primaryModelsForHost(mr.primaryModels, h);
-    const def = deriveTierChains(merged, { ...opts, primaryModels: null });
+    const pool = routablePool(shared, [p], tierOptsOf(tco.modelTiers, tco.lightSuffixes));
+    const pm = primaryModelsForProtocol(mr.primaryModels, p);
+    const def = deriveTierChains(shared, { ...opts, primaryModels: null });
     const tiers = {};
     for (const t of TIER_ORDER_DESC) {
       const brands = [];
@@ -715,29 +720,25 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, host = 'zcode',
       tiers[t.toLowerCase()] = { models: def[t.toLowerCase()], brands };
     }
     const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
-    const providerNameOf = (pid) => String(merged?.providers?.[pid]?.providerName || ''); // 客户端显示名(2026-12-12 用户令;Qoder 空串)
+    const providerNameOf = (pid) => String(shared?.providers?.[pid]?.providerName || ''); // 客户端显示名(2026-12-12 用户令;Qoder 空串)
     const models = pool
       .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
       .map((x) => ({ model: x.modelId, provider: x.providerId, providerName: providerNameOf(x.providerId), tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
     const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
     return {
-      id: h,
-      label: HOST_LABELS[h] || h,
+      id: p,
+      label: p,
       primaries: lower(pm),
       tiers,
       models,
-      resolved: lower(resolvePrimaryModels(merged, { ...opts, primaryModels: pm })),
-      chains: deriveTierChains(merged, { ...opts, primaryModels: pm }),
+      resolved: lower(resolvePrimaryModels(shared, { ...opts, primaryModels: pm })),
+      chains: deriveTierChains(shared, { ...opts, primaryModels: pm }),
     };
   };
-  if (host === 'all') {
-    const hosts = ROUTING_HOSTS.map((h) => {
-      const merged = upstreamsForHost(snap, h); // 单宿主池:各 tab 候选=该工具自己的模型
-      return hostEntry(h, merged);
-    });
-    return { host, hosts, ...perHost, defaultBrandPriority: DEFAULT_BRAND_PRIORITY };
+  if (protocol === 'all') {
+    return { protocol, protocols: PRIMARY_PROTOCOLS.map((p) => protocolEntry(p)), brandPriority, defaultBrandPriority: DEFAULT_BRAND_PRIORITY };
   }
-  return hostEntry(host, upstreamsForHost(snap, host));
+  return protocolEntry(PRIMARY_PROTOCOLS.includes(String(protocol)) ? protocol : 'anthropic');
 }
 
 /**
@@ -1097,17 +1098,16 @@ export function providerBelongsToHost(provider, host) {
 }
 
 /**
- * 按请求宿主过滤路由清单。旧快照无 host 标签的条目仅原双端通用;
- * ingress 数组同步过滤,只留本宿主存活条目。
- * 2026-11-24 起单源于此(查询端 doctor/CLI 与代理转发端同口径,doctor 合并池展示问题即此修复)。
+ * 路由清单解析(2026-12-16 用户裁定重构:**共享模型清单**——所有 auto 宿主共用同一份
+ * proxy-upstreams.json,不再按宿主过滤;协议筛选由代理请求链路按 config.autoProtocol 完成,
+ * Codex 例外恒 openai-responses)。
+ *  本函数保留原签名作兼容入口(查询端 doctor/CLI/测试同口径),恒返回全量 providers;
+ *  host 参数仅作审计标签,不参与过滤。ingress 数组原样保留(入口继承语义见 snapshotUpstreams)。
  */
-export function upstreamsForHost(upstreams, host) {
-  const providers = {};
-  for (const [pid, p] of Object.entries(upstreams?.providers || {})) {
-    if (providerBelongsToHost(p, host)) providers[pid] = p;
-  }
+export function upstreamsForHost(upstreams, host = null) {
+  const providers = { ...(upstreams?.providers || {}) };
   const ingress = (Array.isArray(upstreams?.ingress) ? upstreams.ingress : []).filter((pid) => Object.hasOwn(providers, pid));
-  return { ...(upstreams || { providers: {} }), providers, ingress };
+  return { ...(upstreams || { providers: {} }), providers, ingress, poolHost: host || null };
 }
 
 // ---------- inventory 收集(best-effort) ----------
@@ -1361,22 +1361,24 @@ export function scoreGoldenDual({ dataDir = DATA_DIR, goldenFile = null, classif
 
 // ---------- doctor ----------
 
-export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentModel = null, upstreamsFile = null, host = 'zcode' } = {}) {
+export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentModel = null, upstreamsFile = null, host = 'zcode', protocol = null } = {}) {
   const c = cfg || readJson(path.join(dataDir, 'code-index.config.json')) || {};
   const mr = c.modelRouting || {};
   const health = readHealth(dataDir);
   const inventory = collectInventory(home);
   const vec = loadVectors(dataDir);
   // 代理可达性用同一份快照、同一条判定(isProxyReachable),避免"doctor 说能解析、代理说不可达"(H2)
-  // 双端隔离(2026-11-24):报告口径与代理转发端同源——只看本宿主(--host)的条目,不再合并池展示
-  const upstreams = upstreamsForHost(readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json')), host);
+  // 共享清单(2026-12-16):报告口径与代理转发端同源——全量 providers,协议筛选按 protocol 参数(缺省取 config.autoProtocol)
+  const snap = readUpstreamsSnapshot(upstreamsFile || path.join(dataDir, 'routing', 'proxy-upstreams.json'));
+  const upstreams = upstreamsForHost(snap, host);
+  const docProtocol = protocol || String(c.autoProtocol || 'anthropic');
   // 四档链与代理端同口径:从快照按 tierOfModel 派生(brandPriority 用配置覆盖默认);role 人工链已废(2026-11-03)
   const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
   // 同名取序(2026-11-05):providerPriority(配置)优先,未进表的同名供应商按快照采集的 providerOrder
-  // (宿主 UI 拖动序;Qoder 端=设置文件键序)排;报告口径=--host(默认 zcode)。配置同键 providerOrder 可覆盖快照序。
-  const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[host]) ? upstreams.providerOrder[host] : []);
-  // 主力模型(2026-11-30;2026-12-12 按宿主分表)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
-  const primaryModels = primaryModelsForHost(mr.primaryModels, host);
+  // (宿主 UI 拖动序;Qoder 端=设置文件键序)排;共享清单后取序合并各宿主序。配置同键 providerOrder 可覆盖快照序。
+  const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(upstreams?.providerOrder || {}).flat();
+  // 主力模型(2026-11-30;2026-12-16 按协议分表)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
+  const primaryModels = primaryModelsForProtocol(mr.primaryModels, docProtocol);
   const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases });
   const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels });
   const snapInventory = inventoryFromUpstreams(upstreams);
@@ -1401,7 +1403,7 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
     if (p.found) continue;
     proxyWarnings.push(p.kind === 'brand'
       ? `${t} 主力品牌 ${p.want} 在本档默认链里没有模型 ⇒ 该档链不变(品牌主力只把本档的该品牌模型提到链头,不从别的档拉模型;要用别档的模型请写模型全名)`
-      : `${t} 主力模型 ${p.want} 在可路由池里找不到(不在本宿主快照 / 无 key / 已禁用 / 非对话模型)⇒ 该档回落默认优先级链;核对 modelRouting.primaryModels.${t.toLowerCase()} 与快照里的模型名`);
+      : `${t} 主力模型 ${p.want} 在可路由池里找不到(不在共享清单 / 无 key / 已禁用 / 非对话模型)⇒ 该档回落默认优先级链;核对 modelRouting.primaryModels.${t.toLowerCase()} 与快照里的模型名`);
   }
   // 同名多挂提示(2026-11-03 用户场景:多 Token Plan、同名模型不同额度):同名模型挂多个**可用**
   // 供应商(有 key、enabled)且未配 providerPriority 时,同名取序=快照键序——doctor 把它点名,
@@ -1417,11 +1419,11 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
     byModel.get(k).add(m.providerId);
   }
   const priority = Array.isArray(mr.providerPriority) ? mr.providerPriority : [];
-  const uiOrder = Array.isArray(upstreams?.providerOrder?.[host]) ? upstreams.providerOrder[host] : [];
+  const uiOrder = Object.values(upstreams?.providerOrder || {}).flat();
   if (!priority.length) {
     for (const [model, pids] of [...byModel.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       if (pids.size > 1) {
-        sameNameNotes.push(`模型 ${model} 挂多供应商(${[...pids].sort().join(',')})且未配 modelRouting.providerPriority——同名取序=${uiOrder.length ? `${host === 'qoder' ? '设置文件键序' : '宿主 UI 拖动序'}(快照 providerOrder)` : '快照键序'};要显式改序,把想先调的供应商写进 providerPriority(或 providerOrder 覆盖 UI 序),或在链里用 模型@供应商 钉死`);
+        sameNameNotes.push(`模型 ${model} 挂多供应商(${[...pids].sort().join(',')})且未配 modelRouting.providerPriority——同名取序=${uiOrder.length ? '宿主 UI 拖动序/设置文件键序(快照 providerOrder 合并)' : '快照键序'};要显式改序,把想先调的供应商写进 providerPriority(或 providerOrder 覆盖 UI 序),或在链里用 模型@供应商 钉死`);
       }
     }
   }
@@ -1554,12 +1556,12 @@ async function cli(argv) {
     const currentModel = cur.includes('/') ? { providerId: cur.split('/')[0], modelId: cur.split('/')[1] } : null;
     const cfg = readJson(path.join(dataDir, 'code-index.config.json')) || {};
     const mr = cfg.modelRouting || {};
-    // 双端隔离(2026-11-24):与 doctor 同口径——只看 --host 宿主的条目
+    // 共享清单(2026-12-16):与 doctor 同口径——全量 providers,协议筛选按 --protocol(缺省 config.autoProtocol)
     const upstreams = upstreamsForHost(readUpstreamsSnapshot(path.join(dataDir, 'routing', 'proxy-upstreams.json')), val('--host', 'zcode'));
     const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
-    const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : (Array.isArray(upstreams?.providerOrder?.[val('--host', 'zcode')]) ? upstreams.providerOrder[val('--host', 'zcode')] : []);
-    // 主力模型按宿主分表(2026-12-12):--resolve 口径与代理端一致,只吃本宿主子表
-    const primaryModels = primaryModelsForHost(mr.primaryModels, val('--host', 'zcode'));
+    const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(upstreams?.providerOrder || {}).flat();
+    // 主力模型按协议分表(2026-12-16):--resolve 口径与代理端一致,只吃 --protocol(缺省 config.autoProtocol)子表
+    const primaryModels = primaryModelsForProtocol(mr.primaryModels, val('--protocol', String(readJson(path.join(dataDir, 'code-index.config.json'))?.autoProtocol || 'anthropic')));
     // 链条目钉死供应商(2026-11-24) + 同名跨家取序口径与代理端同源
     const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
     console.log(JSON.stringify(r));
@@ -1588,8 +1590,8 @@ async function cli(argv) {
     return;
   }
   if (has('--primary-options')) {
-    // 主力模型配置页数据(托盘「主力模型配置」消费,2026-11-30):单行 JSON、只读;--host all=合并各宿主的可路由池
-    console.log(JSON.stringify(primaryOptions({ dataDir, host: val('--host', 'zcode') })));
+    // 主力模型配置页数据(托盘「主力模型配置」消费,2026-11-30):单行 JSON、只读;--protocol all=三协议分表
+    console.log(JSON.stringify(primaryOptions({ dataDir, protocol: val('--protocol', 'anthropic') })));
     return;
   }
   if (has('--doctor')) {
@@ -1635,7 +1637,7 @@ async function cli(argv) {
     }, null, 1));
     return;
   }
-  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--host zcode|qoder|pi|opencode] | --primary-options [--host zcode|qoder|pi|opencode|all] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
+  console.error('用法: node modelRoute.mjs --build-vectors | --classify [--l2] "<prompt>" | --shadow-async --prompt <b64> | --resolve --tier R3 [--current p/m] [--protocol anthropic|openai|openai-responses] | --score-golden [--golden 文件] | --score-golden-tier [--golden 文件] | --doctor [--current p/m] [--protocol anthropic|openai|openai-responses] | --primary-options [--protocol anthropic|openai|openai-responses|all] | --kpi [--usage 文件] | --health-mark <provider/model> | --health-clear <key> | --health-list');
   process.exit(1);
 }
 

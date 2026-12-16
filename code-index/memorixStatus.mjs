@@ -419,16 +419,18 @@ export async function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT,
   try {
     snap = JSON.parse(fs.readFileSync(path.join(dir, 'routing', 'proxy-upstreams.json'), 'utf8'));
   } catch { snap = null; }
-  // 快照里有「带 Key 且启用」的可路由供应商的宿主(仅支持方计入)
-  const hostHas = {};
-  for (const p of Object.values(snap?.providers || {})) {
-    if (p?.enabled === false || typeof p?.apiKey !== 'string' || !p.apiKey.trim()) continue;
-    // 快照生成时会剔除虚拟档及停用的模型,空池不能只凭 Key 亮绿。
-    if (!Array.isArray(p.models) || !p.models.some((m) => typeof m === 'string' && m.trim() && !isAutoModelName(m))) continue;
-    if (typeof p.baseUrl !== 'string' || !p.baseUrl.trim()) continue;
-    const h = p?.host;
-    if (AUTO_SUPPORTED.includes(h)) hostHas[h] = true;
-  }
+  // 共享模型清单(2026-12-16):快照里有「带 Key 且启用」的可路由供应商 ⇒ 全部支持方灯口径共享
+  // (不再按 host 标签分宿主——各端只按参数配置选中的协议筛清单,协议筛选属代理请求链路,灯不重算)。
+  const poolHas = (() => {
+    for (const p of Object.values(snap?.providers || {})) {
+      if (p?.enabled === false || typeof p?.apiKey !== 'string' || !p.apiKey.trim()) continue;
+      // 快照生成时会剔除虚拟档及停用的模型,空池不能只凭 Key 亮绿。
+      if (!Array.isArray(p.models) || !p.models.some((m) => typeof m === 'string' && m.trim() && !isAutoModelName(m))) continue;
+      if (typeof p.baseUrl !== 'string' || !p.baseUrl.trim()) continue;
+      return true;
+    }
+    return false;
+  })();
   // auto 虚拟入口是否在位(用户口径:入口在位才算「接入了 auto」):各宿主 HostSpec.routing.hasAutoEntry 判定
   // (ZCode=provider_config.json 的 providerRules 含 auto 名;Qoder=settings.json 的 providers 含 auto 模型名),
   // 核心能力经 ctx 注入;读不到 ⇒ 视为未注入。次序=注册表序(zcode 先于 qoder),与迁移前一致。
@@ -446,7 +448,7 @@ export async function autoRoutePerHost({ dataDir = null, proxyPort = PROXY_PORT,
   }
   for (const h of AUTO_SUPPORTED) {
     if (!autoEntry[h]) { out[h] = 'yellow'; continue; }        // 未注入 auto 入口(点「修复」可补)
-    if (!hostHas[h]) { out[h] = 'yellow'; continue; }          // 未配置可路由的供应商
+    if (!poolHas) { out[h] = 'yellow'; continue; }             // 共享清单无可路由供应商
     out[h] = proxyUp ? 'green' : 'red';                        // 代理离线=红
   }
   return out; // 不在 AUTO_SUPPORTED 的宿主保持 absent(灰)=不支持 auto 档动态模型路由

@@ -61,13 +61,14 @@ import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
 import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122)
-import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForHost, providerBelongsToHost } from './modelRoute.mjs';
+import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForProtocol, providerBelongsToHost } from './modelRoute.mjs';
 import { promptKey } from './buildExemplars.mjs'; // v2 证据采集:proxy 账本行带 pkey,与影子/黄金集同口径 join
 import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS } from './decisionModel.mjs'; // v3 档案制(2026-11-09):rRef 本地路径门槛/窗口按被选模型档案标定
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
-import { isAutoModelName, normalizeAutoModel, resolveZcodeV2Dir } from './virtualProvider.mjs';
+import { isAutoModelName, normalizeAutoModel, normalizeAutoProtocol, resolveZcodeV2Dir } from './virtualProvider.mjs';
 import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):快照引擎按路由支持方读各宿主供应商清单;注册表与规格均为叶子,无环
 import { validPoolProvider } from './codexPool.mjs'; // Codex auto 池条目合法性(readProviders 与 catalog 共用同一谓词,下拉模型≡可路由模型)
+import { readTokensaverProviders, validTokensaverProvider, TOKENSAVER_PROVIDERS_FILE } from './tokensaverPool.mjs'; // TokenSaver 独立自定义模型源(2026-12-16):统一清单第二来源
 import { createShutdownGuard, SHUTDOWN_AUTH_TOKEN } from './shutdownToken.mjs'; // 控制通道鉴权单源(2026-12-04 S1-N1):/health 环回门 + /shutdown 令牌门
 
 const self = fileURLToPath(import.meta.url);
@@ -79,6 +80,11 @@ const UPSTREAMS_FILE = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
  *  无 model_catalog_url 时下拉回落 OpenAI 模型,选不到 auto)。 */
 const CODEX_POOL_FILE = path.join(DATA_DIR, 'routing', 'codex-pool.json');
 const CODEX_CATALOG_FILE = path.join(DATA_DIR, 'routing', 'codex-catalog.json');
+export { CODEX_POOL_FILE, CODEX_CATALOG_FILE }; // 测试密闭注入用(snapshotUpstreams 的 poolFile 缺省即此文件)
+/** 共享池协议筛选单源(2026-12-16 用户裁定):请求宿主 → auto 池协议。
+ *  Codex 例外恒 openai-responses(其入站只有 responses 协议,池也只调度 responses);
+ *  其余宿主按 config.autoProtocol(参数配置选中的协议),缺省 anthropic。 */
+const POOL_PROTOCOL_OF_HOST = { codex: 'openai-responses' };
 const PROXY_USAGE_LOG = path.join(DATA_DIR, 'usage', 'proxy-usage.jsonl');
 
 function num(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
@@ -1009,7 +1015,7 @@ export function prunePhases(state, now = Date.now(), { idleMs = PHASE_IDLE_MS, m
  * 核心能力经 ctx 注入规格文件(readJson/resolveZcodeV2Dir):规格是叶子模块,不反向 import 核心(防环)。
  */
 
-export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [], poolFile = CODEX_POOL_FILE } = {}) {
+export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [], poolFile = CODEX_POOL_FILE, tokensaverProvidersFile = TOKENSAVER_PROVIDERS_FILE } = {}) {
   // 旧快照:入口供应商的继承源(生产路径=snapshot-refresh 先把旧快照拷到临时文件再调本函数;首装无快照 ⇒ 空表)
   const old = readJson(outFile) || { providers: {} };
   const providers = {};
@@ -1018,6 +1024,14 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
   // 核心能力注入宿主规格(规格文件是叶子模块,不 import 核心):readJson(对象|null)/resolveZcodeV2Dir(→{dir})/defaultHome
   const ctx = { home, defaultHome: HOME, zcodeV2Dir, readJson, resolveZcodeV2Dir };
   const entries = [];
+  const tsEntries = readTokensaverProviders({ file: tokensaverProvidersFile });
+  // TokenSaver 独立自定义模型源(2026-12-16):tokensaver-providers.json 的条目也汇入统一清单
+  // (host:'tokensaver' 仅审计标签,不再参与过滤——共享清单后所有 auto 宿主共用同一份 providers)。
+  // 文件缺失/损坏 ⇒ fail-open 零条目,不阻断宿主清单采集。providerOrder 键恒存在(空=无源,与双端「未装不生成」不同)。
+  for (const e of tsEntries) {
+    entries.push({ host: 'tokensaver', e });
+  }
+  providerOrder.tokensaver = tsEntries.map((e) => e.providerId);
   for (const id of ROUTING_HOST_IDS) {
     const routing = HOSTS[id].routing;
     // 某一端配置损坏时只保留它上一次成功的清单,不能阻止另一端合法清空。
@@ -1032,6 +1046,7 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     }
     // 未安装的可选宿主不生成空排序键,旧双端快照保持原形。
     if (routing.configExists && !routing.configExists({ ...ctx, poolFile, exists: fs.existsSync })) continue;
+    // (tokensaver 独立源不走宿主循环:它在函数开头已并入 entries,host 标签='tokensaver')
     const res = routing.readProviders({ ...ctx, poolFile, validPoolProvider, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
     // 宿主 UI 供应商优先序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
     // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。同名模型取序 = providerPriority(配置)
@@ -1058,7 +1073,8 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
     const isProxySelf = raw.includes('127.0.0.1') && proxySelfRe.test(raw);
     if (isProxySelf) {
       const prev = old.providers?.[pid];
-      if (!providerBelongsToHost(prev, host) || !prev.baseUrl || proxySelfRe.test(prev.baseUrl)) continue;
+      // 共享清单(2026-12-16):入口继承不再核对宿主归属(host 标签仅审计),只要求旧条目是真实上游。
+      if (!prev || !prev.baseUrl || proxySelfRe.test(prev.baseUrl)) continue;
       base = prev.baseUrl;
       apiKey = prev.apiKey || apiKey;
       isIngress = true;
@@ -1084,7 +1100,9 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   // proxyPort(2026-12-03 端口分域):快照记下本形态代理端口,供 snapshot-refresh 的快路径守卫
   // 判断「升级后端口是否已对齐」——旧快照无此字段时按不符处理,放行一次刷新(向后兼容)。
-  atomicWriteFileSync(outFile, JSON.stringify({ version: 6, snapshottedAt: Date.now(), proxyPort: PROXY_PORT, providers, ingress, providerOrder, sourceStamp }, null, 1) + '\n');
+  // version 7(2026-12-16):共享模型清单——ZCode 条目加 zcode: 前缀、新增 tokensaver: 独立源、
+  // providerOrder 增 tokensaver 键;协议筛选改由代理请求链路按 config.autoProtocol 完成(快照不再承担隔离)。
+  atomicWriteFileSync(outFile, JSON.stringify({ version: 7, snapshottedAt: Date.now(), proxyPort: PROXY_PORT, providers, ingress, providerOrder, sourceStamp }, null, 1) + '\n');
   return { providers: Object.keys(providers).length, ingress, providerOrder, outFile };
 }
 
@@ -1158,7 +1176,15 @@ export function pickUpstream({ providerId, model, upstreams, protocols = null, a
   const ingressOk = protocols ? ingress.filter((id) => providerAllowsProtocol(ups[id], protocols)) : ingress;
   if (providerId) {
     const p = ok(providerId);
-    if (p && (p.models || []).includes(model)) return { providerId, ...p };
+    // 共享池(2026-12-16):钉住的供应商若**协议与池协议不符**,绝不回发给它——链解析按池协议筛,
+    // 钉住者却在池外(如段内粘性模型/旧相位),照发必 404;转入下方「池内找持有者」路径。
+    if (p && (p.models || []).includes(model) && (!protocols || providerAllowsProtocol(p, protocols))) return { providerId, ...p };
+    // 钉住者协议不符(或已不持有)⇒ 在**协议匹配的池**里找该模型的持有者(共享清单跨宿主打通);
+    // 找不到才落入下方入口/裸用路径。
+    if (p && protocols) {
+      const alt = resolveUpstreamForModel(model, ups, protocols);
+      if (alt) return alt;
+    }
     for (const id of ingressOk) {
       const q = ok(id);
       if (q && (q.models || []).includes(model)) return { providerId: id, ...q };
@@ -1967,9 +1993,12 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       if (over) { if (overKill) { clearTimeout(overKill); overKill = null; } return; }
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) { try { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: 'empty request body' } })); } catch { /* 已断开 */ } return; } // S12-3:空体 400
-      // 各宿主只在自己的路由清单里决策;无标签旧快照只兼容原双端。
-      // 2026-11-28 用户裁定:TRAE 放弃 auto 路由,无 /apps/trae 前缀 ⇒ TRAE 流量按 zcode 池处理(其客户端本就不指向本代理)。
+      // 共享模型清单(2026-12-16 用户裁定):所有 auto 宿主共用同一份 proxy-upstreams.json,
+      // 不再按宿主过滤;各端只按「参数配置选中的协议」筛可路由清单(Codex 例外恒 openai-responses)。
+      // TRAE 无 /apps/trae 前缀,hostOfUrl 归 zcode(其客户端本就不指向本代理)。
       const reqHost = hostOfUrl(req.url);
+      const cfgForProtocol = readJson(configPath) || {};
+      const poolProtocol = POOL_PROTOCOL_OF_HOST[reqHost] || normalizeAutoProtocol(cfgForProtocol.autoProtocol) || 'anthropic';
       const upstreams = upstreamsForHost(readJson(upstreamsFile) || { providers: {} }, reqHost);
       let bodyObj = null;
       try { bodyObj = JSON.parse(raw); } catch { /* 非 JSON */ }
@@ -1987,8 +2016,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       const lossy = bodyObj ? scanLossy(bodyObj) : null;
       const hasLossy = !!(lossy && (lossy.thinking || lossy.isError || lossy.cacheControl || lossy.multimodal));
       // auto 永远同协议透传;只有显式模型保留无损请求跨协议桥接能力。
-      const poolProtocols = isAutoRequest ? inboundProtocols : (hasLossy ? inboundProtocols : null);
-      const routeUpstreams = isAutoRequest && adapter ? upstreamsForAutoProtocol(upstreams, adapter.name) : upstreams;
+      // 共享池协议筛选(2026-12-16):auto 请求按 poolProtocol(参数配置选中协议,Codex 恒 responses)筛池;
+      // 非对话端点(adapter=null)不筛(透传)。显式模型仍按入站协议筛(有损内容 fail-closed 不变)。
+      const poolProtocols = isAutoRequest && adapter ? [poolProtocol] : (hasLossy ? inboundProtocols : null);
+      const routeUpstreams = isAutoRequest && adapter ? upstreamsForAutoProtocol(upstreams, poolProtocol) : upstreams;
       const convKey = convKeyOf(bodyObj, req.url, adapter || anthropicAdapter, sessionIdOf(bodyObj, req.headers));
       prunePhases(state); // 空闲超限/超量的阶段先回收(H6)
       prunePhases(autoProtocolLocks, Date.now(), { idleMs: AUTO_LOCK_IDLE_MS, max: AUTO_LOCK_MAX });
@@ -1999,13 +2030,17 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         if (isAutoRequest) {
           autoSegmentKey = segmentKey;
           const locked = autoProtocolLocks.get(segmentKey);
-          if (locked && locked.protocol !== adapter.name) {
-            const why = `auto 激活段协议已锁定为 ${locked.protocol},当前入站为 ${adapter.name};请先选择显式模型结束本段,再重新启用 auto`;
+          // 共享池(2026-12-16):段锁协议=**池协议**(config.autoProtocol,Codex 恒 responses)——
+          // 与转发端协议筛选同源。auto 请求的入站协议不再参与锁判定(同协议约束由「入站=池协议」的
+          // 正常客户端行为满足;参数配置改了协议但客户端条目未刷新时,段内自动按新池协议转发)。
+          // 显式模型阶段清锁逻辑不变。
+          if (locked && locked.protocol !== poolProtocol) {
+            const why = `auto 激活段协议已锁定为 ${locked.protocol},当前池协议为 ${poolProtocol};请先选择显式模型结束本段,再重新启用 auto`;
             logProxyUsage({
               ts: Date.now(), conv: convKey, path: req.url, host: reqHost,
               requested: requestedModel, served: null, target: null, provider: null, resolvedProvider: null,
               status: 409, reason: `auto-protocol-conflict:${why}`, switched: false, routeMode: 'tier',
-              autoProtocol: adapter.name, autoSegment: segmentKey, autoProtocolLocked: true, protocolBridge: null,
+              autoProtocol: poolProtocol, autoSegment: segmentKey, autoProtocolLocked: true, protocolBridge: null,
               bodyBytes: size, durationMs: 0,
             }, usageFile, configPath);
             try { res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'auto_protocol_locked', message: why } })); } catch { /* 客户端已断开 */ }
@@ -2018,7 +2053,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           } else {
             // 首个成功请求才正式建锁;pending 占位只防止并发首轮跨协议各自成功。
             autoLockGeneration = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
-            autoProtocolLocks.set(segmentKey, { protocol: adapter.name, generation: autoLockGeneration, pending: 1, established: false, at: Date.now() });
+            autoProtocolLocks.set(segmentKey, { protocol: poolProtocol, generation: autoLockGeneration, pending: 1, established: false, at: Date.now() });
             // 重新定档(P3-2,2026-11-24 用户裁定「重新 auto 应重新定档」):新 auto 段首轮清掉本会话档位相位,
             // 不继承显式模型段留下的 sticky/上梯钉。必须在"建锁"这支清,不能在显式清锁那支清——显式请求随后
             // 自己的路由还会写回相位;只有新 auto 段开始(锁不存在)时清,才能让 auto 首轮重新难度定档。
@@ -2052,10 +2087,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       // 决策内核(轮型/人类文本/工具报错/重复调用)只认这一份 messages(Chat/Responses 各自的 input 由适配器映射)。
       const routeMsgs = adapter && typeof adapter.messagesOf === 'function' ? adapter.messagesOf(bodyObj) : null;
       if (adapter && Array.isArray(routeMsgs)) {
-        const ro = mrRoutingOptions(configPath, reqHost);
-        // 同名取序(2026-11-05):快照采集的宿主 UI 拖动序(providerOrder[reqHost]),resolveRole 在
-        // providerPriority 之后按它排同名供应商——UI 把谁排前,冷却滑动就先耗谁的额度。
-        const providerOrder = Array.isArray(upstreams.providerOrder?.[reqHost]) ? upstreams.providerOrder[reqHost] : [];
+        const ro = mrRoutingOptions(configPath, reqHost, poolProtocol);
+        // 同名取序(2026-11-05):共享清单(2026-12-16)后合并各宿主的 UI 拖动序/文件键序,
+        // resolveRole 在 providerPriority 之后按它排同名供应商——UI 把谁排前,冷却滑动就先耗谁的额度。
+        const providerOrder = Object.values(upstreams.providerOrder || {}).flat();
         const lastKind = adapter.lastMessageKind(routeMsgs);
         lastKindLog = lastKind;
         try {
@@ -2433,8 +2468,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       let curSlideTier = slideTier; // 渐进退避后的滑档起点(每次重解析后同步为实际落点,保证单调不回升)
       for (;;) {
         const allowRetry = canRetryRoute && attempts < rc.maxRetries;
-        // 协议桥(仅显式模型保留):上游协议与入站不符时转信封——
+        // 协议桥(auto 段内与显式模型共用):入站协议与**池协议**不符时转信封——
         // 路径/鉴权头/请求体按上游协议;内容(系统/消息/工具/工具结果)逐字搬运。
+        // 共享清单(2026-12-16):auto 的协议语义从「入站协议=上游协议」改为「池协议=config.autoProtocol」,
+        // 入站端点只是传输形态;段锁仍按池协议防漂移。未知上游协议(protocols=[])仍防御性 fail-closed。
         // fail-closed 已在链层(S):含 thinking/is_error/cache_control/多模态的请求池子只留同协议。
         let fwdSuffix = suffix;
         let fwdBody = curBody;
@@ -2442,18 +2479,11 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         let fwdMeta = meta;
         bridgeTag = null;
         const upProtos = Array.isArray(curUpstream?.protocols) ? curUpstream.protocols : [];
-        if (isAutoRequest && adapter && !upProtos.includes(adapter.name)) {
-          // 防御性 fail-closed:即使测试链/未来调用漏筛,auto 也绝不跨协议或把未知协议当同协议。
-          const why = `auto 仅同协议透传,上游协议 ${upProtos.join('/') || '未知'} 与入站 ${adapter.name} 不符`;
-          try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: why } })); } catch { /* 客户端已断开 */ }
-          usage = { status: 502, bodyHead: why };
-          break;
-        }
         if (adapter && upProtos.length && !upProtos.includes(adapter.name)) {
           const target = ADAPTER_BY_NAME[upProtos[0]];
           const br = target ? bridgeRequest(adapter, target, curBody) : { fail: `未知上游协议:${upProtos.join('/')}` };
           if (br.fail) {
-            try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: `协议桥拒绝:${br.fail}` } })); } catch { /* 已断开 */ }
+            try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: `协议桥拒绝:${br.fail}` } })); } catch { /* 客户端已断开 */ }
             usage = { status: 502 };
             break;
           }
@@ -2600,9 +2630,10 @@ export function l2LiveEnabled(configPath = path.join(DATA_DIR, 'code-index.confi
 }
 
 /** 代理改写端的解析输入:两个键一次取齐,缺省回落解析器默认。导出供测试核 l2Live 透传。
- *  2026-12-12 主力模型按宿主分表:reqHost 只吃自己的子表(primaryModelsForHost,旧全局形态双宿主同表回落)。
+ *  2026-12-16 主力模型按协议分表:protocol 参数=池协议(参数配置选中协议,Codex 恒 openai-responses),
+ *  primaryModelsForProtocol 只吃该协议子表(旧扁平形态同表回落)。reqHost 保留作审计标签。
  *  blend 类只读费率键的调用点 host 无关,缺省 'zcode' 无行为影响。 */
-export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.config.json'), reqHost = 'zcode') {
+export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.config.json'), reqHost = 'zcode', protocol = 'anthropic') {
   const mr = readJson(configPath)?.modelRouting || {};
   const l2c = resolveL2Config(mr); // L2 统一解析(嵌套收口,新结构优先旧键回落)
   return {
@@ -2612,9 +2643,9 @@ export function mrRoutingOptions(configPath = path.join(DATA_DIR, 'code-index.co
     aliases: mr.aliases && typeof mr.aliases === 'object' && !Array.isArray(mr.aliases) ? mr.aliases : {},
     // 品牌优先序(2026-11-03):config.modelRouting.brandPriority 覆盖默认;只排四档链档内顺序,不改档位归属
     brandPriority: Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY,
-    // 主力模型(2026-11-30 用户需求;2026-12-12 按宿主分表):每档可配一个先调的主力({r1..r4:'模型[@供应商]'}),不可用再走默认优先级链;
-    // 只吃本请求宿主(reqHost)的子表,auto 档不跨工具路由到其他工具的配置;非对象=未配(宿主无关的只读调用缺省 zcode)
-    primaryModels: primaryModelsForHost(mr.primaryModels, reqHost),
+    // 主力模型(2026-11-30 用户需求;2026-12-16 按协议分表):每档可配一个先调的主力({r1..r4:'模型[@供应商]'}),不可用再走默认优先级链;
+    // 只吃池协议(protocol)的子表;非对象=未配(协议无关的只读调用缺省 anthropic)
+    primaryModels: primaryModelsForProtocol(mr.primaryModels, protocol),
     // 档位分类配置(2026-11-06 v4):品牌三档表 + 轻量后缀,代理侧 tierOfModel/deriveTierChains 与 doctor/CLI 同口径
     modelTiers: mr.modelTiers && typeof mr.modelTiers === 'object' && !Array.isArray(mr.modelTiers) ? mr.modelTiers : DEFAULT_MODEL_TIERS,
     lightSuffixes: Array.isArray(mr.lightSuffixes) ? mr.lightSuffixes.map((s) => String(s).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES,

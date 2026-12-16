@@ -67,7 +67,7 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
                 [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model [zcode:|qoder:|pi:|opencode:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+                [--primary-model [protocol:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     要索引的目录,逗号分隔;再次运行会合并新增目录。
   --set-roots 逗号分隔目录**整表替换**(与 --roots 的合并语义相反;可重复传,传空=清空)。
@@ -75,7 +75,8 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   --model-in  嵌入/决策判定模型来源:ollama 或 local(默认)。
   --auto-protocol auto 动态路由协议(2026-11-29 用户裁定:安装向导接线页可选,命令行同样可配;2026-12-09 由「auto 档入站协议」改名):
               anthropic|openai|openai-responses,默认 anthropic;别名 responses 也认。
-              决定 auto 虚拟条目的协议标签(客户端按它发对应协议报文,auto 档只在同协议池选上游)。
+              决定 auto 虚拟条目的协议标签与 auto 请求的池协议(客户端按它发对应协议报文,
+              auto 请求只在该协议池内选上游;各端共用共享模型清单,快照按宿主前缀归一)。
               显式传值才写 config 的 autoProtocol 键;日常切换也可用托盘状态面板
               「参数配置 → auto 动态路由协议」菜单(切换即重播种各支持方 ZCode/Qoder/Codex/Pi/OpenCode 的虚拟条目,幂等)。
   --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode;只装指定客户端的钩子。省略时按兼容范围:
@@ -84,8 +85,8 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
               已有配置人工改的 false 原样保留)。
   --memorix-llm-* 配置记忆蒸馏独立 LLM,provider/model/base-url/api-key 四参成组;provider 取
               openai(Chat Completions)/anthropic/response(Responses),不支持本地 Ollama 或复用代理。
-  --primary-model [zcode:|qoder:|pi:|opencode:]r1..r4=模型[@供应商]|品牌名,可重复并按工具+档合并;host 取 zcode|qoder|pi|opencode;
-              裸档位=各支持方同写;传空值清该档该工具(2026-12-12 按工具分表)。
+  --primary-model [protocol:]r1..r4=模型[@供应商]|品牌名,可重复并按协议+档合并;protocol 取 anthropic|openai|openai-responses;
+              裸档位=三协议同写;传空值清该档该协议(2026-12-16 按协议分表;旧按工具分表只读兼容)。
   --brand-priority glm,minimax,... 品牌优先序整表重排(须恰好含全部默认 9 品牌、无重复;
               只改次序不增删);也可用托盘「参数配置 → 主力模型配置 → 默认模型优先级」tab。
   --ollama-tune 只写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出;--interactive 进入问答式配置。
@@ -132,24 +133,25 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
 动态模型路由(可选;init 已自动生成 modelRouting 段,已有显式值原样保留,缺失可选键只补默认骨架):
 
   启用三步:
-    ① init 已自动在 ZCode/Qoder/Pi/OpenCode 播种 auto 虚拟模型;
+    ① init 已自动在 ZCode/Qoder/Codex/Pi/OpenCode 播种 auto 虚拟模型;
     ② 会话里把模型切换到 auto,即对该会话启用;
     ③ modelRouting.enabled 新装默认已开。
 
   接入要求:唯一硬要求 = 以**自定义模型**接入(接入协议不限:Anthropic Messages /
-    OpenAI Chat Completions / OpenAI Responses 均可)。auto 激活段内保持同协议,
+    OpenAI Chat Completions / OpenAI Responses 均可)。各端共用同一份共享模型清单
+    (快照按宿主前缀归一),auto 请求按参数配置选中的协议筛池;auto 激活段内池协议
+    保持一致,入站端点与池协议不符时按信封桥转发(选型绝不跨出池协议)。
     显式模型请求可跨协议。
 
   modelRouting 可配置字段(data/code-index.config.json):
     enabled                    prompt-guard 门控(默认 true):关闭=停分类/难度行/routing-log;
                                auto 流量路由不受影响
-    primaryModels              按工具的四档主力模型 {zcode:{r1..r4:'模型 或 品牌名'},
-                               qoder:{...}}:每档可配一个先调的主力,主力不可用
-                               (冷却/不在快照)自动走默认优先级链;写品牌名=本档该
-                               品牌整组先调;留空=不设。各工具只读自己的子表,auto
-                               档不跨工具路由到其他工具的配置;旧全局形态 {r1..r4}
-                               仍可读(只读兼容,回落仅限原 zcode/qoder 双宿主;
-                               宿主键=zcode/qoder/pi/opencode)。
+    primaryModels              按模型协议的四档主力模型 {anthropic:{r1..r4:'模型 或 品牌名'},
+                               openai:{...}, openai-responses:{...}}:每档可配一个先调的
+                               主力,主力不可用(冷却/不在快照)自动走默认优先级链;写品牌名
+                               =本档该品牌整组先调;留空=不设。各协议只读自己的子表;
+                               旧全局形态 {r1..r4} 仍可读(只读兼容,回落仅限原 zcode/qoder
+                               双宿主);旧按工具分表(宿主键)同样只读兼容。
                                日常配置也可用托盘「参数配置 → 主力模型配置」页
     brandPriority              同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,
                                kimi,grok,claude,gpt,gemini;可用 --brand-priority 或
@@ -163,6 +165,17 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   综合费率(自动,默认开):会话选 auto 后每轮注入一行「auto 综合费率 ×N.NNN」
   ——最近会话实际花费 ÷ 同样 tokens 全走 R3 的花费。价格按四个难度档位计价,
   来自 data/routing/model-prices.json,改价格直接编辑该 JSON,即时生效。
+
+  TokenSaver 独立自定义模型源(2026-12-16,预留;维护界面后续轮实现):
+  文件 data/routing/tokensaver-providers.json(与 codex-pool.json 同构,providers 数组):
+    { "providers": [
+        { "providerId": "my-gateway", "providerName": "我的网关",
+          "baseUrl": "https://...", "apiKey": "...",
+          "models": ["model-a", "model-b"], "protocol": "anthropic" } ] }
+    protocol 取 anthropic|openai|openai-responses;缺省/未知 ⇒ 空协议(宽松不筛)。
+  条目 providerId 自动加 tokensaver: 前缀、host 标签=tokensaver(仅审计,共享清单后
+  不参与过滤);文件缺失/损坏/空 providers ⇒ 零条目 fail-open,不阻断宿主清单采集。
+  快照刷新(snapshot-refresh)已接第二来源:改该文件即重抓快照,auto 请求即可路由到其条目。
 
 跨工具会话记忆(Memorix,默认开;要点):
   内置 Memorix 记忆层,init 自动安装并注册八个已接入工具的 MCP(ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),
@@ -300,7 +313,7 @@ init options:
                 [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on]
                 [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名>
                  --memorix-llm-base-url <端点> --memorix-llm-api-key <key>]
-                [--primary-model [zcode:|qoder:|pi:|opencode:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+                [--primary-model [protocol:]r1=模型|品牌 ...] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
 
   --roots     Directories to index, comma-separated; re-running merges new ones.
   --set-roots Comma-separated directories that **replace the whole list** (opposite of
@@ -312,11 +325,13 @@ init options:
               wizard's wiring step and via this flag):
               anthropic|openai|openai-responses, defaulting to anthropic; the alias
               "responses" is also accepted. It sets the protocol tag on the seeded auto
-              virtual entries (the client speaks that protocol, and auto picks upstreams
-              only from the same-protocol pool). An explicit value writes the
-              autoProtocol key in the config; day-to-day switching is also available
-              from the tray panel's Settings -> "auto dynamic routing protocol" menu (switching
-              re-seeds virtual entries on ZCode/Qoder/Codex/Pi/OpenCode, idempotently).
+              virtual entries and the pool protocol for auto requests (the client speaks
+              that protocol, and auto picks upstreams only within that protocol's pool;
+              all hosts share one model list, normalized with per-host prefixes in the
+              snapshot). An explicit value writes the autoProtocol key in the config;
+              day-to-day switching is also available from the tray panel's Settings ->
+              "auto dynamic routing protocol" menu (switching re-seeds virtual entries on
+              ZCode/Qoder/Codex/Pi/OpenCode, idempotently).
   --hooks     all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode; install hooks for the selected client
               only. When omitted, the token ledger and Memorix install on all eight
               connected tools (ZCode/Qoder/Cursor/TRAE/Claude Code/Codex/Pi/OpenCode),
@@ -327,10 +342,11 @@ init options:
   --memorix-llm-* Configure the standalone memory-distillation LLM as a group of four:
               provider/model/base-url/api-key. provider is openai (Chat Completions),
               anthropic, or response (Responses); local Ollama and the proxy are not supported.
-  --primary-model [zcode:|qoder:|pi:|opencode:]r1..r4=model[@provider]|brand, repeatable and merged per
-              tool and tier; host is zcode|qoder|pi|opencode (tools that support auto routing);
-              a bare tier writes the same value to every supported tool;
-              an empty value clears that tier for that tool (per-tool split, 2026-12-12).
+  --primary-model [protocol:]r1..r4=model[@provider]|brand, repeatable and merged per
+              protocol and tier; protocol is anthropic|openai|openai-responses;
+              a bare tier writes the same value to all three protocols;
+              an empty value clears that tier for that protocol (per-protocol split,
+              2026-12-16; the older per-tool (host-key) shape is read-only compatible).
   --brand-priority glm,minimax,... reorders the whole brand call order list (must contain
               exactly all 9 default brands, no duplicates; order only, no add/remove).
               Same via the tray Settings -> primary models -> default priority tab.
@@ -384,28 +400,30 @@ Dynamic model routing (optional; init generates the modelRouting section; existi
 explicit values are preserved and only missing optional keys get default scaffolding):
 
   Three steps to enable:
-    (1) init already seeded the auto virtual model in ZCode/Qoder/Pi/OpenCode;
+    (1) init already seeded the auto virtual model in ZCode/Qoder/Codex/Pi/OpenCode;
     (2) switch the session model to auto — routing is on for that session;
     (3) modelRouting.enabled is already on by default.
 
   Wiring requirement: the only hard requirement is wiring in as a **custom model**
     (any of the three protocols works: Anthropic Messages / OpenAI Chat
-    Completions / OpenAI Responses). A continuous auto activation segment stays
-    same-protocol; explicit-model requests may cross protocols.
+    Completions / OpenAI Responses). All hosts share one model list (normalized with
+    per-host prefixes in the snapshot); auto requests filter it by the protocol
+    selected in settings. Within a continuous auto segment the pool protocol stays
+    consistent — an inbound endpoint that differs from the pool protocol is bridged
+    envelope-wise (selection never leaves the pool protocol). Explicit-model
+    requests may cross protocols.
 
   modelRouting fields (data/code-index.config.json):
     enabled                    prompt-guard gate (default true): off stops classification,
                                the tier line, and routing-log; auto traffic routing is unaffected
-    primaryModels              per-tool primary models {zcode:{r1..r4:'model or brand'},
-                               qoder:{...}}: one tried first per tier, falling back to the
-                               default priority chain when unavailable; a brand
-                               name moves that brand's models of the tier to the
-                               head as a group; empty = none. Each tool only reads
-                               its own sub-table — auto routing never crosses tools;
-                               the legacy global shape {r1..r4} is still readable
-                               (read-only compatibility; fallback applies only to
-                               the original zcode/qoder hosts; host keys =
-                               zcode/qoder/pi/opencode). Day-to-day
+    primaryModels              per-protocol primary models {anthropic:{r1..r4:'model or brand'},
+                               openai:{...}, openai-responses:{...}}: one tried first per tier,
+                               falling back to the default priority chain when unavailable; a
+                               brand name moves that brand's models of the tier to the head as a
+                               group; empty = none. Each protocol only reads its own sub-table;
+                               the legacy global shape {r1..r4} is still readable (read-only
+                               compatibility; fallback applies only to the original zcode/qoder
+                               hosts), as is the older per-tool (host-key) shape. Day-to-day
                                configuration also via the tray's Settings ->
                                primary models page
     brandPriority              brand call order within a tier (default glm,deepseek,
@@ -423,6 +441,21 @@ explicit values are preserved and only missing optional keys get default scaffol
   actual spend ÷ what the same tokens would cost entirely on R3. Prices are per
   difficulty tier, from data/routing/model-prices.json; edit the JSON to change
   prices — effective immediately.
+
+  TokenSaver standalone custom-model source (2026-12-16, reserved; the maintenance
+  UI comes in a later round): file data/routing/tokensaver-providers.json (same
+  shape as codex-pool.json, a providers array):
+    { "providers": [
+        { "providerId": "my-gateway", "providerName": "My gateway",
+          "baseUrl": "https://...", "apiKey": "...",
+          "models": ["model-a", "model-b"], "protocol": "anthropic" } ] }
+    protocol is anthropic|openai|openai-responses; missing/unknown ⇒ empty
+    protocol (lenient, no filtering). Entry providerIds are automatically prefixed
+    with tokensaver: and tagged host='tokensaver' (audit only — the shared list no
+    longer filters by host); a missing/corrupt/empty file yields zero entries
+    (fail-open) and never blocks host-list collection. Snapshot refresh
+    (snapshot-refresh) already consumes this second source: editing the file
+    re-captures the snapshot and auto requests can route to its entries.
 
 Cross-tool session memory (Memorix, on by default; key points):
   Built-in Memorix memory layer. init installs it and registers MCP on all eight

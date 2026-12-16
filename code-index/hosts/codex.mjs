@@ -13,6 +13,12 @@
  * （Codex 自定义 provider 无 model_catalog_url 时 model/list 回落 OpenAI 模型，选不到 auto；
  * 2026-12-15 实弹）。官方 openai provider 与默认模型不动 ⇒ 切回官方内置零配置。
  *
+ * 模型列表不显示的修复（2026-12-16 实弹）：自定义 provider 走 API-key 鉴权（env_key）时，Codex 的
+ * api_key_discovery_disabled() 判真 ⇒ 目录走 DiscoveryDisabled，model/list 返回空列表且**不发任何请求**
+ * （日志里连 codex_models_manager 的活动都没有）。故 seedAuto 同时维护 [features].api_key_model_discovery=true，
+ * removeAuto 对称摘除——只增删这一行，段与段内其它键不动；用户/客户端显式置 false 时保留不覆盖。
+ * 入口段已在位也会补这一行（老装机升级路径）。目录仍按 provider 各取各的，不引入全局串味。
+ *
  * ⚠ 部署注意：改完本文件（或任何 hookPlan）后，用户须在 Codex 客户端**重新审核并信任**钩子，
  *   否则 hooks.json 虽被重写、hook/started 事件也照常出现，但 PreToolUse 不会对 exec 生效
  *   （2026-12-14 实弹踩坑：改配置后首轮测试仍放行，重新审核信任后才拦下）。
@@ -43,6 +49,67 @@ function planGroups({ moduleDir }) {
   ];
 }
 
+/** [features] 里的模型发现开关(2026-12-16 实弹):自定义 provider 走 API-key 鉴权时,Codex 默认
+ *  不为其拉取 model_catalog_url(源码 api_key_discovery_disabled() ⇒ 目录走 DiscoveryDisabled,
+ *  model/list 直接空列表且不发请求)。显式置 true 后下拉才有本 provider 的模型;切换 provider 时
+ *  目录仍按 provider 各取各的(实测 tokensaver=12 条 / openai=5 条官方),不引入全局串味。
+ *  ⚠ 进程重启才生效(非热配置);系统代理开启时环回请求会被截走(5s 超时)。 */
+const FEATURE_KEY = 'api_key_model_discovery';
+const FEATURE_LINE = `${FEATURE_KEY} = true`;
+
+/** 定位 TOML 某张表的行区间 [start, end)(end=下一张表头或文件末)。 */
+function tableRange(lines, header) {
+  const start = lines.findIndex((l) => l.trim() === header);
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i])) { end = i; break; }
+  }
+  return { start, end };
+}
+
+/** 只维护 [features] 里的 api_key_model_discovery 一行:段与段内其它键一律不动。
+ *  已存在且为 true=不动;已存在但非 true(用户/客户端显式关过)=保留不覆盖(同 ensureCodexProxyKey 口径)。 */
+function ensureFeatureLine(toml) {
+  const lines = toml.split('\n');
+  const range = tableRange(lines, '[features]');
+  if (!range) {
+    const body = toml.endsWith('\n') || !toml ? toml : `${toml}\n`;
+    return { next: `${body}${body ? '\n' : ''}[features]\n${FEATURE_LINE}\n`, changed: true, kept: false };
+  }
+  for (let i = range.start + 1; i < range.end; i++) {
+    const m = new RegExp(`^\\s*${FEATURE_KEY}\\s*=\\s*(.+?)\\s*$`).exec(lines[i]);
+    if (!m) continue;
+    if (/^true\b/.test(m[1])) return { next: toml, changed: false, kept: false };
+    return { next: toml, changed: false, kept: true };
+  }
+  // 追加进既有段:插在段内最后一个非空行之后(避免段尾空行把新键推到下一张表前)
+  let insertAt = range.end;
+  while (insertAt > range.start + 1 && !lines[insertAt - 1].trim()) insertAt--;
+  lines.splice(insertAt, 0, FEATURE_LINE);
+  return { next: lines.join('\n'), changed: true, kept: false };
+}
+
+/** 对称摘除:仅删值为 true 的那一行(我们写的那行);段内删空则连段头一起摘,不留空表。 */
+function removeFeatureLine(toml) {
+  const lines = toml.split('\n');
+  const range = tableRange(lines, '[features]');
+  if (!range) return { next: toml, removed: false };
+  const out = [];
+  let removed = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (i > range.start && i < range.end && new RegExp(`^\\s*${FEATURE_KEY}\\s*=\\s*true\\s*$`).test(lines[i])) { removed = true; continue; }
+    out.push(lines[i]);
+  }
+  if (!removed) return { next: toml, removed: false };
+  const r2 = tableRange(out, '[features]');
+  if (r2) {
+    const rest = out.slice(r2.start + 1, r2.end).filter((l) => l.trim() && !l.trim().startsWith('#'));
+    if (!rest.length) out.splice(r2.start, r2.end - r2.start);
+  }
+  return { next: out.join('\n'), removed: true };
+}
+
 export default {
   id: 'codex',
   label: 'Codex',
@@ -62,7 +129,8 @@ export default {
     /** 读 codex-pool.json → 统一供应商条目,全部打 host:'codex'。文件形态:
      *  { providers: [{ providerId, providerName, baseUrl, apiKey, models:[...], protocol:'openai-responses' }] }
      *  protocol 取值域与 ZCode api.type 同(anthropic-messages / openai-chat-completions / openai-responses),
-     *  经 protocolTag 归一为代理协议标签;Codex 入站恒 responses,auto 只调度 responses 协议池(同协议锁)。 */
+     *  经 protocolTag 归一为代理协议标签;Codex 入站恒 responses,auto 只调度 responses 协议池(同协议锁)。
+     *  2026-12-16 共享清单:快照条目 providerId 加 codex: 前缀(池文件内存原始 id,读取侧统一拼前缀+`#` 转义)。 */
     readProviders: ({ readJson, poolFile, validPoolProvider }) => {
       const j = readJson(poolFile);
       const providers = [];
@@ -116,12 +184,23 @@ export default {
       ].join('\n');
       const re = /\[model_providers\.tokensaver\][^\[]*(?:\n|$)/;
       const cur = toml.match(re)?.[0].trimEnd();
-      if (cur === want) return { seeded: false, refreshed: false, active: true, note: '已在位' };
       if (cur && !/^base_url = "http:\/\/127\.0\.0\.1:\d+\/apps\/codex"$/m.test(cur)) return { seeded: false, refreshed: false, active: false, note: '同名用户供应商,不动' };
-      if (!fs.existsSync(file + '.bak-tokensaver') && fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-tokensaver', fs.constants.COPYFILE_EXCL);
-      const next = cur ? toml.replace(re, want + '\n') : toml + (toml.endsWith('\n') || !toml ? '' : '\n') + '\n' + want + '\n';
-      writeFile(file, next);
-      return { seeded: !cur, refreshed: !!cur, active: true, note: cur ? '已刷新 tokensaver' : '已播种 tokensaver' };
+      // 入口段已在位也要补 [features](2026-12-16):否则老装机升级时开关永远补不上,下拉仍空
+      const inPlace = cur === want;
+      const next = inPlace ? toml : (cur ? toml.replace(re, want + '\n') : toml + (toml.endsWith('\n') || !toml ? '' : '\n') + '\n' + want + '\n');
+      const feat = ensureFeatureLine(next);
+      if (inPlace && !feat.changed) return { seeded: false, refreshed: false, active: true, featureKept: feat.kept, note: '已在位' };
+      if (!inPlace && !fs.existsSync(file + '.bak-tokensaver') && fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-tokensaver', fs.constants.COPYFILE_EXCL);
+      writeFile(file, feat.next);
+      return {
+        seeded: !cur,
+        refreshed: !!cur && !inPlace,
+        active: true,
+        featureKept: feat.kept,
+        note: inPlace
+          ? `入口已在位,${feat.kept ? `${FEATURE_KEY} 已被显式关闭,保留不覆盖` : `已补 [features].${FEATURE_KEY}`}`
+          : `${cur ? '已刷新 tokensaver' : '已播种 tokensaver'}${feat.kept ? `(${FEATURE_KEY} 已被显式关闭,保留不覆盖)` : ''}`,
+      };
     },
     removeAuto: ({ home, writeFile = fs.writeFileSync }) => {
       const file = path.join(home, '.codex', 'config.toml');
@@ -129,8 +208,10 @@ export default {
       const toml = fs.readFileSync(file, 'utf8');
       const re = /\n?\[model_providers\.tokensaver\][^\[]*(?:\n|$)/;
       if (!re.test(toml)) return { removed: false };
-      writeFile(file, toml.replace(re, '\n').replace(/\n{3,}/g, '\n\n'));
-      return { removed: true, file };
+      const stripped = toml.replace(re, '\n').replace(/\n{3,}/g, '\n\n');
+      const feat = removeFeatureLine(stripped);
+      writeFile(file, feat.next);
+      return { removed: true, featureRemoved: feat.removed, file };
     },
   },
 };

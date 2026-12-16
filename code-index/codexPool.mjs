@@ -36,6 +36,7 @@ export function codexPoolFromZcode(pc) {
     const models = (r.config?.personalModelIds || []).filter((m) => typeof m === 'string' && m.trim() && !String(m).split('×')[0].trim().toLowerCase().startsWith('auto'));
     if (!models.length) continue;
     out.push({
+      // 池文件内存原始 id(# 双写转义保留);快照侧由 hosts/codex.mjs readProviders 统一加 codex: 前缀。
       providerId: String(r.providerId || '').replaceAll('#', '##'),
       providerName: r.providerName || r.providerId || '',
       baseUrl: base.replace(/\/+$/, ''),

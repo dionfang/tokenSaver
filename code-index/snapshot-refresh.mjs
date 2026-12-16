@@ -21,6 +21,7 @@ import { ensureVirtualProviderEntry, ensureAutoEntryOnV2Dir, normalizeAutoProtoc
 import { HOSTS, ROUTING_HOST_IDS } from './hosts/index.mjs';
 import { bridgeInstalled } from './hostInstall.mjs';
 import { parseOpenCodeConfig } from './hosts/opencode.mjs';
+import { TOKENSAVER_PROVIDERS_FILE } from './tokensaverPool.mjs'; // TokenSaver 独立自定义模型源(2026-12-16):统一清单第二来源
 import { atomicWriteFileSync } from './proc.mjs';
 
 // 变更守卫同走路径自适应(2026-11-08):与快照本体(snapshotUpstreams→resolveZcodeV2Dir)同源,
@@ -34,6 +35,7 @@ const files = {
   pi: path.join(home, '.pi', 'agent', 'models.json'),
   opencode: HOSTS.opencode.mcpPathOf(home), // 与宿主共用 json/jsonc 优先序
   codex: path.join(DATA_DIR, 'routing', 'codex-pool.json'), // Codex auto 池单源(2026-12-15 B 案):改池即重抓快照
+  tokensaver: TOKENSAVER_PROVIDERS_FILE, // TokenSaver 独立自定义模型源(2026-12-16):改文件即重抓快照(面板维护界面后续)
 };
 const bridgeHosts = ROUTING_HOST_IDS.filter((id) => HOSTS[id].bridgeKind);
 const zcodeHooks = HOSTS.zcode.configPathOf(home);
@@ -62,10 +64,11 @@ function sourceStamp() {
 
 const record = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 function validSource(id, cfg) {
+  // 损坏判定在 readJson 之后:坏文件返回 null ⇒ 调用方按「文件损坏」走 retainHosts(保留旧库存)。
+  if (id === 'codex' || id === 'tokensaver') return record(cfg) && Array.isArray(cfg.providers); // 池/独立源文件形态=providers 数组(与宿主 settings 的 record 形态不同)
   if (!record(cfg)) return false;
   if (id === 'zcode') return Array.isArray(cfg.config?.providerConfigRules?.providerRules);
   if (id === 'opencode' && 'provider' in cfg && !record(cfg.provider)) return false;
-  if (id === 'codex') return Array.isArray(cfg.providers); // 池文件形态=providers 数组(与宿主 settings 的 record 形态不同)
   return !('providers' in cfg) || record(cfg.providers);
 }
 
