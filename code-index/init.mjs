@@ -2388,7 +2388,7 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
 
 // 虚拟供应商清单逻辑已抽到 virtualProvider.mjs(与 snapshot-refresh 的自动同步共用同一实现)
 import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry, normalizeAutoProtocol, resolveZcodeV2Dir } from './virtualProvider.mjs';
-import { seedCodexPool, syncCodexCatalog } from './codexPool.mjs';
+import { syncCodexCatalog } from './codexPool.mjs'; // Codex 模型目录(2026-12-16 独立池退役:catalog 由共享快照生成)
 export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry };
 // HostSpec 注册表(阶段二,2026-12-04):四端钩子计划/转发器清单/最小钩子数的真源迁 hosts/,
 // init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
@@ -2637,7 +2637,7 @@ export function disciplineItems({ rel, dataRel, packed = false, toolDir = null }
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
     P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
-    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Codex、Pi、OpenCode;Cursor、TRAE、Claude Code 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。**Codex 例外(2026-12-15 用户裁定 B 案)**:Codex 的 config.toml 没有可供 auto 调度的自有池,其 auto 池单源于 TokenSaver 自维护的 data/routing/codex-pool.json(首装从 ZCode 的 responses 协议供应商播种,独立于 zcode 池、不混池);auto 入口=config.toml 追加 [model_providers.tokensaver](不动官方 openai provider 与顶层默认模型,切回官方内置零配置);模型下拉由代理端点 /apps/codex/models 供数(Codex 自定义 provider 无 model_catalog_url 时下拉回落 OpenAI 模型)。Claude Code 判不支持:全局唯一的 ANTHROPIC_BASE_URL 改指代理会挤掉官方内置模型,做不到随时切回'),
+    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Codex、Pi、OpenCode;Cursor、TRAE、Claude Code 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。**Codex(2026-12-16 独立池退役)**:不再有自维护的 data/routing/codex-pool.json,Codex 与其它 auto 宿主共用共享模型清单,只调度 openai-responses 协议池;auto 入口=config.toml 追加 [model_providers.tokensaver](不动官方 openai provider 与顶层默认模型,切回官方内置零配置);模型下拉由代理端点 /apps/codex/models 供数(catalog 由共享快照按 responses 协议生成;Codex 自定义 provider 无 model_catalog_url 时下拉回落 OpenAI 模型)。Claude Code 判不支持:全局唯一的 ANTHROPIC_BASE_URL 改指代理会挤掉官方内置模型,做不到随时切回'),
   ];
   return items;
 }
@@ -2825,23 +2825,19 @@ if (!fs.existsSync(codeMapPath)) {
 // 默认路由价格表(P2,2026-11-24):缺失才播种、已有不覆盖;auto 综合费率行与成本统计依赖它
 const mpSeed = seedDefaultModelPrices();
 if (mpSeed.seeded) ok(`已播种默认路由价格表:${mpSeed.file}(代表价,请按实际资费调整)`);
-// Codex auto 池与模型目录(2026-12-15 B 案):池首装从 ZCode responses 供应商播种(已有不覆盖),catalog 每次按池重生成
+// Codex 模型目录(2026-12-16 独立池退役):catalog 改由共享快照按 responses 协议生成(codexPool.mjs)。
+// 先确保快照在位(init 播种的虚拟条目要进快照),再由快照重生成 catalog。
 try {
-  const zpcPath = path.join(resolveZcodeV2Dir().dir, 'provider_config.json');
-  const zpc = fs.existsSync(zpcPath) ? JSON.parse(fs.readFileSync(zpcPath, 'utf8')) : null;
-  const pool = seedCodexPool({ dataDir: DATA_DIR, zcodeProviderConfig: zpc });
-  if (pool.seeded) ok(`已播种 Codex auto 池:${pool.file}(${pool.providers.length} 家 responses 供应商)`);
+  const snapFile = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
+  if (!fs.existsSync(snapFile)) {
+    const sr = spawnSync(process.execPath, [path.join(here, 'snapshot-refresh.mjs')], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    if (sr.status === 0) ok('路由快照已生成');
+    else console.error(`  [warn] 路由快照刷新失败(rc=${sr.status}),Codex 目录与 auto 首次调用可能 502,下一轮会话钩子会自愈`);
+  }
   const cat = syncCodexCatalog({ dataDir: DATA_DIR });
   if (cat.ok) ok(`Codex 模型目录已同步:${cat.file}(${cat.count} 条,含 auto)`);
-  else console.log(`  [note] Codex 模型目录未生成:${cat.note}(需 data/routing/codex-catalog-template.json)`);
-  // 池刚播种 ⇒ 快照里还没有 codex 池,代理会 502(auto-unresolved)。池文件在 snapshot-refresh 的变更守卫表内,
-  // 这里 spawn 一次让它重抓(2026-12-15 v1.2.4 实弹:装机首装 init 后 auto 必 502,手动刷新才通)。
-  if (pool.seeded) {
-    const sr = spawnSync(process.execPath, [path.join(here, 'snapshot-refresh.mjs')], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-    if (sr.status === 0) ok('Codex auto 池已写入路由快照');
-    else console.error(`  [warn] 路由快照刷新失败(rc=${sr.status}),Codex auto 首次调用可能 502,下一轮会话钩子会自愈`);
-  }
-} catch (e) { console.error(`  [warn] Codex auto 池播种失败:${e && e.message ? e.message : e}`); }
+  else console.log(`  [note] Codex 模型目录未生成:${cat.note}(需 data/routing/codex-catalog-template.json 与路由快照)`);
+} catch (e) { console.error(`  [warn] Codex 模型目录同步失败:${e && e.message ? e.message : e}`); }
 log(`提示:项目资产都在 ${DATA_DIR} 目录下——配置 code-index.config.json、知识地图 CODE_MAP.md、索引 chunks.jsonl/index.json/vectors/(向量)。Ollama/local 模型权重不随本目录复制。`);
 // 结果框(2026-11-07 用户要求):顶部大字安装结果 + v2Dir 重要提示。
 // ZCode 数据存储路径可在其设置里修改,迁移是复制不是移动——旧 ~/.zcode/v2 文件仍在但不再更新,

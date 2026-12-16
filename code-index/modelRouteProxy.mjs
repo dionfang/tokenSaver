@@ -75,12 +75,10 @@ const self = fileURLToPath(import.meta.url);
 const here = path.dirname(self);
 const HOME = os.homedir();
 const UPSTREAMS_FILE = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
-/** Codex auto 池与模型目录(2026-12-15 用户裁定 B 案):Codex 的 config.toml 没有可供 auto 调度的自有池,
- *  池单源于 TokenSaver 自维护文件;catalog 由代理端点 /apps/codex/models 供数(Codex 自定义 provider
- *  无 model_catalog_url 时下拉回落 OpenAI 模型,选不到 auto)。 */
-const CODEX_POOL_FILE = path.join(DATA_DIR, 'routing', 'codex-pool.json');
+/** Codex 模型目录(2026-12-16 独立池退役):catalog 由共享快照按 responses 协议生成(codexPool.mjs),
+ *  代理端点 /apps/codex/models 供数(Codex 自定义 provider 无 model_catalog_url 时下拉回落 OpenAI 模型,选不到 auto)。 */
 const CODEX_CATALOG_FILE = path.join(DATA_DIR, 'routing', 'codex-catalog.json');
-export { CODEX_POOL_FILE, CODEX_CATALOG_FILE }; // 测试密闭注入用(snapshotUpstreams 的 poolFile 缺省即此文件)
+export { CODEX_CATALOG_FILE }; // 测试密闭注入用
 /** 共享池协议筛选单源(2026-12-16 用户裁定):请求宿主 → auto 池协议。
  *  Codex 例外恒 openai-responses(其入站只有 responses 协议,池也只调度 responses);
  *  其余宿主按 config.autoProtocol(参数配置选中的协议),缺省 anthropic。 */
@@ -1013,9 +1011,11 @@ export function prunePhases(state, now = Date.now(), { idleMs = PHASE_IDLE_MS, m
  * (入口继承 / auto 虚拟名过滤 / 单模型开关 / 协议归一)。**产物与迁移前逐字节一致**,由
  * test/routing/hostRouting.test.mjs 的 golden 钉死(新增支持 auto 的宿主=补 HostSpec.routing,本函数零改动)。
  * 核心能力经 ctx 注入规格文件(readJson/resolveZcodeV2Dir):规格是叶子模块,不反向 import 核心(防环)。
+ * 2026-12-16 独立池退役:Codex 无 readProviders(无自有清单),宿主循环按「有 readProviders 才采集」跳过,
+ * 其 auto 请求与其它宿主共用同一份共享清单(协议筛选在代理请求链路,恒 openai-responses)。
  */
 
-export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [], poolFile = CODEX_POOL_FILE, tokensaverProvidersFile = TOKENSAVER_PROVIDERS_FILE } = {}) {
+export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcodeV2Dir = null, sourceStamp, retainHosts = [], tokensaverProvidersFile = TOKENSAVER_PROVIDERS_FILE } = {}) {
   // 旧快照:入口供应商的继承源(生产路径=snapshot-refresh 先把旧快照拷到临时文件再调本函数;首装无快照 ⇒ 空表)
   const old = readJson(outFile) || { providers: {} };
   const providers = {};
@@ -1045,9 +1045,11 @@ export function snapshotUpstreams({ home = HOME, outFile = UPSTREAMS_FILE, zcode
       continue;
     }
     // 未安装的可选宿主不生成空排序键,旧双端快照保持原形。
-    if (routing.configExists && !routing.configExists({ ...ctx, poolFile, exists: fs.existsSync })) continue;
+    if (routing.configExists && !routing.configExists({ ...ctx, exists: fs.existsSync })) continue;
     // (tokensaver 独立源不走宿主循环:它在函数开头已并入 entries,host 标签='tokensaver')
-    const res = routing.readProviders({ ...ctx, poolFile, validPoolProvider, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
+    // (Codex 无自有清单,2026-12-16 独立池退役:无 readProviders ⇒ 不采集,共享清单即可路由)
+    if (typeof routing.readProviders !== 'function') continue;
+    const res = routing.readProviders({ ...ctx, validPoolProvider, v2Dir: routing.resolveV2Dir ? routing.resolveV2Dir(ctx) : undefined });
     // 宿主 UI 供应商优先序(2026-11-05):ZCode 把拖动结果存 config.providerOrder(数组即 UI 顺序);
     // Qoder 无拖动序,取 settings.json providers 的文件键序兜底。同名模型取序 = providerPriority(配置)
     // 优先,未进表者按此序——UI 把谁排前,冷却滑动就先耗谁的额度。键序=ROUTING_HOST_IDS 序(zcode 先于 qoder)。
@@ -1969,8 +1971,8 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       return;
     }
     // Codex 模型目录端点(2026-12-15):GET /apps/codex/models → data/routing/codex-catalog.json(Codex 原生
-    // catalog schema,由 init 从 codex-pool.json 生成)。Codex 要求 <1s 返回且必须 HTTP(S),故由本代理
-    // 直接供数,不再另起进程。GET 无 body,须在 32MB 收集逻辑之前早返回(与 /health 同款)。
+    // catalog schema,2026-12-16 起由共享快照按 responses 协议生成,codexPool.mjs)。Codex 要求 <1s 返回
+    // 且必须 HTTP(S),故由本代理直接供数,不再另起进程。GET 无 body,须在 32MB 收集逻辑之前早返回(与 /health 同款)。
     if (req.method === 'GET' && /^\/apps\/codex\/models(\?|$)/.test(req.url)) {
       try {
         const body = fs.readFileSync(catalogFile);

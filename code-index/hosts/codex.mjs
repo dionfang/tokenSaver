@@ -5,13 +5,12 @@
  * matcher 三者全列（2026-12-14 实弹：只写 Bash 时载荷侧失配会整条失效）。
  * 协议 wire_api 只有 responses；ChatGPT 内置模型不进路由。
  *
- * auto 档动态模型路由（2026-12-15 用户裁定 B 案）：Codex 的供应商清单 ~/.codex/config.toml 没有可被
- * auto 调度的「自己的池」（用户只把自定义网关写进去做显式选模），故 auto 的池**单源于 TokenSaver
- * 自维护的 data/routing/codex-pool.json**（readProviders 读它并打 host:'codex' 标签，经快照引擎走既有
- * upstreamsForHost 隔离，与其它宿主互不混池）。auto 入口=在 config.toml 追加 [model_providers.tokensaver]
- * （base_url 指本地代理 /apps/codex），模型下拉由代理的 catalog 端点 /apps/codex/models 供数
- * （Codex 自定义 provider 无 model_catalog_url 时 model/list 回落 OpenAI 模型，选不到 auto；
- * 2026-12-15 实弹）。官方 openai provider 与默认模型不动 ⇒ 切回官方内置零配置。
+ * auto 档动态模型路由（2026-12-16 用户裁定：独立池退役，并入共享模型清单）：Codex 不再有自维护的
+ * codex-pool.json——与其它 auto 宿主共用同一份 proxy-upstreams.json 共享清单，请求侧只按
+ * openai-responses 协议筛池（代理 POOL_PROTOCOL_OF_HOST，恒 responses）。auto 入口=在 config.toml
+ * 追加 [model_providers.tokensaver]（base_url 指本地代理 /apps/codex），模型下拉由代理的 catalog
+ * 端点 /apps/codex/models 供数（codex-catalog.json 由共享快照按 responses 协议生成，见 codexPool.mjs）。
+ * 官方 openai provider 与默认模型不动 ⇒ 切回官方内置零配置。
  *
  * 模型列表不显示的修复（2026-12-16 实弹）：自定义 provider 走 API-key 鉴权（env_key）时，Codex 的
  * api_key_discovery_disabled() 判真 ⇒ 目录走 DiscoveryDisabled，model/list 返回空列表且**不发任何请求**
@@ -124,34 +123,9 @@ export default {
   forwarders: { current: [], legacy: [] },
   routing: {
     supported: true,
-    /** auto 池单源(TokenSaver 自维护);由引擎经 ctx.poolFile 注入绝对路径,规格不 import config.mjs(叶子)。 */
-    configExists: ({ exists, poolFile }) => exists(poolFile),
-    /** 读 codex-pool.json → 统一供应商条目,全部打 host:'codex'。文件形态:
-     *  { providers: [{ providerId, providerName, baseUrl, apiKey, models:[...], protocol:'openai-responses' }] }
-     *  protocol 取值域与 ZCode api.type 同(anthropic-messages / openai-chat-completions / openai-responses),
-     *  经 protocolTag 归一为代理协议标签;Codex 入站恒 responses,auto 只调度 responses 协议池(同协议锁)。
-     *  2026-12-16 共享清单:快照条目 providerId 加 codex: 前缀(池文件内存原始 id,读取侧统一拼前缀+`#` 转义)。 */
-    readProviders: ({ readJson, poolFile, validPoolProvider }) => {
-      const j = readJson(poolFile);
-      const providers = [];
-      const valid = validPoolProvider || ((p) => !!p && typeof p.baseUrl === 'string' && Array.isArray(p.models) && p.models.length);
-      for (const p of (Array.isArray(j?.providers) ? j.providers : [])) {
-        if (!valid(p)) continue;
-        const baseUrl = p.baseUrl.replace(/\/+$/, '');
-        const models = (Array.isArray(p.models) ? p.models : []).filter((m) => typeof m === 'string' && m.trim());
-        providers.push({
-          providerId: `codex:${String(p.providerId || '').replaceAll('#', '##')}`,
-          providerName: p.providerName || p.providerId || '',
-          baseUrl,
-          apiKey: typeof p.apiKey === 'string' ? p.apiKey : '',
-          models,
-          enabled: p.enabled !== false,
-          protocolHint: { protocol: p.protocol },
-          modelEnabled: null,
-        });
-      }
-      return { providerOrder: providers.map((e) => e.providerId), providers };
-    },
+    /** 2026-12-16 独立池退役:Codex 无自有供应商清单,不进快照引擎的宿主循环(无 readProviders/configExists),
+     *  与其它 auto 宿主共用共享清单;请求侧协议恒 openai-responses(代理 POOL_PROTOCOL_OF_HOST)。
+     *  本规格只保留入口/灯/播种三件套(hasAutoEntry/seedAuto/removeAuto)+protocolTag。 */
     /** auto 入口在位=config.toml 有 [model_providers.tokensaver] 且 base_url 指向本形态代理端口。
      *  只解析该段的 base_url 一个键(叶子模块不引 TOML 库;整文件由 Codex 自己解析,这里只做存在性判定)。 */
     hasAutoEntry: ({ home, proxyPort }) => {

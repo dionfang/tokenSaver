@@ -1,19 +1,19 @@
 /**
- * codexPool.mjs — Codex auto 池与模型目录的单源(2026-12-15 用户裁定 B 案)。
+ * codexPool.mjs — Codex 模型目录(catalog)的单源(2026-12-16 用户裁定:独立池退役)。
  *
- * 背景:Codex 的 ~/.codex/config.toml 只能把自定义网关当「显式选模」用,没有可供 auto 调度的自有池;
- * 用户裁定 Codex 走独立池(不共享 zcode 池)。本模块维护两份 TokenSaver 自有资产:
- *   data/routing/codex-pool.json      — auto 池(供应商/凭据/模型/协议),hosts/codex.mjs readProviders 读它打 host:'codex'
- *   data/routing/codex-catalog.json   — Codex 原生 catalog schema,代理端点 /apps/codex/models 供数(模型下拉)
+ * 沿革:2026-12-15 B 案曾让 Codex 走独立池(data/routing/codex-pool.json,首装从 ZCode 播种);
+ * 2026-12-16 共享模型清单落地后,该独立池**退役**——Codex 与其它 auto 宿主共用同一份
+ * proxy-upstreams.json 共享清单,不再有自有池文件。本模块只剩一件事:
+ *   data/routing/codex-catalog.json — Codex 原生 catalog schema,代理端点 /apps/codex/models 供数(模型下拉)
  *
- * 池的来源(首装播种):ZCode 自定义供应商里协议为 openai-responses 的条目(Codex 入站恒 responses,
- * 同协议锁下只有 responses 池可被调度;anthropic 协议供应商不进 Codex 池,这不是缺陷是协议边界)。
- * 已有池文件不覆盖(用户可手工增删供应商);池文件变更后由 syncCodexCatalog 重生成 catalog。
+ * catalog 的模型清单从**共享快照**里按 openai-responses 协议筛出(Codex 入站恒 responses 协议,
+ * auto 段只调度同协议池;下拉里出现的模型必须都是可路由的——与快照条目同一合法性谓词)。
  * catalog 条目以本机 `codex debug models` 导出的真实条目为模板(codex-catalog-template.json,
  * 含 base_instructions 等长字段,不可手写),只改 slug/display_name/priority/visibility。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { DATA_DIR } from './config.mjs'; // 快照缺省路径(调用方不传时的兜底)
 
 const AUTO_SLUG = 'auto';
 
@@ -23,56 +23,37 @@ export function validPoolProvider(p) {
     && (Array.isArray(p.models) ? p.models : []).some((m) => typeof m === 'string' && m.trim());
 }
 
-/** ZCode provider_config.json → Codex 池条目(只收 openai-responses 协议;auto 虚拟条目与指向代理的入口不收)。 */
-export function codexPoolFromZcode(pc) {
-  const rules = pc?.config?.providerConfigRules?.providerRules;
-  if (!Array.isArray(rules)) return [];
-  const out = [];
-  for (const r of rules) {
-    const api = r?.config?.api;
-    const base = String(api?.baseUrl || '').trim();
-    // 协议标签口径与 ZCode api.type 一致;只有 responses 能被 Codex 的 auto 段调度
-    if (!base || /127\.0\.0\.1/.test(base) || (api?.type || api?.protocol) !== 'openai-responses') continue;
-    const models = (r.config?.personalModelIds || []).filter((m) => typeof m === 'string' && m.trim() && !String(m).split('×')[0].trim().toLowerCase().startsWith('auto'));
-    if (!models.length) continue;
-    out.push({
-      // 池文件内存原始 id(# 双写转义保留);快照侧由 hosts/codex.mjs readProviders 统一加 codex: 前缀。
-      providerId: String(r.providerId || '').replaceAll('#', '##'),
-      providerName: r.providerName || r.providerId || '',
-      baseUrl: base.replace(/\/+$/, ''),
-      apiKey: r.config?.access?.apiKey || '',
-      models,
-      protocol: 'openai-responses',
-    });
+/** 共享快照里的供应商 → Codex 下拉可用模型(openai-responses 协议筛;快照侧协议字段=protocols 数组)。
+ *  快照缺失/无 responses 供应商 ⇒ 返回空数组(catalog 只剩 auto 置顶项,不虚构模型)。 */
+export function codexCatalogModels(snap) {
+  const models = [];
+  for (const p of Object.values(snap?.providers || {})) {
+    if (!validPoolProvider(p)) continue;
+    // 协议筛:快照条目的 protocols 数组含 openai-responses 才进下拉(空数组=未知,与 auto 池筛选同口径不兜底)。
+    const protos = Array.isArray(p.protocols) ? p.protocols.map(String) : [];
+    if (!protos.includes('openai-responses')) continue;
+    for (const m of p.models || []) if (typeof m === 'string' && m.trim() && !m.trim().toLowerCase().startsWith('auto')) models.push(m);
   }
-  return out;
-}
-
-/** 首装播种:池文件缺失才从 ZCode 生成;已有不动。返回 {seeded, file, providers}。 */
-export function seedCodexPool({ dataDir, zcodeProviderConfig, writeFile = fs.writeFileSync }) {
-  const file = path.join(dataDir, 'routing', 'codex-pool.json');
-  if (fs.existsSync(file)) return { seeded: false, file, note: '已有池文件,不覆盖' };
-  const providers = codexPoolFromZcode(zcodeProviderConfig);
-  writeFile(file, JSON.stringify({ $说明: 'Codex auto 池(TokenSaver 自维护,2026-12-15 B 案)。providers 内条目全部 host:codex,与其它宿主互不混池;改后重跑 init 重生成 catalog。protocol 取值域=ZCode api.type。', providers }, null, 2) + '\n');
-  return { seeded: true, file, providers };
+  return models;
 }
 
 /**
- * 由池生成 catalog(Codex 原生 schema)。模板=本机 `codex debug models` 导出的真实条目;模板缺失 ⇒
+ * 由共享快照生成 catalog(Codex 原生 schema)。模板=本机 `codex debug models` 导出的真实条目;模板缺失 ⇒
  * 返回 {ok:false}(不写半成品:Codex 对 schema 极严,少字段整表解码失败)。auto 条目排首位(下拉置顶)。
  * 条目字段只改 slug/display_name/description/priority/visibility;context_window 等沿用模板。
  */
-export function syncCodexCatalog({ dataDir, templateFile = path.join(dataDir, 'routing', 'codex-catalog-template.json'), writeFile = fs.writeFileSync } = {}) {
-  const poolFile = path.join(dataDir, 'routing', 'codex-pool.json');
+export function syncCodexCatalog({ dataDir = DATA_DIR, templateFile = null, snapFile = null, writeFile = fs.writeFileSync } = {}) {
+  const tplFile = templateFile || path.join(dataDir, 'routing', 'codex-catalog-template.json');
+  const snapF = snapFile || path.join(dataDir, 'routing', 'proxy-upstreams.json');
   const outFile = path.join(dataDir, 'routing', 'codex-catalog.json');
-  let tpl, pool;
-  try { tpl = JSON.parse(fs.readFileSync(templateFile, 'utf8')); pool = JSON.parse(fs.readFileSync(poolFile, 'utf8')); } catch { return { ok: false, note: '模板或池文件不可读' }; }
+  let tpl, snap;
+  try { tpl = JSON.parse(fs.readFileSync(tplFile, 'utf8')); snap = JSON.parse(fs.readFileSync(snapF, 'utf8')); } catch { return { ok: false, note: '模板或共享快照不可读' }; }
   const base = (tpl.models || []).find((m) => m.visibility === 'list') || (tpl.models || [])[0];
   if (!base) return { ok: false, note: '模板无模型条目' };
-  const slugs = [AUTO_SLUG, ...(pool.providers || []).filter(validPoolProvider).flatMap((p) => p.models || [])];
+  const slugs = [AUTO_SLUG, ...codexCatalogModels(snap)];
   const models = [...new Set(slugs)].map((slug, i) => ({
     ...base, slug, display_name: slug,
-    description: slug === AUTO_SLUG ? 'TokenSaver auto(难度定档→自动换模型)' : 'via TokenSaver codex pool',
+    description: slug === AUTO_SLUG ? 'TokenSaver auto(难度定档→自动换模型)' : 'via TokenSaver shared pool',
     priority: i, visibility: 'list',
   }));
   writeFile(outFile, JSON.stringify({ models }));

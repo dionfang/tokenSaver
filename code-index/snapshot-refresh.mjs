@@ -34,8 +34,8 @@ const files = {
   qoder: path.join(home, QODER_USER_DIR, 'settings.json'),
   pi: path.join(home, '.pi', 'agent', 'models.json'),
   opencode: HOSTS.opencode.mcpPathOf(home), // 与宿主共用 json/jsonc 优先序
-  codex: path.join(DATA_DIR, 'routing', 'codex-pool.json'), // Codex auto 池单源(2026-12-15 B 案):改池即重抓快照
   tokensaver: TOKENSAVER_PROVIDERS_FILE, // TokenSaver 独立自定义模型源(2026-12-16):改文件即重抓快照(面板维护界面后续)
+  // (Codex 独立池已退役 2026-12-16:Codex 与其它 auto 宿主共用共享清单,无自有池文件可守)
 };
 const bridgeHosts = ROUTING_HOST_IDS.filter((id) => HOSTS[id].bridgeKind);
 const zcodeHooks = HOSTS.zcode.configPathOf(home);

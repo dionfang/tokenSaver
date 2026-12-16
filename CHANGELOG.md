@@ -11,9 +11,9 @@
 - 各支持工具(ZCode/Qoder/Codex/Pi/OpenCode)不再各持一份按宿主隔离的清单,改为共用同一份 `proxy-upstreams.json` 共享模型清单:快照条目统一加宿主前缀(ZCode 加 `zcode:`,独立源加 `tokensaver:`),快照版本升到 7。
 - auto 请求按「参数配置选中的协议」(config.autoProtocol)筛可路由池,不再按入站路径隐含协议;入站端点与池协议不符时按信封桥转发(内容逐字搬运),选型绝不跨出池协议;auto 段锁协议改记池协议,同池协议下换入站端点不 409。
 - 主力模型分表轴从「按工具」改为「按模型协议」:`primaryModels` 形态 `{anthropic:{r1..r4}, openai:{...}, openai-responses:{...}}`;`init --primary-model [protocol:]rN=...`(裸档位=三协议同写);托盘「参数配置 → 主力模型配置」页改三协议 tab。旧全局形态与旧按工具分表均只读兼容不迁移。
-- 新增 TokenSaver 独立自定义模型源(预留):`data/routing/tokensaver-providers.json`(与 codex-pool.json 同构)手工维护即可,快照刷新自动汇入共享清单;维护界面后续轮实现。
+- 新增 TokenSaver 独立自定义模型源(预留):`data/routing/tokensaver-providers.json`(providers 数组)手工维护即可,快照刷新自动汇入共享清单;维护界面后续轮实现。
 - auto 灯口径改共享池:入口在位 × 共享清单有可路由供应商 × 代理活 = 绿,不再按宿主标签分宿主判定。
-- Codex 例外不变:池协议恒 openai-responses。
+- **Codex 独立池退役**:不再维护 `data/routing/codex-pool.json`,Codex 与其它 auto 宿主共用共享模型清单,只调度 openai-responses 协议池;模型目录 `codex-catalog.json` 改由共享快照按 responses 协议筛出生成(代理 `/apps/codex/models` 端点不变),auto 入口与占位环境变量口径不变。
 
 ## v1.2.4(2026-12-15)
 
