@@ -577,17 +577,27 @@ function tierOptsOf(modelTiers, lightSuffixes) {
 /**
  * 可路由候选池(与代理转发条件同口径):enabled + 有 apiKey + 协议相符(protocols 为空=不筛)+ 非图像/语音/判定 API。
  * 每条带名字档位(tier)与品牌供四档链分桶排序;主力模型的「找得到」也只认这份池(单源,不另立一套可用判据)。
+ * 同厂商同模型去重(2026-12-17 用户裁定):baseUrl 精确相同的多家供应商配同一模型时只留清单第一家——
+ * 本函数是 auto 调用链/主力下拉/主力解析的共用池,去重在此单源发生,三处口径天然一致。
  */
 function routablePool(upstreams, allow, tierOpts) {
   const pool = [];
   const seen = new Set(); // 去重粒度 = providerId/modelId(同名模型挂多家各自入链)
+  // 同厂商同模型去重(2026-12-17 用户裁定):多 agent 工具各自配了同一厂商(baseUrl 精确相同)的同一模型时,
+  // 只保留**清单顺序第一家**(providers 键序=快照装配序),后续同 baseUrl+modelId 的条目不再入链/入下拉。
+  // 单源在此 ⇒ auto 调用链(deriveTierChains)、主力下拉(primaryOptions)、主力解析(resolvePrimaryModels)三处同口径;
+  // baseUrl 缺失(旧快照/测试裸条目)不参与本去重,避免误合。
+  const seenVendor = new Set();
   for (const [pid, p] of Object.entries(upstreams?.providers || {})) {
     if (p?.enabled === false || !p?.apiKey) continue;
     if (allow && !providerAllowsProtocol(p, allow)) continue; // 协议不符的上游不入链
+    const base = typeof p.baseUrl === 'string' ? p.baseUrl.trim() : '';
     for (const m of p.models || []) {
       const id = String(m || '');
       if (!id || seen.has(`${pid}/${id}`) || NON_CHAT_RE.test(id)) continue;
+      if (base && seenVendor.has(`${base}\u0000${id}`)) continue; // 同厂商同模型:留清单第一家
       seen.add(`${pid}/${id}`);
+      if (base) seenVendor.add(`${base}\u0000${id}`);
       const tier = tierOfModel(id, tierOpts);
       pool.push({ modelId: id, providerId: pid, tier, price: TIER_ORDER[tierOf(id)] ?? 1, brand: brandOf(id) }); // price=名字档位序数,非真实单价
     }
@@ -758,6 +768,8 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
  * 链条目粒度(2026-11-24 用户定):条目 = `modelId@providerId`(钉死供应商),**同名模型挂多家时各家各自入链**
  *   (去重粒度 providerId/modelId,不再按模型名去重);同名跨家次序 = providerPriority → 宿主UI拖动序(providerOrder)→ providerId。
  *   裸名条目在 resolveRole 里会一次性吃掉该模型的全部候选(命中即返回),故钉死是"按排序链入"生效的前提。
+ *   同厂商去重(2026-12-17 用户裁定,单源 routablePool):多家配了**同一厂商(baseUrl 精确相同)的同一模型**时只留清单第一家,
+ *   故"各家各自入链"仅指**不同厂商**;同厂商的重复配置(如 pi/opencode 指向同一网关端点)不会各自入链。
  * 协议感知:protocols 非空时,协议不符的上游不入链(上游 protocols 为空=未知→宽松放行)。
  * 主力模型(2026-11-30):primaryModels={r1..r4:'模型[@供应商] | 品牌名'} 每档可配一个先调的主力,钉到该档链头(见 resolvePrimary);
  *   写品牌名=把本档默认链里该品牌的条目整体提到链头(不跨档)。
