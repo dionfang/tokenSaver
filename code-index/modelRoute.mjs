@@ -597,6 +597,14 @@ function routablePool(upstreams, allow, tierOpts) {
 
 const toEntry = (c) => `${c.modelId}@${c.providerId}`;
 
+/** 模型宿主(2026-12-16 用户令:主力模型下拉显示「模型宿主/模型名称」):
+ *  宿主=快照条目 providerId 的 `宿主:` 前缀(zcode:/qoder:/pi:/opencode:/tokensaver: 等,快照装配单源);
+ *  无前缀(旧快照遗留条目)=空串,渲染层回落 providerName。与快照前缀规则同源,不在渲染层复述。 */
+export function hostOfProviderId(pid) {
+  const at = String(pid || '').indexOf(':');
+  return at > 0 ? String(pid).slice(0, at) : '';
+}
+
 function brandPriorityOf(brandPriority) {
   return Array.isArray(brandPriority) && brandPriority.length ? brandPriority.map((b) => String(b).toLowerCase()) : DEFAULT_BRAND_PRIORITY;
 }
@@ -723,7 +731,8 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
     const providerNameOf = (pid) => String(shared?.providers?.[pid]?.providerName || ''); // 客户端显示名(2026-12-12 用户令;Qoder 空串)
     const models = pool
       .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
-      .map((x) => ({ model: x.modelId, provider: x.providerId, providerName: providerNameOf(x.providerId), tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
+      // host=模型宿主(2026-12-16 用户令:下拉显示「模型宿主/模型名称」),单源=providerId 前缀(hostOfProviderId)
+      .map((x) => ({ model: x.modelId, provider: x.providerId, host: hostOfProviderId(x.providerId), providerName: providerNameOf(x.providerId), tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
     const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
     return {
       id: p,
