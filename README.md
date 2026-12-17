@@ -119,7 +119,7 @@ node search.mjs 关键词 --k 5
 ### 初始化参数
 
 ```bash
-node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model [protocol:]r2=模型|品牌] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路径2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <模型名> --memorix-llm-base-url <端点> --memorix-llm-api-key <key>] [--primary-model [protocol:]r2=模型|品牌] [--brand-priority glm,minimax,...] [--custom-models-list | --custom-model-add <json> | --custom-model-update <json> | --custom-model-del <providerId>] [--ollama-tune] [--interactive]
 ```
 
 `--roots`:逗号分隔的扫描目录,写入 `data/code-index.config.json`。正斜杠、反斜杠都可以。
@@ -143,6 +143,8 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 `--primary-model`:`[protocol:]r1=...|[protocol:]r2=...|...` 按模型协议分表设置四档主力模型(可重复,按协议+档合并;`protocol` 取 `anthropic|openai|openai-responses`,裸档位=三协议同写;传 `[protocol:]r2=` 空值清该档)。
 
 `--brand-priority`:`glm,minimax,deepseek,...` 整表重排品牌优先序(须恰好含全部默认 9 品牌且无重复;只改次序不增删;也可以直接用托盘「参数配置 → 主力模型配置」页的「默认模型优先级」tab 调整)。
+
+`--custom-models-*`:TokenSaver 自维护模型清单(`data/routing/tokensaver-providers.json`,2026-12-17)。`--custom-models-list` 只读输出清单 JSON(apiKey 掩码);`--custom-model-add <json>` 新增条目(json 含 `providerId/baseUrl/apiKey/models`,可选 `providerName/protocol`,写完自动刷新共享快照);`--custom-model-update <json>` 修改(必含 `providerId`;apiKey 留空=沿用原值;未提供字段沿用原值);`--custom-model-del <providerId>` 删除。日常增删改也可用托盘「参数配置 → 自定义模型」页(同一 CLI 通道)。
 
 `--ollama-tune`:只写用户级 `OLLAMA_MAX_LOADED_MODELS=5` 后退出,不做其余部署。
 
@@ -323,7 +325,7 @@ Later, edit `roots` in `data/code-index.config.json` and run `node init.mjs` wit
 ### init options
 
 ```bash
-node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model [protocol:]r2=model|brand] [--brand-priority glm,minimax,...] [--ollama-tune] [--interactive]
+node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...]"] [--model-in ollama|local] [--auto-protocol anthropic|openai|openai-responses] [--hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode] [--routing-on] [--memorix-llm-provider openai|anthropic|response --memorix-llm-model <model> --memorix-llm-base-url <endpoint> --memorix-llm-api-key <key>] [--primary-model [protocol:]r2=model|brand] [--brand-priority glm,minimax,...] [--custom-models-list | --custom-model-add <json> | --custom-model-update <json> | --custom-model-del <providerId>] [--ollama-tune] [--interactive]
 ```
 
 `--roots`: comma-separated directories to scan, written to `data/code-index.config.json`. Forward slashes and backslashes both work.
@@ -347,6 +349,8 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 `--primary-model`: `[protocol:]r1=...|[protocol:]r2=...|...` sets primary models per protocol per tier (repeatable, merged per protocol and tier; `protocol` is `anthropic|openai|openai-responses`; a bare tier writes the same value to all three protocols; an empty value like `[protocol:]r2=` clears that tier for that protocol).
 
 `--brand-priority`: e.g. `glm,minimax,deepseek,...` reorders the whole brand call order list (must contain exactly all 9 default brands with no duplicates; order only — brands cannot be added or removed). The same can be done from the tray's Settings -> primary models page, under the "Default model priority" tab.
+
+`--custom-models-*`: TokenSaver's self-maintained model list (`data/routing/tokensaver-providers.json`, 2026-12-17). `--custom-models-list` prints the list as JSON (apiKey masked); `--custom-model-add <json>` adds an entry (json holds `providerId/baseUrl/apiKey/models`, optional `providerName/protocol`; the shared snapshot is refreshed automatically after the write); `--custom-model-update <json>` edits one (`providerId` required; an empty apiKey keeps the stored one; omitted fields keep their previous values); `--custom-model-del <providerId>` removes one. Day-to-day add/edit/remove is also available from the tray's Settings -> custom models page (same CLI channel).
 
 `--ollama-tune`: only writes user-level `OLLAMA_MAX_LOADED_MODELS=5`, then exits without any other deployment steps.
 

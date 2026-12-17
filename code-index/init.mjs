@@ -59,11 +59,12 @@ import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
 import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Claude Desktop MCP 配置路径解析(动态包族名)
+import { listTokensaverProviders, upsertTokensaverProvider, removeTokensaverProvider, TOKENSAVER_PROVIDERS_FILE } from './tokensaverPool.mjs'; // 自定义模型清单(2026-12-17 参数配置页;写语义单源在该模块)
 
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae', 'claude-code', 'codex', 'pi', 'opencode'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [protocol:]r2=模型|品牌(四档主力模型,按模型协议分表 anthropic|openai|openai-responses;裸档位=三协议同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [protocol:]r2=模型|品牌(四档主力模型,按模型协议分表 anthropic|openai|openai-responses;裸档位=三协议同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --custom-models-list(只读输出自维护模型清单 JSON,apiKey 掩码)  --custom-model-add <json>(新增自定义供应商;json 含 providerId/baseUrl/apiKey/models[,protocol/providerName])  --custom-model-update <json>(修改;json 必含 providerId,apiKey 留空=沿用原值)  --custom-model-del <providerId>(删除;三者写完自动刷新共享快照)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -206,12 +207,18 @@ export function parseInitArgs(argv) {
     if (token === '--interactive') { out.interactive = true; continue; }
     // 仅调优 Ollama 驻留上限(2026-11-30 V2 单源收敛):无值旗标,早退只做 env 写入,不跑部署
     if (token === '--ollama-tune') { out.ollamaTune = true; continue; }
+    // 自定义模型清单(2026-12-17 用户需求:参数配置→自定义模型页):无值旗标=只读列表(掩码 JSON 输出),早退不跑部署
+    if (token === '--custom-models-list') {
+      if (out.customModels) return { error: '--custom-models-* 一次只认一个操作' };
+      out.customModels = { op: 'list' };
+      continue;
+    }
     const eq = token.indexOf('=');
     if (eq !== -1) {
       name = token.slice(0, eq);
       value = token.slice(eq + 1);
     }
-    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && name !== '--primary-model' && name !== '--brand-priority' && !name.startsWith('--memorix-llm-')) {
+    if (name !== '--roots' && name !== '--set-roots' && name !== '--model-in' && name !== '--hooks' && name !== '--routing-on' && name !== '--auto-protocol' && name !== '--primary-model' && name !== '--brand-priority' && !name.startsWith('--memorix-llm-') && name !== '--custom-model-add' && name !== '--custom-model-update' && name !== '--custom-model-del') {
       unknown.push(name);
       continue;
     }
@@ -247,7 +254,13 @@ export function parseInitArgs(argv) {
     else if (name === '--memorix-llm-model') out.memorixLlm = { ...(out.memorixLlm || {}), model: value };
     else if (name === '--memorix-llm-base-url') out.memorixLlm = { ...(out.memorixLlm || {}), baseUrl: value };
     else if (name === '--memorix-llm-api-key') out.memorixLlm = { ...(out.memorixLlm || {}), apiKey: value };
-    else {
+    else if (name === '--custom-model-add' || name === '--custom-model-update') {
+      if (out.customModels) return { error: '--custom-models-* 一次只认一个操作' };
+      out.customModels = { op: name === '--custom-model-add' ? 'add' : 'update', raw: String(value) };
+    } else if (name === '--custom-model-del') {
+      if (out.customModels) return { error: '--custom-models-* 一次只认一个操作' };
+      out.customModels = { op: 'del', raw: String(value).trim() };
+    } else {
       const v = String(value).trim().toLowerCase();
       if (v !== 'all' && v !== 'detected' && !HOOK_TOOLS.includes(v)) {
         return { error: `--hooks 只能是 all|detected|${HOOK_TOOLS.join('|')},收到 ${value}` };
@@ -276,6 +289,23 @@ export function parseInitArgs(argv) {
     const err = validateBrandPriority(out.brandPriority);
     if (err) return { error: `--brand-priority ${err}。${INIT_USAGE}` };
     out.brandPriorityTable = out.brandPriority.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  }
+  // 自定义模型清单旗标(2026-12-17):单操作互斥 + JSON 载荷形态守卫;字段值域(baseUrl/protocol/models/apiKey)
+  // 校验单源在 tokensaverPool.mjs 的 upsert/remove,这里只做解析层能做的形态检查
+  if (out.customModels) {
+    const cm = out.customModels;
+    const mixed = ['roots', 'setRootsGiven', 'modelIn', 'hooks', 'routingOn', 'autoProtocol', 'primaryModels', 'brandPriority', 'memorixLlm', 'interactive', 'ollamaTune'].filter((k) => out[k] != null && out[k] !== false);
+    if (mixed.length) return { error: `--custom-models-* 不可与 ${mixed.join('/')} 等部署参数混用(一次只做一个操作)。${INIT_USAGE}` };
+    if (cm.op === 'add' || cm.op === 'update') {
+      let payload = null;
+      try { payload = JSON.parse(cm.raw); } catch { /* 落到下方形态报错 */ }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { error: `--custom-model-${cm.op} 的取值必须是 JSON 对象(如 {"providerId":"my-gate","baseUrl":"https://...","apiKey":"...","models":["m1"]})。${INIT_USAGE}` };
+      }
+      cm.payload = payload;
+      if (cm.op === 'update' && !String(payload.providerId ?? '').trim()) return { error: '--custom-model-update 的 JSON 必须含 providerId' };
+    }
+    if (cm.op === 'del' && !cm.raw) return { error: '--custom-model-del 需要 providerId 取值' };
   }
   if (out.memorixLlm) {
     const llm = out.memorixLlm;
@@ -1472,6 +1502,47 @@ export function applyPrimaryModels(modelRouting, table) {
   return { modelRouting: { ...base, primaryModels: perProtocolPlain }, changed: JSON.stringify(prevPlain) !== JSON.stringify(perProtocolPlain), summary };
 }
 
+/**
+ * 自定义模型清单操作(2026-12-17 用户需求:参数配置→自定义模型页增删改)。
+ * 写语义单源在 tokensaverPool.mjs(upsert/remove/list 纯函数+原子写);本函数只做 CLI 编排:
+ * 存在性检查(add 拒重/update 拒缺)→ 调池函数 → 自动刷新共享快照(best-effort,失败只警告不回滚)。
+ * @param {{op: 'list'|'add'|'update'|'del', raw?: string, payload?: object}} cm parseInitArgs 产物
+ * @returns {{ok: true, json?: string, lines?: string[]} | {ok: false, error: string}}
+ */
+function runCustomModelsOp(cm) {
+  try {
+    if (cm.op === 'list') {
+      // 掩码形态(listTokensaverProviders 不含原始 apiKey);单行 JSON 供托盘解析(与 --primary-options 同约定)
+      return { ok: true, json: JSON.stringify({ ok: true, providers: listTokensaverProviders() }) };
+    }
+    const existing = listTokensaverProviders().map((p) => p.providerId);
+    if (cm.op === 'add') {
+      const id = String(cm.payload.providerId ?? '').trim();
+      if (!id) throw new Error('providerId 不能为空');
+      if (existing.includes(id)) throw new Error(`供应商已存在: ${id}(修改请用 --custom-model-update)`);
+      const r = upsertTokensaverProvider({ entry: cm.payload });
+      return finishCustomModelsWrite(r, `新增 ${id}`);
+    }
+    if (cm.op === 'update') {
+      const id = String(cm.payload.providerId ?? '').trim();
+      if (!existing.includes(id)) throw new Error(`供应商不存在: ${id}(新增请用 --custom-model-add)`);
+      const r = upsertTokensaverProvider({ entry: cm.payload });
+      return finishCustomModelsWrite(r, `修改 ${id}${r.keptApiKey ? '(apiKey 沿用原值)' : ''}`);
+    }
+    const r = removeTokensaverProvider({ providerId: cm.raw });
+    return finishCustomModelsWrite(r, `删除 ${cm.raw}`);
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
+/** 写操作收尾:摘要行 + 自动刷新共享快照(先例=:2833 池播种块;best-effort——文件已是真源,刷新失败下轮兜底)。 */
+function finishCustomModelsWrite(r, label) {
+  const lines = [`自定义模型${label}(清单共 ${r.providers} 条)`];
+  const sr = spawnSync(process.execPath, [path.join(here, 'snapshot-refresh.mjs')], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  if (sr.status === 0) lines.push('共享快照已刷新(代理逐请求重读,即时生效)');
+  else lines.push('[warn] 共享快照刷新失败(清单文件已是真源,下轮自动刷新兜底)');
+  return { ok: true, lines };
+}
+
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 // 枢纽以本模块所在仓为准,不跟当前工作区走,避免在业务仓里跑 init 把 data 搞乱。
 // Bug3(20261118):打包/复制部署无 .git 时回落模块上级目录为锚,不硬退(roots 以参数/config 为准)。
@@ -1506,6 +1577,18 @@ if (parsedArgs.ollamaTune) {
   const t = ensureOllamaMaxLoaded();
   console.log(`  [${t.ok ? 'ok' : 'warn'}] ${t.note}`);
   process.exit(t.ok ? 0 : 1);
+}
+// --custom-models-* 早退(2026-12-17 用户需求:参数配置→自定义模型页):只做自维护清单读改写+快照刷新,
+// 不写主配置/不装依赖/不接线——与 --ollama-tune 同属「配置面微操作」通道,托盘经 runner.run('init') 消费。
+if (parsedArgs.customModels) {
+  const r = runCustomModelsOp(parsedArgs.customModels);
+  if (!r.ok) {
+    console.error(`[err] ${r.error}`);
+    process.exit(1);
+  }
+  if (r.json) console.log(r.json);
+  for (const l of r.lines || []) ok(l);
+  process.exit(0);
 }
 if (parsedArgs.interactive) {
   const collected = await interactiveCollect(parsedArgs);

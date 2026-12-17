@@ -12,7 +12,7 @@
 - auto 请求按「参数配置选中的协议」(config.autoProtocol)筛可路由池,不再按入站路径隐含协议;入站端点与池协议不符时按信封桥转发(内容逐字搬运),选型绝不跨出池协议;auto 段锁协议改记池协议,同池协议下换入站端点不 409。
 - 主力模型分表轴从「按工具」改为「按模型协议」:`primaryModels` 形态 `{anthropic:{r1..r4}, openai:{...}, openai-responses:{...}}`;`init --primary-model [protocol:]rN=...`(裸档位=三协议同写);托盘「参数配置 → 主力模型配置」页改三协议 tab,四档下拉候选显示改「模型宿主/模型名称」(宿主=快照供应商前缀单源)。旧全局形态与旧按工具分表均只读兼容不迁移。
 - **同厂商同模型去重**:多个工具重复配置了同一厂商(供应商 `baseUrl` 精确相同)的同一模型时,auto 调用链、主力模型下拉、主力解析三处统一只保留共享清单顺序的第一家(下拉显示第一家的宿主);不同厂商端点的同名模型各自保留。
-- 新增 TokenSaver 独立自定义模型源(预留):`data/routing/tokensaver-providers.json`(providers 数组)手工维护即可,快照刷新自动汇入共享清单;维护界面后续轮实现。
+- 新增 TokenSaver 独立自定义模型源:`data/routing/tokensaver-providers.json`(providers 数组),快照刷新自动汇入共享清单。**维护界面已落地(2026-12-17)**:托盘「参数配置 → 自定义模型」页显示自维护清单(不含其他工具同步条目,清单长可滚动),支持按供应商条目增删改(编辑界面同记忆蒸馏配置页形态;apiKey 掩码回显、留空不修改),写入口单源 `init.mjs --custom-models-list/add/update/del`,写完自动刷新共享快照即时生效。
 - auto 灯口径改共享池:入口在位 × 共享清单有可路由供应商 × 代理活 = 绿,不再按宿主标签分宿主判定。
 - **Codex 独立池退役**:不再维护 `data/routing/codex-pool.json`,Codex 与其它 auto 宿主共用共享模型清单,只调度 openai-responses 协议池;模型目录 `codex-catalog.json` 改由共享快照按 responses 协议筛出生成(代理 `/apps/codex/models` 端点不变),auto 入口与占位环境变量口径不变。
 
