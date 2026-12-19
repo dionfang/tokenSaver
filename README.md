@@ -2,7 +2,7 @@
 客户端下载 
 [TokenSaver-Setup-1.2.6.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.6/TokenSaver-Setup-1.2.6.exe)
 
-![6fef6c29bd276909955f0554c53376b.png](https://raw.gitcode.com/user-images/assets/11189521/a7a5a091-4e8e-41dc-aa34-1b01e1c23e52/6fef6c29bd276909955f0554c53376b.png '6fef6c29bd276909955f0554c53376b.png')
+![微信图片_20261219191541.png](https://raw.gitcode.com/user-images/assets/11189521/fa2a1730-39bb-4e2b-ba89-30a22383ceaf/微信图片_20261219191541.png '微信图片_20261219191541.png')
 ## 中文项目简介
 
 ### 项目简介
@@ -15,16 +15,18 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。�
 |---|:---:|:---:|:---:|
 | ZCode | ✓ | ✓ | ✓ |
 | Qoder | ✓ | ✓ | ✓ |
+| OpenCode | ✓ | ✓ | ✓ |
+| Pi | ✓ | ✓ | ✓ |
 | Cursor | ✓ | ✗ | ✓ |
 | TRAE | ✓ | ✗ | ✓ |
 | Claude Code | ✓ | ✗ | ✓ |
 | Codex | ✓ | ✗ | ✓ |
-| Pi | ✓ | ✓ | ✓ |
-| OpenCode | ✓ | ✓ | ✓ |
+
+
 
 - **✓ 支持**:该工具由安装程序自动接线(`init` 写入用户级钩子与 MCP 注册),装完即用。
 - **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
-  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code、Codex 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers。内置模型一律不参与路由。
+  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。内置模型一律不参与路由。
 
 ### 环境
 
@@ -41,7 +43,7 @@ strands-decider-2B-hobson-v19:q4f16    (决策)
 
 - ollama:本机先安装并自行启动 Ollama,再手工 pull。Ollama 模型不随目录复制。
   显存需求:总显存 ≥6GB 走 GPU(三模型常驻约 4.5GB);不足或无独立显卡自动改用 CPU——功能不变,嵌入明显变慢。
-  版本推荐:**Ollama 0.40.15**(其他版本嵌入吞吐可能明显退化,升级前先复测)。
+  版本推荐:**Ollama 0.40.15**。
 
 
 ```bash
@@ -50,7 +52,6 @@ ollama pull sam860/qwen3-reranker:0.6b-F16
 ollama pull tev1:0.8b
 ```
 
-模型名若在 `code-index/config.mjs` 里改过,pull 改为改后的名字。
 
 **TRAE 运行环境要求**:TRAE 的 hooks 默认禁用,需在 设置 → Hooks 里手动开启后才生效。
 
@@ -85,10 +86,6 @@ ollama pull tev1:0.8b
 - 会话开始默认注入整份记忆简报(所有项目),续接/压缩恢复时再注前情;工具调用/会话结束自动沉淀新记忆。
 - 嵌入复用本仓模型,零新增下载;切换运行模式自动同步,无需手动重启。
 - 记忆数据存本机 SQLite 归用户所有,卸载不删。
-
-### 使用
-
-`init` 会安装依赖、写配置、接线 hook,并在后台建索引、预热。用 `node status.mjs` 确认就绪。参数名写错或取值非法时报错退出且不改配置。
 
 #### 客户端安装(托盘守护程序,推荐)
 
