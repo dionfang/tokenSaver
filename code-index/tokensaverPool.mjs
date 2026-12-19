@@ -8,7 +8,7 @@
  *  来源 ② 的维护界面(状态面板)2026-12-17 落地:写入语义单源在本模块(maskApiKey/list/upsert/remove),
  *  init.mjs 的 --custom-model-* 旗标只做参数解析与编排(读改写经本模块纯函数),tray 只经 init CLI 消费。
  *
- * 文件格式(providers 数组,与 codex-pool.json 同构):
+ * 文件格式(providers 数组):
  *   { "providers": [
  *       { "providerId": "my-gateway", "providerName": "我的网关",
  *         "baseUrl": "https://...", "apiKey": "...",
@@ -18,6 +18,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DATA_DIR } from './config.mjs';
 
 /** 独立源文件默认路径(快照/刷新/后续面板共用单源)。 */
@@ -61,6 +62,24 @@ export function readTokensaverProviders({ file = TOKENSAVER_PROVIDERS_FILE, read
 /** 协议值域(与快照 normalizeProtocols 同口径);init 侧校验引用本常量,不另立清单。 */
 export const CUSTOM_MODEL_PROTOCOLS = ['anthropic', 'openai', 'openai-responses'];
 
+/** providerId 自动生成长度(2026-12-18 用户令:每次添加自动生成 10 位随机码)。 */
+export const CUSTOM_PROVIDER_ID_LENGTH = 10;
+
+/**
+ * 生成唯一 providerId(2026-12-18 用户令:10 位随机码):
+ * 小写十六进制(10 位 = 5 字节随机),与已有条目撞码时重试;文件缺失/损坏按空表(fail-open)。
+ * @param {{file?: string, length?: number, randomBytes?: (n: number) => Buffer}} opts
+ */
+export function newCustomProviderId({ file = TOKENSAVER_PROVIDERS_FILE, length = CUSTOM_PROVIDER_ID_LENGTH, randomBytes = crypto.randomBytes } = {}) {
+  const len = Number.isInteger(length) && length > 0 ? length : CUSTOM_PROVIDER_ID_LENGTH;
+  const existing = new Set(readRawProviders(file).map((p) => String(p?.providerId ?? '').trim()).filter(Boolean));
+  for (let i = 0; i < 32; i += 1) {
+    const id = randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
+    if (!existing.has(id)) return id;
+  }
+  throw new Error('providerId 生成失败(连续撞码)');
+}
+
 /** apiKey 掩码:保留前 4 后 4,中段定长 *;≤8 位全 *;空⇒空。仅展示用,原始 key 永不经本函数外的通道回传渲染层。 */
 export function maskApiKey(key) {
   const k = typeof key === 'string' ? key : '';
@@ -69,10 +88,17 @@ export function maskApiKey(key) {
   return `${k.slice(0, 4)}********${k.slice(-4)}`;
 }
 
-/** models 归一:数组或换行/逗号分隔字符串 ⇒ 去空白去重数组;空 ⇒ 抛错(谓词同 validTokensaverProvider 的模型面)。 */
+/** models 归一:数组或换行/英文逗号分隔字符串 ⇒ 去空白去重数组;空 ⇒ 抛错(谓词同 validTokensaverProvider 的模型面)。
+ *  数组元素同样按英文逗号/换行拆分(2026-12-18 用户令:模型名称输入框支持逗号分隔一次导入多个——
+ *  表单经 CLI 传数组形态时,单元素 "m1,m2" 也要拆开,与字符串形态同口径)。
+ *  中文逗号「，」拒收(2026-12-19 用户令:错误间隔符不得静默吞——含中文逗号直接抛错,
+ *  由调用方(面板保存前守卫/CLI 报错)提示改英文逗号;不拆分不入库,防 "m1，m2" 当成单个模型名)。 */
 export function normalizeCustomModels(models) {
-  const list = (Array.isArray(models) ? models : String(models ?? '').split(/[\n,，]/))
-    .map((m) => String(m).trim()).filter(Boolean);
+  const raw = Array.isArray(models) ? models : [String(models ?? '')];
+  if (raw.some((m) => String(m).includes('，'))) throw new Error('模型名称含中文逗号「，」,请改用英文逗号「,」分隔');
+  const list = raw
+    .flatMap((m) => String(m).split(/[\n,]/))
+    .map((m) => m.trim()).filter(Boolean);
   if (!list.length) throw new Error('模型清单不能为空(至少一个模型名)');
   return [...new Set(list)];
 }
@@ -107,7 +133,7 @@ function writeRawProviders(file, providers) {
 export function listTokensaverProviders({ file = TOKENSAVER_PROVIDERS_FILE } = {}) {
   return readRawProviders(file).filter((p) => p && typeof p === 'object').map((p) => ({
     providerId: String(p.providerId ?? ''),
-    providerName: String(p.providerName ?? '') || String(p.providerId ?? ''),
+    providerName: String(p.providerName ?? ''), // 原始值(空=未填);展示层自行回落 providerId(2026-12-18 用户令:配置界面 providerName 默认空)
     baseUrl: String(p.baseUrl ?? ''),
     protocol: p.protocol == null ? '' : String(p.protocol),
     enabled: p.enabled !== false,
@@ -141,8 +167,10 @@ export function upsertTokensaverProvider({ file = TOKENSAVER_PROVIDERS_FILE, ent
   if (!/^https?:\/\/[^/]/i.test(baseUrl)) throw new Error(`baseUrl 不合法(须为 http(s) 地址且含主机): ${baseUrl || '(空)'}`);
   const protocol = entry.protocol == null || String(entry.protocol).trim() === '' ? null : String(entry.protocol).trim();
   if (protocol && !CUSTOM_MODEL_PROTOCOLS.includes(protocol)) throw new Error(`protocol 不合法(值域 ${CUSTOM_MODEL_PROTOCOLS.join(' / ')}): ${protocol}`);
-  const models = normalizeCustomModels(entry.models);
-  const newKey = typeof entry.apiKey === 'string' ? entry.apiKey.trim() : '';
+  // protocol 必填(2026-12-19 用户令):同一 API 不同协议用不同 baseUrl,不做「不设置=宽松不筛」;
+  // 修改未提供时沿用原值(部分更新合并语义不变,prev 有 protocol 即视为已提供)
+  if (!protocol && !prev) throw new Error(`新增供应商必须选 protocol(值域 ${CUSTOM_MODEL_PROTOCOLS.join(' / ')};不同协议 baseUrl 不同,不做宽松不筛)`);
+  const models = normalizeCustomModels(entry.models);  const newKey = typeof entry.apiKey === 'string' ? entry.apiKey.trim() : '';
   let apiKey = newKey;
   let keptApiKey = false;
   if (!apiKey) {
@@ -151,9 +179,10 @@ export function upsertTokensaverProvider({ file = TOKENSAVER_PROVIDERS_FILE, ent
     else if (!prev) throw new Error('新增供应商必须填 apiKey(无 key 条目不可路由,不予写入)');
   }
   const out = { providerId, baseUrl, apiKey, models };
-  // 部分更新合并语义:providerName/protocol/enabled 未提供 ⇒ 沿用原条目(表单只传改动面);新增时 providerName 回落 providerId
+  // 部分更新合并语义:providerName/protocol/enabled 未提供 ⇒ 沿用原条目(表单只传改动面);
+  // 新增时 providerName 默认空(2026-12-18 用户令:配置界面 providerName 默认为空;展示层回落 providerId)
   const name = String(entry.providerName ?? '').trim();
-  out.providerName = name || (prev && typeof prev.providerName === 'string' && prev.providerName.trim()) || providerId;
+  out.providerName = name || (prev && typeof prev.providerName === 'string' && prev.providerName.trim()) || '';
   if (protocol) out.protocol = protocol;
   else if (prev && prev.protocol != null && String(prev.protocol).trim()) out.protocol = String(prev.protocol).trim();
   if (entry.enabled === false) out.enabled = false;

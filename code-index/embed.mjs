@@ -27,7 +27,7 @@ import { ensureOllama, gpuOptions, resolveGpuMode, ensureModelPlacement, release
 import { loadConfig, DATA_DIR, HF_CACHE_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX, decisionLocalWanted } from './config.mjs';
 import { vectorPaths, readVectorMeta, writeVectorMeta, wantEmbedModel, assertEmbedRow } from './vectorStore.mjs';
 import { ensureLocalResident, residentEmbed } from './localResident.mjs';
-import { takeJsonLock, releaseJsonLock, pidAlive } from './proc.mjs';
+import { takeJsonLock, releaseJsonLock, pidAlive, atomicWriteFileSync } from './proc.mjs';
 import { onnxWeightsJson } from './onnxWeights.mjs';
 
 // 20261120(测试机静默死亡修复):未捕获级失败也必须留 stderr——弹窗 tail=stderr||stdout,stderr 空时
@@ -461,11 +461,11 @@ if (misses.length) {
     const allRows = reusedRows.concat(doneRows);
     const allIdx = reusedIdx.concat(doneIdx);
     const parts = allRows.map((row) => Buffer.from(Float32Array.from(row).buffer, Float32Array.from(row).byteOffset, Float32Array.from(row).byteLength));
-    fs.writeFileSync(EMB_PATH + '.' + process.pid + '.tmp', Buffer.concat(parts));
-    fs.renameSync(EMB_PATH + '.' + process.pid + '.tmp', EMB_PATH);
+    // 20261218 修:两处落盘改走 atomicWriteFileSync——Windows 覆盖式 rename 偶发 EPERM/EBUSY(防病毒/索引器/并发读
+    // 短暂占用目标)时有限退避重试吸收;裸 renameSync 一失败就留 EMB 新/PAIRED 旧错位,下次 buildReuse 判 null 全量重嵌。
+    atomicWriteFileSync(EMB_PATH, Buffer.concat(parts));
     const pairedTxt = allIdx.map((i) => JSON.stringify(chunks[i])).join('\n') + '\n';
-    fs.writeFileSync(PAIRED_PATH + '.' + process.pid + '.tmp', pairedTxt);
-    fs.renameSync(PAIRED_PATH + '.' + process.pid + '.tmp', PAIRED_PATH);
+    atomicWriteFileSync(PAIRED_PATH, pairedTxt);
     flushedRows = doneRows.length;
     console.log(`[info] 部分进度已落盘(${doneRows.length}/${misses.length},崩溃可续)`);
   };
@@ -507,13 +507,12 @@ if (misses.length) {
 }
 
 fs.mkdirSync(store.dir, { recursive: true });
-// tmp + 同盘 rename:嵌入动辄几分钟,中途被 Ctrl+C 不能留下半截向量文件(下次读就是脏数据)
-fs.writeFileSync(EMB_PATH + '.' + process.pid + '.tmp', Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength));
-fs.renameSync(EMB_PATH + '.' + process.pid + '.tmp', EMB_PATH);
+// tmp + fsync + 同盘 rename(atomicWriteFileSync):嵌入动辄几分钟,中途被 Ctrl+C 不能留下半截向量文件(下次读就是脏数据);
+// 20261218 修:Windows 覆盖式 rename 偶发 EPERM/EBUSY 由原子写内有限退避重试吸收(旧裸 renameSync 一失败=EMB/PAIRED 错位全量重嵌)
+atomicWriteFileSync(EMB_PATH, Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength));
 // 配对快照用**内存中的 chunks**(2026-11-11 修竞态):旧实现重读 CHUNKS_PATH 文件,若 chunks 在
 // 嵌入期间被 build.mjs 重新生成(行数变化),EMB 行数与 PAIRED 行数错位 → 下次 buildReuse 判 null,复用全失效
-fs.writeFileSync(PAIRED_PATH + '.' + process.pid + '.tmp', chunks.map((c) => JSON.stringify(c)).join('\n') + '\n');
-fs.renameSync(PAIRED_PATH + '.' + process.pid + '.tmp', PAIRED_PATH); // 配对快照原子替换(2026-11-10 二次审计 P1-3+M2 漏列):copyFileSync 中途断电=向量与快照错位,下次重嵌被固化
+atomicWriteFileSync(PAIRED_PATH, chunks.map((c) => JSON.stringify(c)).join('\n') + '\n'); // 配对快照原子替换(2026-11-10 二次审计 P1-3+M2 漏列):copyFileSync 中途断电=向量与快照错位,下次重嵌被固化
 writeVectorMeta(backend, { model: emb.model, dim: emb.dim, backend, chunks: chunks.length, signature: curSig, builtAt: new Date().toISOString() });
 clearProgress(); // meta 落盘=终值生效,删进度文件,面板条由 meta.chunks 收口(100%)
 console.log(`[ok] 完成:复用 ${hit} + 新嵌入 ${misses.length} = ${chunks.length} × ${emb.dim} 维,耗时 ${((Date.now() - t0) / 1000).toFixed(0)}s(模型仅处理 ${misses.length} 块)`);

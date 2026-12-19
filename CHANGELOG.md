@@ -3,6 +3,60 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.2.6(2026-12-19)
+
+### 修复
+
+**三协议主力模型 tab 的「该档现在先调…」显示与解析混入其他协议模型**
+- 旧况:主力模型配置页各协议 tab 的四档下拉候选已按该协议筛(共享池),但据此派生的各档默认链(`tiers`)/生效提示(`chains`)/主力解析(`resolved`)漏了按协议过滤——例如 openai 协议在共享池里没有模型时,「未设:该档现在先调 …」仍显示 openai-responses 池里的模型(如 glm-5.4@zcode:new-provider-5),与候选下拉口径不一致。`doctor` 与 CLI `--resolve --protocol` 存在同样漏传(代理转发端本身是按 `protocols` 筛的,不受影响)。
+- 现在:`primaryOptions` 的每个协议视图(`protocolEntry`)把 `protocols: [p]` 传进 `deriveTierChains`/`resolvePrimaryModels`,`doctor` 传 `[docProtocol]`,CLI `--resolve` 传 `[resolveProtocol]`——三处与代理转发同口径,空协议池的档位链/提示/解析均为空,不再借其他协议的模型。
+
+**auto 跨协议桥有损内容 fail-closed 回归(S14-N1)**
+- 旧况:v1.2.5 共享池重构后 auto 请求入站协议 ≠ 池协议时按信封桥转发,但桥只搬 text/tool_use/tool_result,含 thinking / is_error / cache_control / 多模态的请求会被**静默丢块**。
+- 现在:auto 请求含上述不可无损映射内容且入站协议 ≠ 池协议时本地 409 `auto_lossy_bridge_refused` 拒桥(不建/不动段锁、不打上游、账本记 `reason=auto-lossy-bridge:<flags>`);无损内容照常过桥;入站协议=池协议不受影响。
+
+**嵌入对组落盘 EPERM 致旧向量全量重嵌**
+- 旧况:嵌入收尾两处落盘为裸 `writeFileSync(tmp)+renameSync`;Windows 覆盖式 rename 偶发 EPERM/EBUSY 时 EMB 成功而 PAIRED 失败,下次 `buildReuse` 判 null → 全量重嵌(实测两次各 20+ 分钟)。
+- 现在:四处落盘改走 `proc.mjs atomicWriteFileSync`(fsync + EPERM/EBUSY/EACCES 退避重试),瞬时占用被吸收,两文件一致落盘。
+
+**面板嵌入进度收尾才跳变(D4)**
+- 旧况:切模增量重嵌期间面板恒显「94%」约 20 分钟,收尾一次跳 100%(分子取 max(meta.chunks, done),旧 meta 大于新 done)。
+- 现在:活跃嵌入期间分子直取实时 done(允许先回落再爬升),无活跃 run 回落 meta.chunks。
+
+**其他修复**
+- 探活双布局假阴性(S16-F1):`proc.mjs` 增 `rankResidentCandidates`(布局无关候选排序),安装版常驻在双布局机上不再被漏认。
+- 零数据夜信号(S16-F2):bench 双臂全 skipped 时退出码 2 + 首行标红。
+- 记忆蒸馏 `[memory.llm]` 解析抽成叶子模块 `code-index/memorixLlmConfig.mjs`(config-read 摘要与 memorixStatus 快通道共用单源),新增 `test/tray/memorixLlmConfig.test.mjs` 守卫。
+
+### 变更
+
+**本地可部署的量化模型统一归 R1 轻量档**
+- 模型名按非字母数字切 token 后命中以下任一特征即归 R1(不看品牌三档):① 参数量标记 `35b/27b/14b/8b/7b/0.6b/1.5b` 与 MoE 激活参数 `a3b/a22b`(`^(?:a)?\d+(?:\.\d+)?b$`);② 量化格式标记 `q4/q8/q4f16/iq4/awq/gptq/int4/4bit/nf4/fp8/fp4/exl2/gguf/bnb/w4a16/w8a8` 等。
+- 单源判定 `modelRoute.mjs isLocalQuantModelName`(`tierOfModel` 内先于品牌三档判定);链派生/主力下拉/账本 servedTier/计价档位全部同口径。非量化模型名(glm-5.4、qwen3.8-max、kimi-k3.1-pro、gpt-4o 等)不受影响;用户自定义 `modelTiers` 也不覆盖此规则(名字特征,不是可配置后缀)。
+- 实弹:本机 `qwen4-35b-a3b-ud-q4_k_xl@zcode:new-provider-6` 由 R2 档改落 R1 档(主力下拉各协议 tab 的 R1 候选/默认链同步)。
+
+**参数配置界面重构:「主力模型配置」改名「auto模型配置」,自定义模型菜单并入**
+- 状态面板「参数配置」下拉去除独立「自定义模型」菜单项;原「主力模型配置」菜单项改名「auto模型配置」。
+- 「auto模型配置」页在「默认模型优先级」tab 后新增同名「auto模型配置」tab:左右两栏显示共享模型池全部可用模型——左栏=tokensaver 前缀的工具内自定义模型(顶部「新增」按钮,每行「编辑」「删除」,点击跳转模型配置界面,编辑自动载入模型信息;同厂商多个模型各自独立一行,显示 `tokensaver/模型名称` + 档位标签;分组行只显示模型厂商名 + 同行协议类型);右栏=agent 工具宿主侧配置经快照同步的模型(只读,按「宿主名称/模型名称」显示,模型提供商名称右侧显示协议类型,所有模型按宿主排列)。
+- 「模型配置」界面布局与行为逻辑同「记忆蒸馏配置」页(单列表单);差异点:providerId(唯一标识)每次新增自动生成 10 位随机码(不手填);名称字段改称「模型厂商」(可选,不填默认空,显示回落 providerId);模型名称输入框支持英文逗号分隔一次导入多个模型,**中文逗号「，」拒收**(保存前与写侧单源 `normalizeCustomModels` 同口径报错,提示改英文逗号,不静默拆分入库)。
+- 协议改为必填:模型配置界面协议下拉去除「不设置(宽松不筛)」选项,写侧单源(`tokensaverPool.upsert`)新增条目必须选 anthropic/openai/openai-responses 之一(同一 API 不同协议的 baseUrl 不同,不做宽松不筛);修改未提供时沿用原值;读侧对手工遗留的无 protocol 条目仍按空协议宽松读取(兼容不迁移)。
+- 三协议主力模型 tab 的四档下拉:因存在同厂商同模型去重逻辑(按供应商 baseUrl 精确相同判定),候选显示名不再沿用「宿主名称/模型名称」,改为去重使用的域名变量作宿主名,即「域名/模型名称」;域名变量=baseUrl 的**注册域**(hostname 去掉末尾公共后缀段,如 `ark.cn-beijing.volces.com` → `volces`、`developer.amd.com.cn` → `amd`;IP/localhost/单段主机名原样,端口保留),解析单源在 code-index(`modelRoute.mjs domainOfBaseUrl`),无 baseUrl 回落供应商前缀。注意去重键仍是 baseUrl 精确全串,域名变量只服务显示名。
+
+**Codex 放弃 auto 档动态模型路由(省耗记账与 Memorix 保留)**
+- Codex 不再支持动态模型路由(`routing.supported=false`):auto 灯恒灰,不再播种 `[model_providers.tokensaver]` 入口,不再维护 `TOKENSAVER_PROXY_KEY` 占位环境变量。
+- 移除 Codex 专有 auto 路由实现:模型目录 catalog(`codexPool.mjs`)/`/apps/codex/models` 端点、Codex 工具线格式翻译(`codexToolBridge.mjs`)、Codex 恒 responses 协议池特例。
+- Codex 的省耗记账(钩子/read-guard/read-nudge/turn-close)与 Memorix(命令钩子/MCP `[mcp_servers.memorix]`)接入保持不变。
+
+**hook-relay 兜底整体移除**
+- 2026-11-26 relay 退役后 C# 兜底(hook-relay.cs / ensureHookRelay / 两守卫测试)一并删除,钩子统一 node 直启;仓库内不再有 relay 代码。
+
+### 安装包
+
+- 文件:`TokenSaver-Setup-1.2.6.exe`
+- 大小:269455506 字节
+- SHA-256:`38dca65796de7b81b519aad5fb4611e68d81b8f9863012cf3f245bd2e0bfad1c`
+- SHA-512(base64,与 latest.yml 一致):`m1mkfSHG7V0hY4GsUeCUQbj1bgDO6UhbGpg3/Cv+jYyRY71mJm5aOIeZEf1zm3iBeoc+Mxbf0UpukTMvxABciw==`
+
 ## v1.2.5(2026-12-16)
 
 ### 重构

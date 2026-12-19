@@ -33,12 +33,11 @@ import { normalizeType, L1_TYPES, classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, TIER_FROM_TYPE } from './tierClassify.mjs';
 import { tierTruthFromAxes } from './tierTruth.mjs';
 import { promptKey, SEMANTIC_AXIS, INTENSITY_AXIS } from './buildExemplars.mjs'; // 双轴常量已下沉至 buildExemplars(不再反向依赖 autoLabel)
-import { resolveZcodeV2Dir } from './virtualProvider.mjs'; // doctor 库存走 v2Dir 配置制(与快照同源,无循环)
+import { resolveZcodeV2Dir, normalizeAutoProtocol } from './virtualProvider.mjs'; // doctor 库存走 v2Dir 配置制(与快照同源,无循环);normalizeAutoProtocol 供 --resolve 协议归一(2026-12-19)
 import zcodeHostSpec from './hosts/zcode.mjs'; // 路由支持方(阶段三 2026-12-04):按 hosts/index.mjs ROUTING_HOST_IDS 的同一谓词(routing.supported)
 import qoderHostSpec from './hosts/qoder.mjs'; // 派生。此处直接取叶子规格而非 import 注册表整表(免连带加载 cursor 规格);两处须同步,由 hostSpec 契约测试断言。
 import piHostSpec from './hosts/pi.mjs';
 import opencodeHostSpec from './hosts/opencode.mjs';
-import codexHostSpec from './hosts/codex.mjs';
 
 /** auto 档动态模型路由支持方(≡ hosts/index.mjs ROUTING_HOST_IDS;primaryOptions 的 host='all' 合并池)。
  *  导出仅为 test/hooks/hostSpec.test.mjs 断言其与注册表派生值一致(局部镜像的同步守卫)。
@@ -46,13 +45,12 @@ import codexHostSpec from './hosts/codex.mjs';
 export const ROUTING_HOSTS = [
   ...(zcodeHostSpec.routing?.supported ? ['zcode'] : []),
   ...(qoderHostSpec.routing?.supported ? ['qoder'] : []),
-  ...(codexHostSpec.routing?.supported ? ['codex'] : []),
   ...(piHostSpec.routing?.supported ? ['pi'] : []),
   ...(opencodeHostSpec.routing?.supported ? ['opencode'] : []),
 ];
 
 /** 宿主显示名(2026-12-12 主力模型 tab 页用):取自宿主规格 label 叶子,不引注册表整表。 */
-const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label, pi: piHostSpec.label, opencode: opencodeHostSpec.label, codex: codexHostSpec.label };
+const HOST_LABELS = { zcode: zcodeHostSpec.label, qoder: qoderHostSpec.label, pi: piHostSpec.label, opencode: opencodeHostSpec.label };
 
 const HOME = os.homedir();
 // 向量库分层(2026-11-10 分发架构):base=服务器下发整包(客户端**只读**),local=本地增量层。
@@ -460,13 +458,37 @@ export const DEFAULT_MODEL_TIERS = {
 };
 const GRADE_BASE = { normal: 'R2', mid: 'R3', high: 'R4' };
 
-/** 模型 id → 四档(R1/R2/R3/R4)。v4:品牌默认档,轻量后缀降一档,flash 恒 R1。纯函数可测。
+/**
+ * 本地量化模型名特征判定(2026-12-19 用户令:本地部署的量化模型统一归类为 R1 轻量档)。
+ * 按非字母数字切 token 后小写等值匹配,命中任一类即命中(不要求同时命中):
+ *   ① 参数量标记:35b / 27b / 14b / 8b / 7b / 0.6b / 1.5b,Moe 激活参数 a3b / a22b —— `^(?:a)?\d+(?:\.\d+)?b$`;
+ *   ② 量化格式标记:
+ *      - llama.cpp / Ollama GGUF:q2_k / q4_k_m / q4_k_xl / q8_0(切词后为 q2/q4/q8)/ iq4_xs / q4f16(ONNX 合并 token);
+ *      - AWQ / GPTQ:awq / gptq / int4 / int8 / 4bit / 8bit / nf4;
+ *      - FP8 / FP4:fp8 / fp4;EXL2:exl2;GGUF 文件名后缀:gguf;bitsandbytes:bnb;W4A16/W8A8;
+ *      - 分词后 `q4`/`q8` 等已足够覆盖 q4_k_m/q4_0/q8_0 等组合写法。
+ * 边界说明:纯函数只认名字(不依赖 baseUrl)——tierOfModel 同时被链派生/下拉/账本 servedTier 共用,
+ * 按端点判会让账本与链口径不一致;远端托管但名字带这些 token 的模型(如 7B 蒸馏款)同样按 R1 处理。
+ * 反例(不命中):glm-5.4、qwen3.8-max、deepseek-v4-pro、MiniMax-M3(无尺寸/量化 token);
+ * Ollama 无标签 `:latest` 或纯 `qwen3:14b` 命中 14b(参数量) 可识别,但若模型名完全无 token 则无法按名判定。
+ */
+const SIZE_TOKEN_RE = /^(?:a)?\d+(?:\.\d+)?b$/;
+const QUANT_TOKEN_RE = /^(?:i?q[0-9]+(?:f\d+)?|awq|gptq|int[248]|[248]bit|nf4|fp[48]|exl2|gguf|bnb|w4a16|w8a8)$/;
+export function isLocalQuantModelName(modelId) {
+  const tokens = String(modelId || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return tokens.some((t) => SIZE_TOKEN_RE.test(t) || QUANT_TOKEN_RE.test(t));
+}
+
+/** 模型 id → 四档(R1/R2/R3/R4)。v4:品牌默认档,轻量后缀降一档,flash 恒 R1;
+ *  2026-12-19 增:本地量化模型名(参数量/量化格式 token)统一归 R1。纯函数可测。
  *  非法入参(表为 null/数组、后缀非数组)在函数内回落默认表——解构默认值只兜 undefined,兜不住显式 null。 */
 export function tierOfModel(modelId, { modelTiers = DEFAULT_MODEL_TIERS, lightSuffixes = DEFAULT_LIGHT_SUFFIXES } = {}) {
   const id = String(modelId || '');
   const tokens = id.split(/[^A-Za-z0-9]+/).filter(Boolean).map((t) => t.toLowerCase());
   // flash 恒 R1(2026-11-06 v3.1 口径保留:最便宜日常主力价带,品牌 flash 也截在此档)
   if (tokens.includes('flash')) return 'R1';
+  // 本地量化模型统一归 R1(2026-12-19 用户令;参数量/量化格式 token 命中即归轻量档,不参与品牌三档降档)
+  if (isLocalQuantModelName(id)) return 'R1';
   const mt = modelTiers && typeof modelTiers === 'object' && !Array.isArray(modelTiers) ? modelTiers : DEFAULT_MODEL_TIERS;
   const ls = Array.isArray(lightSuffixes) ? lightSuffixes.map((t) => String(t).toLowerCase()) : DEFAULT_LIGHT_SUFFIXES;
   const grade = normalizeModelTiers(mt)[brandOf(id)] || 'normal'; // 未识别品牌=normal
@@ -549,7 +571,7 @@ export function normalizePrimaryModels(primaryModels) {
 
 /**
  * 按协议取主力模型配置(2026-12-16 用户裁定:共享模型清单后主力模型改按**模型协议**分表——
- * 各端只按参数配置选中的协议筛可路由清单,主力钉档随协议走,Codex 恒 openai-responses)。
+ * 各端只按参数配置选中的协议筛可路由清单,主力钉档随协议走)。
  *  新形态:primaryModels = { anthropic: {r1..r4}, openai: {r1..r4}, 'openai-responses': {r1..r4} }——每协议只看自己的子表。
  *  旧形态只读兼容,**不落盘迁移**:
  *   - 扁平 {r1..r4}(顶层键全 ∈ 档位键)= 协议无关的老全局表,各协议同表回落(2026-11-30 原语义);
@@ -613,6 +635,38 @@ const toEntry = (c) => `${c.modelId}@${c.providerId}`;
 export function hostOfProviderId(pid) {
   const at = String(pid || '').indexOf(':');
   return at > 0 ? String(pid).slice(0, at) : '';
+}
+
+/**
+ * 模型域名(2026-12-18 用户令:三协议主力模型下拉不再用「宿主名称/模型名称」,改显
+ * 「去重使用的域名变量/模型名称」;2026-12-19 用户令收紧:仅用于显示名时取**注册域**——
+ * hostname 去掉末尾「.<公共后缀>」后的那一段,如 ark.cn-beijing.volces.com → volces、
+ * developer.amd.com.cn → amd;IP/localhost/单段主机名原样;含非默认端口时端口仍保留。
+ * 注意:去重键仍是 baseUrl 精确全串(routablePool),本函数只服务显示名;解析失败/无 baseUrl
+ * 返回空串由调用方回落。单源在核心:渲染层不解析 URL、不复述此规则。
+ */
+export function domainOfBaseUrl(baseUrl) {
+  const raw = String(baseUrl || '').trim();
+  if (!raw) return '';
+  let u;
+  try { u = new URL(raw); } catch { return ''; }
+  const host = u.host || u.hostname || '';
+  if (!host) return '';
+  const [name, port] = host.includes(':') ? [host.slice(0, host.lastIndexOf(':')), host.slice(host.lastIndexOf(':'))] : [host, ''];
+  const low = name.toLowerCase();
+  // IP/localhost/单段主机名(无点)= 无可再缩的注册域,原样
+  if (!low.includes('.') || low === 'localhost' || /^\d+(\.\d+){3}$/.test(low) || low.startsWith('[')) return host;
+  const labels = low.split('.');
+  // 公共后缀(两段式 ccTLD 如 com.cn / co.uk 与单段 gTLD 如 com / cn):注册域=去掉末尾公共后缀后的那一段
+  const TWO_LABEL_SUFFIXES = new Set(['com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn', 'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'co.kr', 'or.kr', 'com.au', 'net.au', 'org.au', 'com.br', 'com.mx', 'com.tr', 'co.in', 'com.sg', 'com.hk']);
+  const suffixLen = TWO_LABEL_SUFFIXES.has(labels.slice(-2).join('.')) ? 2 : 1;
+  return labels[labels.length - 1 - suffixLen] + port;
+}
+
+/** 宿主显示名(2026-12-18:auto模型配置页右侧清单「宿主名称/模型名称」用);未知前缀回落前缀原文。 */
+export function hostLabelOf(hostId) {
+  const id = String(hostId || '');
+  return HOST_LABELS[id] || id;
 }
 
 function brandPriorityOf(brandPriority) {
@@ -724,6 +778,9 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
     const opts = {
       ...baseOpts,
       providerOrder: Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(snap?.providerOrder || {}).flat(),
+      // 2026-12-19 修:协议 tab 的候选池/派生链/主力解析必须同按该协议筛(此前只筛了 pool,
+      // def/chains/resolved 漏传 protocols ⇒ openai 池无模型时仍显示/解析其他协议的模型)
+      protocols: [p],
     };
     const pool = routablePool(shared, [p], tierOptsOf(tco.modelTiers, tco.lightSuffixes));
     const pm = primaryModelsForProtocol(mr.primaryModels, p);
@@ -739,10 +796,17 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
     }
     const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
     const providerNameOf = (pid) => String(shared?.providers?.[pid]?.providerName || ''); // 客户端显示名(2026-12-12 用户令;Qoder 空串)
+    const domainOf = (pid) => domainOfBaseUrl(shared?.providers?.[pid]?.baseUrl); // 2026-12-18:下拉宿主名=去重域名(baseUrl host)
     const models = pool
       .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
-      // host=模型宿主(2026-12-16 用户令:下拉显示「模型宿主/模型名称」),单源=providerId 前缀(hostOfProviderId)
-      .map((x) => ({ model: x.modelId, provider: x.providerId, host: hostOfProviderId(x.providerId), providerName: providerNameOf(x.providerId), tier: x.tier, entry: `${x.modelId}@${x.providerId}` }));
+      // host=模型宿主显示名(2026-12-18 用户令:三协议主力下拉改显「去重域名/模型名称」;无 baseUrl 回落 providerId 前缀)
+      .map((x) => ({
+        model: x.modelId, provider: x.providerId,
+        host: domainOf(x.providerId) || hostOfProviderId(x.providerId),
+        hostId: hostOfProviderId(x.providerId), hostLabel: hostLabelOf(hostOfProviderId(x.providerId)),
+        domain: domainOf(x.providerId),
+        providerName: providerNameOf(x.providerId), tier: x.tier, entry: `${x.modelId}@${x.providerId}`,
+      }));
     const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase(), v]));
     return {
       id: p,
@@ -755,7 +819,24 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
     };
   };
   if (protocol === 'all') {
-    return { protocol, protocols: PRIMARY_PROTOCOLS.map((p) => protocolEntry(p)), brandPriority, defaultBrandPriority: DEFAULT_BRAND_PRIORITY };
+    // 共享模型池全量可用清单(2026-12-18 auto模型配置页):routablePool 单源(同厂商同模型去重同口径),
+    // 不按协议筛;hostId/hostLabel 供「宿主名称/模型名称」显示,source=tokensaver 的条目属左侧自维护清单。
+    const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
+    const sharedModels = routablePool(shared, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes))
+      .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
+      .map((x) => {
+        const p = shared?.providers?.[x.providerId] || {};
+        const hostId = hostOfProviderId(x.providerId);
+        return {
+          model: x.modelId, provider: x.providerId,
+          hostId, hostLabel: hostLabelOf(hostId), domain: domainOfBaseUrl(p.baseUrl),
+          providerName: String(p.providerName || ''),
+          protocols: Array.isArray(p.protocols) ? p.protocols.map(String) : [],
+          tier: x.tier, entry: `${x.modelId}@${x.providerId}`,
+          source: hostId === 'tokensaver' ? 'tokensaver' : 'host',
+        };
+      });
+    return { protocol, protocols: PRIMARY_PROTOCOLS.map((p) => protocolEntry(p)), sharedModels, brandPriority, defaultBrandPriority: DEFAULT_BRAND_PRIORITY };
   }
   return protocolEntry(PRIMARY_PROTOCOLS.includes(String(protocol)) ? protocol : 'anthropic');
 }
@@ -1120,8 +1201,7 @@ export function providerBelongsToHost(provider, host) {
 
 /**
  * 路由清单解析(2026-12-16 用户裁定重构:**共享模型清单**——所有 auto 宿主共用同一份
- * proxy-upstreams.json,不再按宿主过滤;协议筛选由代理请求链路按 config.autoProtocol 完成,
- * Codex 例外恒 openai-responses)。
+ * proxy-upstreams.json,不再按宿主过滤;协议筛选由代理请求链路按 config.autoProtocol 完成)。
  *  本函数保留原签名作兼容入口(查询端 doctor/CLI/测试同口径),恒返回全量 providers;
  *  host 参数仅作审计标签,不参与过滤。ingress 数组原样保留(入口继承语义见 snapshotUpstreams)。
  */
@@ -1399,9 +1479,11 @@ export function doctor({ home = HOME, dataDir = DATA_DIR, cfg = null, currentMod
   // (宿主 UI 拖动序;Qoder 端=设置文件键序)排;共享清单后取序合并各宿主序。配置同键 providerOrder 可覆盖快照序。
   const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(upstreams?.providerOrder || {}).flat();
   // 主力模型(2026-11-30;2026-12-16 按协议分表)与代理端同口径入链:每档主力钉链头;primaryModels 逐档给出解析结果(配了却没生效要可解释)
+  // 2026-12-19 修:补 protocols:[docProtocol]——此前漏传,doctor 的链/解析混入其他协议模型(与代理端 protocols: poolProtocols 不一致)
   const primaryModels = primaryModelsForProtocol(mr.primaryModels, docProtocol);
-  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases });
-  const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels });
+  const protocolOpts = { protocols: [docProtocol] };
+  const tierChains = deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases, ...protocolOpts });
+  const primaryReport = resolvePrimaryModels(upstreams, { brandPriority, ...tierClassifyOptions(c, dataDir), providerPriority: mr.providerPriority || [], providerOrder, aliases: mr.aliases, primaryModels, ...protocolOpts });
   const snapInventory = inventoryFromUpstreams(upstreams);
   // 每档解析一次(快照口径,与代理转发同一份 inventory):报告各档链头与代理可达性
   const resolved = TIER_ORDER_DESC.map((t) => {
@@ -1582,9 +1664,10 @@ async function cli(argv) {
     const brandPriority = Array.isArray(mr.brandPriority) && mr.brandPriority.length ? mr.brandPriority : DEFAULT_BRAND_PRIORITY;
     const providerOrder = Array.isArray(mr.providerOrder) ? mr.providerOrder : Object.values(upstreams?.providerOrder || {}).flat();
     // 主力模型按协议分表(2026-12-16):--resolve 口径与代理端一致,只吃 --protocol(缺省 config.autoProtocol)子表
-    const primaryModels = primaryModelsForProtocol(mr.primaryModels, val('--protocol', String(readJson(path.join(dataDir, 'code-index.config.json'))?.autoProtocol || 'anthropic')));
-    // 链条目钉死供应商(2026-11-24) + 同名跨家取序口径与代理端同源
-    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
+    const resolveProtocol = normalizeAutoProtocol(val('--protocol', String(readJson(path.join(dataDir, 'code-index.config.json'))?.autoProtocol || 'anthropic'))) || 'anthropic';
+    const primaryModels = primaryModelsForProtocol(mr.primaryModels, resolveProtocol);
+    // 链条目钉死供应商(2026-11-24) + 同名跨家取序口径与代理端同源;2026-12-19 修:补 protocols 筛选(与代理端同口径)
+    const r = resolveTier(tier, { cfg: { ...cfg, modelRouting: { ...mr, chains: deriveTierChains(upstreams, { brandPriority, ...tierClassifyOptions(cfg, dataDir), providerPriority: mr.providerPriority || [], providerOrder, primaryModels, aliases: mr.aliases, protocols: [resolveProtocol] }), providerOrder } }, inventory: inventoryFromUpstreams(upstreams), health: readHealth(dataDir), currentModel });
     console.log(JSON.stringify(r));
     return;
   }

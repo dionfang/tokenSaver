@@ -27,6 +27,8 @@ import { resolveBase, gpuOptions } from './ollamaGuard.mjs'; // 探活请求的�
 import { resolveZcodeV2Dir, isAutoModelName } from './virtualProvider.mjs'; // auto 虚拟条目检测(20261128;virtualProvider 不 import 本文件,无环)
 import { HOSTS, HOST_IDS, ROUTING_HOST_IDS } from './hosts/index.mjs'; // 宿主描述注册表(阶段三):auto 灯支持方与入口探测单源(init 已传递加载,无环)
 import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Claude Desktop MCP 配置路径解析(2026-12-15;叶子模块,无环)
+import { memorixMemoryLlmConfig } from './memorixLlmConfig.mjs'; // [memory.llm] 只读单源(2026-12-18 抽叶子:config-read 摘要共用,本文件重依赖不便被拉)
+export { memorixMemoryLlmConfig }; // 测试与外部消费方 import 路径保持不变
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -80,28 +82,7 @@ export function memorixEmbeddingEndpoint({ home = os.homedir() } = {}) {
   } catch { return null; }
 }
 
-/** 读 ~/.memorix/config.toml [memory.llm] 段(蒸馏 LLM,2026-11-30 起单源;面板回显用):provider/model/base_url
- *  平铺键极简解析(与 memorixEmbeddingEndpoint 同口径);api_key 不回显(只回 configured: true/false,
- *  面板只需知道配没配 key,不把密钥读进渲染层)。读不到/无段 → null。 */
-export function memorixMemoryLlmConfig({ home = os.homedir() } = {}) {
-  try {
-    const text = fs.readFileSync(path.join(home, '.memorix', 'config.toml'), 'utf8');
-    const lines = text.split('\n');
-    const s = lines.findIndex((l) => l.trim() === '[memory.llm]');
-    if (s < 0) return null;
-    const out = { provider: null, model: null, baseUrl: null, apiKey: false };
-    for (let i = s + 1; i < lines.length; i++) {
-      if (/^\s*\[/.test(lines[i])) break;
-      const m = /^\s*(provider|model|base_url|api_key)\s*=\s*"([^"]*)"/.exec(lines[i]);
-      if (!m) continue;
-      if (m[1] === 'provider') out.provider = m[2];
-      if (m[1] === 'model') out.model = m[2];
-      if (m[1] === 'base_url') out.baseUrl = m[2];
-      if (m[1] === 'api_key' && m[2] && m[2] !== 'none') out.apiKey = true;
-    }
-    return out.provider || out.model || out.baseUrl ? out : null;
-  } catch { return null; }
-}
+/** memorixMemoryLlmConfig 已抽叶子模块 memorixLlmConfig.mjs(2026-12-18):import + re-export 供本文件与外部测试同路径消费。 */
 
 /** 同一服务端点判定(探针专用):协议+端口一致且主机同为回环或同名字即同一端点(Memorix 模板写 127.0.0.1,
  *  用户 config 可能把 ollamaBase 写成 localhost,不能因此判成两个服务)。解析失败=false。 */

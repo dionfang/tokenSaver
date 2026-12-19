@@ -59,12 +59,12 @@ import { localOnnxCached } from './localRerank.mjs';
 import { spawnLogged, atomicWriteFileSync, findNodeScriptProcesses } from './proc.mjs';
 import { startBackgroundSync, appendWatchdogLog } from './memorixWatchdog.mjs';
 import { resolveClaudeDesktopConfig } from './hosts/claude-desktop.mjs'; // Claude Desktop MCP 配置路径解析(动态包族名)
-import { listTokensaverProviders, upsertTokensaverProvider, removeTokensaverProvider, TOKENSAVER_PROVIDERS_FILE } from './tokensaverPool.mjs'; // 自定义模型清单(2026-12-17 参数配置页;写语义单源在该模块)
+import { listTokensaverProviders, upsertTokensaverProvider, removeTokensaverProvider, newCustomProviderId, TOKENSAVER_PROVIDERS_FILE } from './tokensaverPool.mjs'; // 自定义模型清单(2026-12-17 参数配置页;写语义单源在该模块)
 
 const here = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
 export const HOOK_TOOLS = ['cursor', 'zcode', 'qoder', 'trae', 'claude-code', 'codex', 'pi', 'opencode'];
-const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [protocol:]r2=模型|品牌(四档主力模型,按模型协议分表 anthropic|openai|openai-responses;裸档位=三协议同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --custom-models-list(只读输出自维护模型清单 JSON,apiKey 掩码)  --custom-model-add <json>(新增自定义供应商;json 含 providerId/baseUrl/apiKey/models[,protocol/providerName])  --custom-model-update <json>(修改;json 必含 providerId,apiKey 留空=沿用原值)  --custom-model-del <providerId>(删除;三者写完自动刷新共享快照)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
+const INIT_USAGE = '可用参数: --roots "D:/a,D:/b"(并入,可重复)  --set-roots "D:/a,D:/b"(整表替换,可重复;传空=清空)  --model-in ollama|local  --auto-protocol anthropic|openai|openai-responses(auto 动态路由协议,默认 anthropic)  --hooks all|detected|cursor|zcode|qoder|trae|claude-code|codex|pi|opencode  --routing-on(显式开路由记账,向导完成携带)  --memorix-llm-provider openai|anthropic|response  --memorix-llm-model <模型名>  --memorix-llm-base-url <端点>  --memorix-llm-api-key <key>(四参成组,只支持独立API)  --primary-model [protocol:]r2=模型|品牌(四档主力模型,按模型协议分表 anthropic|openai|openai-responses;裸档位=三协议同写,可重复;传空=清该档)  --brand-priority glm,minimax,deepseek,...(品牌优先序整表重排,须含全部默认品牌无重复;2026-12-12)  --custom-models-list(只读输出自维护模型清单 JSON,apiKey 掩码)  --custom-model-add <json>(新增自定义供应商;json 含 baseUrl/apiKey/models/protocol[,providerId(缺省自动生成 10 位随机码)/providerName(缺省空,显示回落 providerId)];protocol 必填=anthropic|openai|openai-responses,不同协议 baseUrl 不同不做宽松不筛)  --custom-model-update <json>(修改;json 必含 providerId,apiKey 留空=沿用原值)  --custom-model-del <providerId>(删除;三者写完自动刷新共享快照)  --ollama-tune(仅写用户级 OLLAMA_MAX_LOADED_MODELS=5 后退出,不做其余部署;向导 gpu 复检用)  --interactive(命令行问答)。等号写法也认。';
 
 /**
  * 从进程环境判断当前是哪个 agent。认不出返回 null。
@@ -135,57 +135,6 @@ export function ensureOllamaMaxLoaded({ platform = process.platform, env = proce
     return { ok: true, already: false, note: `已写入用户级 ${KEY}=${WANT}(防嵌入模型被 LRU 驱逐)——对已在运行的 Ollama 需重启后生效` };
   } catch (e) {
     return { ok: false, already: false, note: `${KEY} 配置异常(${e?.message || e}),不影响安装` };
-  }
-}
-
-/** Codex auto 入口占位密钥(2026-12-15):[model_providers.tokensaver] 的 env_key=TOKENSAVER_PROXY_KEY,
- *  Codex 启动时要求该用户级环境变量非空(否则报 Missing environment variable)。本地代理不校验入站密钥
- *  (真实上游凭据在路由快照里),故值恒为占位串。名称/值单源在此:init 写入、uninit 清理(仅删占位值)、
- *  安装器/卸载器受控镜像(跨侧一致性由 test/tray/appUpdater.test.mjs 断言)。 */
-export const CODEX_PROXY_KEY_NAME = 'TOKENSAVER_PROXY_KEY';
-export const CODEX_PROXY_KEY_VALUE = 'local-proxy-placeholder';
-
-/** 写用户级 TOKENSAVER_PROXY_KEY(win32: reg query→add + PowerShell 广播;已有非空用户值不覆盖)。
- *  幂等、失败不抛;注入 run 供单测。CODE_INDEX_NO_ENV_WRITE=1 时跳过(门禁套件隔离真实注册表)。 */
-export function ensureCodexProxyKey({ platform = process.platform, env = process.env, run = spawnSync } = {}) {
-  const KEY = CODEX_PROXY_KEY_NAME, WANT = CODEX_PROXY_KEY_VALUE;
-  if (String(env.CODE_INDEX_NO_ENV_WRITE || '') === '1') return { ok: true, already: true, skipped: true, note: `已跳过 ${KEY} 写入(测试隔离)` };
-  if (platform !== 'win32') {
-    return env[KEY]
-      ? { ok: true, already: true, note: `环境变量已设 ${KEY}` }
-      : { ok: true, already: false, note: `Linux/macOS:建议设 ${KEY}=${WANT}(Codex auto 入口 env_key 需要)` };
-  }
-  try {
-    const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-    const cur = ((/REG_SZ\s+(.+?)\s*$/m.exec(String(q.stdout || '')) || [])[1] || '').trim();
-    if (q.status === 0 && cur) {
-      return { ok: true, already: true, note: cur === WANT ? `${KEY} 已配置(${WANT})` : `${KEY} 已有用户自定义值,保留不覆盖` };
-    }
-    const set = run('reg', ['add', 'HKCU\\Environment', '/v', KEY, '/t', 'REG_SZ', '/d', WANT, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-    if (set.status !== 0) return { ok: false, already: false, note: `${KEY} 写入失败(可手工设用户环境变量 ${KEY}=${WANT})` };
-    try { run('powershell', ['-NoProfile', '-Command', `[Environment]::SetEnvironmentVariable("${KEY}","${WANT}","User")`], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
-    return { ok: true, already: false, note: `已写入用户级 ${KEY}=${WANT}(Codex auto 入口占位密钥)` };
-  } catch (e) {
-    return { ok: false, already: false, note: `${KEY} 配置异常(${e?.message || e})` };
-  }
-}
-
-/** 卸载时移除用户级 TOKENSAVER_PROXY_KEY:仅值等于本模块占位串才删(防误删用户自定义),并广播。 */
-export function removeCodexProxyKey({ platform = process.platform, env = process.env, run = spawnSync } = {}) {
-  const KEY = CODEX_PROXY_KEY_NAME, WANT = CODEX_PROXY_KEY_VALUE;
-  if (String(env.CODE_INDEX_NO_ENV_WRITE || '') === '1') return { removed: false, skipped: true, note: `已跳过 ${KEY} 移除(测试隔离)` };
-  if (platform !== 'win32') return { removed: false, note: `Linux/macOS:如需移除请手工 unset ${KEY}` };
-  try {
-    const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-    const cur = ((/REG_SZ\s+(.+?)\s*$/m.exec(String(q.stdout || '')) || [])[1] || '').trim();
-    if (q.status !== 0 || !cur) return { removed: false, note: `${KEY} 未设置` };
-    if (cur !== WANT) return { removed: false, note: `${KEY} 为用户自定义值,保留` };
-    const del = run('reg', ['delete', 'HKCU\\Environment', '/v', KEY, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-    if (del.status !== 0) return { removed: false, note: `${KEY} 删除失败(可手工移除用户环境变量)` };
-    try { run('powershell', ['-NoProfile', '-Command', `[Environment]::SetEnvironmentVariable("${KEY}",$null,"User")`], { windowsHide: true, encoding: 'utf8', timeout: 10_000 }); } catch { /* 广播尽力 */ }
-    return { removed: true, note: `已移除用户级 ${KEY}(占位值)` };
-  } catch (e) {
-    return { removed: false, note: `${KEY} 移除异常(${e?.message || e})` };
   }
 }
 
@@ -300,7 +249,7 @@ export function parseInitArgs(argv) {
       let payload = null;
       try { payload = JSON.parse(cm.raw); } catch { /* 落到下方形态报错 */ }
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-        return { error: `--custom-model-${cm.op} 的取值必须是 JSON 对象(如 {"providerId":"my-gate","baseUrl":"https://...","apiKey":"...","models":["m1"]})。${INIT_USAGE}` };
+        return { error: `--custom-model-${cm.op} 的取值必须是 JSON 对象(如 {"baseUrl":"https://...","apiKey":"...","models":["m1","m2"],"protocol":"openai"};add 的 providerId 可省略=自动生成 10 位随机码、protocol 必填,update 必含 providerId)。${INIT_USAGE}` };
       }
       cm.payload = payload;
       if (cm.op === 'update' && !String(payload.providerId ?? '').trim()) return { error: '--custom-model-update 的 JSON 必须含 providerId' };
@@ -1517,10 +1466,11 @@ function runCustomModelsOp(cm) {
     }
     const existing = listTokensaverProviders().map((p) => p.providerId);
     if (cm.op === 'add') {
-      const id = String(cm.payload.providerId ?? '').trim();
-      if (!id) throw new Error('providerId 不能为空');
+      // 2026-12-18 用户令:每次添加自动生成 10 位随机码 providerId(调用方未给时;生成单源在 tokensaverPool)
+      let id = String(cm.payload.providerId ?? '').trim();
+      if (!id) id = newCustomProviderId();
       if (existing.includes(id)) throw new Error(`供应商已存在: ${id}(修改请用 --custom-model-update)`);
-      const r = upsertTokensaverProvider({ entry: cm.payload });
+      const r = upsertTokensaverProvider({ entry: { ...cm.payload, providerId: id } });
       return finishCustomModelsWrite(r, `新增 ${id}`);
     }
     if (cm.op === 'update') {
@@ -2214,73 +2164,11 @@ export function cleanCursorWorkspaceHooks(root) {
   ok(`[${path.basename(root)}] Cursor 工作区钩子已清理${fileGone ? '(空壳 hooks.json 已删除)' : ''}(钩子在用户级 ~/.cursor/hooks.json)`);
 }
 
-/** GUI 子系统中继 exe(闪窗方案 C' 本地等效,2026-11-13;2026-11-26 退役,保留作兜底)。
- *  【当前状态】运行时不使用:ZCode 3.18.2 已给钩子 spawn 加 windowsHide,且不用 KILL_ON_JOB_CLOSE
- *  级联杀,中继的两个存在理由都消失 → rewriteZcodeUserHooks 默认 relayExe=null 走 node 直启。
- *  打包也不含编译产物(见 tray/electron-builder.yml 的 "!bin/hook-relay.exe")。
- *  【兜底用途】源码 hook-relay.cs 仍在包内:若将来 ZCode 回归闪窗/级联杀,三种方式可重新启用——
- *  ①init 传 relayExe:'auto';②调用方显式传 exe 路径;③本函数会按需用系统 csc 现编(无需发布新包)。
- *  编不出时回退 node 直启(仅剩入口闪窗),不影响功能。 */
-export const HOOK_RELAY_EXE = path.join(here, 'bin', 'hook-relay.exe');
-export const HOOK_RELAY_CS = path.join(here, 'hook-relay.cs');
-
-/** 中继是否过期(2026-11-26):构建标识的唯一真源是 hook-relay.cs 里的字面量 TOKENSAVER_RELAY_BUILD="…",
- *  编译后以 UTF-16 字面量存在 exe 里(.NET #US 堆)。exe 里找不到当前标识 = 源码改过而 exe 没重编。
- *  不用 mtime 比:复制/打包不保 mtime 时,「新源码+旧 exe」同批落盘会被判成同步(initSetRoots 夹具的 cpSync 即如此)。
- *  任一读不到(无 exe/无源码/源码无标识)→ 不过期:宁用旧 exe,不退化成 node 直启闪窗。路径可注入供单测。 */
-export function hookRelayStale({ exe = HOOK_RELAY_EXE, cs = HOOK_RELAY_CS } = {}) {
-  try {
-    const id = /TOKENSAVER_RELAY_BUILD"\]\s*=\s*"([^"]+)"/.exec(fs.readFileSync(cs, 'utf8'))?.[1];
-    if (!id) return false;
-    return !fs.readFileSync(exe).includes(Buffer.from(id, 'utf16le'));
-  } catch { return false; }
-}
-
-const cscPath = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-
-/** 确保 GUI 中继在位。默认只做「缺则首编」;rebuild=true(仅 init 主流程经 rewriteZcodeUserHooks 传入)时,
- *  源码改过而 exe 没重编(hookRelayStale)才重编替换——测试走 auto 实况时不得改动线上 bin/。
- *  exe/cs/csc 可注入供单测。 */
-export function ensureHookRelay({ rebuild = false, exe = HOOK_RELAY_EXE, cs = HOOK_RELAY_CS, csc = cscPath() } = {}) {
-  if (process.platform !== 'win32') return { relay: null, note: '非 Windows,回退 node 直启' };
-  const have = fs.existsSync(exe);
-  if (have && !(rebuild && hookRelayStale({ exe, cs }))) return { relay: exe, note: '已有中继' };
-  // 过期重编不成时沿用旧 exe:只是缺新能力(钩子脚本据 TOKENSAVER_RELAY_DETACH_SAFE 回落慢而正确的路径),不该退化成闪窗
-  const keepOld = (why) => (have ? { relay: exe, note: `${why},沿用旧中继` } : { relay: null, note: `${why},回退 node 直启` });
-  if (!fs.existsSync(csc)) return keepOld('无 .NET Framework csc');
-  if (!fs.existsSync(cs)) return keepOld('缺 hook-relay.cs');
-  const binDir = path.dirname(exe);
-  const name = path.basename(exe);
-  const tmp = `${exe}.${process.pid}.new`;
-  const old = `${exe}.${process.pid}.old`;
-  try {
-    fs.mkdirSync(binDir, { recursive: true });
-    // 上次替换时旧 exe 仍被别的会话的钩子占用而没删掉的,现在再清
-    for (const f of fs.readdirSync(binDir)) {
-      if (!f.startsWith(`${name}.`) || !/^\.\d+\.old$/.test(f.slice(name.length))) continue;
-      try { fs.rmSync(path.join(binDir, f), { force: true }); } catch { /* 仍被占用,下次再清 */ }
-    }
-    // 运行中的 exe 覆盖不了、删不掉,但改得了名(Windows 映像文件语义):先编到旁路文件,旧 exe 挪开让位,新 exe 换名上位
-    const r = spawnSync(csc, ['-nologo', '-target:winexe', `-out:${tmp}`, cs], { timeout: 60000, windowsHide: true });
-    if (r.status !== 0 || !fs.existsSync(tmp)) throw new Error(String(r.stderr || '未知编译错误').slice(0, 200));
-    if (have) fs.renameSync(exe, old);
-    try { fs.renameSync(tmp, exe); }
-    catch (e) { if (have) { try { fs.renameSync(old, exe); } catch { /* 旧 exe 挪不回来,下次 init 再补 */ } } throw e; }
-    if (have) { try { fs.rmSync(old, { force: true }); } catch { /* 旧中继仍被占用,下次 init 再清 */ } }
-    ok(`[user] 钩子 GUI 中继已编译:bin/${name}${have ? '(源码更新,已替换旧中继)' : ''}(入口+子进程零闪,stdout 契约不变)`);
-    return { relay: exe, note: have ? '源码更新,已重编替换' : '现编译成功' };
-  } catch (e) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* 没产出 */ }
-    console.error(`[warn] 中继编译失败,${have ? '沿用旧中继' : '回退 node 直启'}:${e.message}`);
-    return keepOld(`编译失败:${e.message}`);
-  }
-}
-
-function zcodeProcess(script, timeoutMs, statusMessage, extraArgs = [], relayExe = null) {
-  // 2026-11-26 relay 退役:默认 node 直启(ZCode 3.18.2 已带 windowsHide,不再闪窗)。
-  // 仅当显式传 relayExe(兜底启用钩子中继)时改走 GUI 子系统 exe,脚本进 args。
+function zcodeProcess(script, timeoutMs, statusMessage, extraArgs = []) {
+  // 2026-11-26 relay 退役(node 直启,ZCode 3.18.2 已带 windowsHide,不再闪窗);
+  // 2026-12-18 用户裁定:C# 中继兜底整体移除(hook-relay.cs 删、装配链拆),恒 node 直启。
+  // 历史 relay 形条目(exe 入口)仍由 isCodeIndexHookRef 识别改写回 node 直启。
   const scriptPosix = script.split(path.sep).join('/');
-  if (relayExe) return { type: 'process', command: relayExe.split(path.sep).join('/'), args: [scriptPosix, ...extraArgs], timeoutMs, statusMessage };
   return { type: 'process', command: 'node', args: [scriptPosix, ...extraArgs], timeoutMs, statusMessage };
 }
 
@@ -2427,12 +2315,11 @@ function qoderAgentUsageScanSource(hooksDir) {
  * ZCode 用户级接线:~/.zcode/cli/config.json 的 hooks 键,绝对路径直指本模块脚本。
  * 该文件还存插件开关等其他状态,只动 hooks 键;同文件其他钩子保留。无 workspace 信任门控。
  */
-export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, rebuildRelay = false } = {}) {
+export function rewriteZcodeUserHooks({ home = os.homedir() } = {}) {
   // 2026-11-26 relay 退役:ZCode 3.18.2 已修闪窗(钩子 spawn 带 windowsHide)且不用 KILL_ON_JOB_CLOSE
   // (JobObject 仅 SILENT_BREAKAWAY_OK),node 直启既不闪窗也不杀后台——relay 的两个存在理由都消失。
-  // 默认 null=node 直启(生产唯一路径)。hook-relay.cs 保留作兜底:显式传 exe 路径或 'auto'
-  // 才会启用中继形(新版 ZCode 若回归闪窗/级联杀时用);'auto'=ensureHookRelay 按需现编。
-  const relay = relayExe === 'auto' ? ensureHookRelay({ rebuild: rebuildRelay }).relay : relayExe;
+  // 2026-12-18 用户裁定:C# 中继兜底整体移除(hook-relay.cs 删、装配链拆),恒 node 直启;
+  // 历史 relay 形条目(exe 入口)仍由 isCodeIndexHookRef 识别改写回 node 直启。
   const cfgPath = zcodeSpec.configPathOf(home); // 路径单源在 HostSpec(与 hooksStatus 判定同取)
   let cfg = {};
   if (fs.existsSync(cfgPath)) {
@@ -2458,8 +2345,8 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
   let grouped = [];
   for (const g of zcodeSpec.hookPlan({ moduleDir: here })) {
     const last = grouped[grouped.length - 1];
-    if (g.groupKey && last && last.event === g.event && last.groupKey === g.groupKey) last.procs.push(zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs, relay));
-    else grouped.push({ event: g.event, groupKey: g.groupKey || null, matcher: g.matcher, procs: [zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs, relay)] });
+    if (g.groupKey && last && last.event === g.event && last.groupKey === g.groupKey) last.procs.push(zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs));
+    else grouped.push({ event: g.event, groupKey: g.groupKey || null, matcher: g.matcher, procs: [zcodeProcess(path.join(here, g.script), g.timeoutMs, g.statusMessage, g.extraArgs)] });
   }
   for (const g of grouped) {
     push(g.event, g.matcher ? { matcher: g.matcher, hooks: g.procs } : { hooks: g.procs });
@@ -2471,7 +2358,6 @@ export function rewriteZcodeUserHooks({ home = os.homedir(), relayExe = null, re
 
 // 虚拟供应商清单逻辑已抽到 virtualProvider.mjs(与 snapshot-refresh 的自动同步共用同一实现)
 import { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry, normalizeAutoProtocol, resolveZcodeV2Dir } from './virtualProvider.mjs';
-import { syncCodexCatalog } from './codexPool.mjs'; // Codex 模型目录(2026-12-16 独立池退役:catalog 由共享快照生成)
 export { mirroredModelUnion, virtualProviderStaleness, ensureVirtualProviderEntry };
 // HostSpec 注册表(阶段二,2026-12-04):四端钩子计划/转发器清单/最小钩子数的真源迁 hosts/,
 // init 的 rewrite 引擎与 hooksStatus/uninit/deploySync 经原导出名继续零改动消费。
@@ -2720,7 +2606,7 @@ export function disciplineItems({ rel, dataRel, packed = false, toolDir = null }
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
     P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
-    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Codex、Pi、OpenCode;Cursor、TRAE、Claude Code 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。**Codex(2026-12-16 独立池退役)**:不再有自维护的 data/routing/codex-pool.json,Codex 与其它 auto 宿主共用共享模型清单,只调度 openai-responses 协议池;auto 入口=config.toml 追加 [model_providers.tokensaver](不动官方 openai provider 与顶层默认模型,切回官方内置零配置);模型下拉由代理端点 /apps/codex/models 供数(catalog 由共享快照按 responses 协议生成;Codex 自定义 provider 无 model_catalog_url 时下拉回落 OpenAI 模型)。Claude Code 判不支持:全局唯一的 ANTHROPIC_BASE_URL 改指代理会挤掉官方内置模型,做不到随时切回'),
+    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Pi、OpenCode;Cursor、TRAE、Claude Code、Codex 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。'),
   ];
   return items;
 }
@@ -2845,8 +2731,7 @@ const readConfigAutoProtocol = () => {
 const resolvedAutoProtocol = normalizeAutoProtocol(parsedArgs.autoProtocol) || normalizeAutoProtocol(readConfigAutoProtocol()) || 'anthropic';
 if (hookTools.includes('zcode')) {
   currentStep = 'zcode-virtual-entry(ZCode auto 档播种)';
-  // relay 已退役(2026-11-26):默认 relayExe=null 走 node 直启,不传 rebuildRelay——
-  // 传了也不会编(rebuildRelay 只在 relayExe==='auto' 分支被消费),留着会误导读者以为还在用中继。
+  // relay 兜底已整体移除(2026-11-26 退役,2026-12-18 用户裁定删兜底):恒 node 直启。
   rewriteZcodeUserHooks({});
   // autoName 不传(2026-11-07 定影语义):现有 auto 系名原样保持,改名权只在会话开启钩子
   const vp = ensureVirtualProviderEntry({ autoProtocol: resolvedAutoProtocol });
@@ -2870,20 +2755,6 @@ for (const id of ['claude-code', 'codex']) {
   const rw = rewritePlanHost({ id, moduleDir: here, isOurs: isCodeIndexHookRef, home: os.homedir() });
   if (rw.ok) ok(`[user] ${HOSTS[id].label} 用户级钩子已写入 ${rw.file}`);
   else console.error(`  [warn] ${HOSTS[id].label}: ${rw.note}`);
-  // Codex auto 路由(2026-12-15 B 案):钩子写完即播种 auto 入口(写 config.toml,与钩子同文件族)
-  if (id === 'codex' && rw.ok) {
-    const seed = HOSTS[id].routing.seedAuto({ home: os.homedir(), proxyPort: PROXY_PORT, writeFile: atomicWriteFileSync });
-    if (seed.seeded || seed.refreshed) ok(`[user] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
-    else console.log(`  [note] ${HOSTS[id].label} 虚拟模型:${seed.note}`);
-    // Codex 的 env_key 要求用户级环境变量非空(2026-12-15):入口属于本模块即确保占位密钥在位
-    // (托盘修复按钮走 init --hooks codex,同样经此补齐;用户自定义同名供应商时不碰)。
-    if (seed.active) {
-      const key = ensureCodexProxyKey();
-      if (key.ok && !key.already) ok(`[user] Codex 环境变量:${key.note}`);
-      else if (key.ok) console.log(`  [note] Codex 环境变量:${key.note}`);
-      else console.error(`  [warn] Codex 环境变量:${key.note}`);
-    }
-  }
 }
 for (const id of ['pi', 'opencode']) {
   if (!hookTools.includes(id)) continue;
@@ -2908,19 +2779,6 @@ if (!fs.existsSync(codeMapPath)) {
 // 默认路由价格表(P2,2026-11-24):缺失才播种、已有不覆盖;auto 综合费率行与成本统计依赖它
 const mpSeed = seedDefaultModelPrices();
 if (mpSeed.seeded) ok(`已播种默认路由价格表:${mpSeed.file}(代表价,请按实际资费调整)`);
-// Codex 模型目录(2026-12-16 独立池退役):catalog 改由共享快照按 responses 协议生成(codexPool.mjs)。
-// 先确保快照在位(init 播种的虚拟条目要进快照),再由快照重生成 catalog。
-try {
-  const snapFile = path.join(DATA_DIR, 'routing', 'proxy-upstreams.json');
-  if (!fs.existsSync(snapFile)) {
-    const sr = spawnSync(process.execPath, [path.join(here, 'snapshot-refresh.mjs')], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-    if (sr.status === 0) ok('路由快照已生成');
-    else console.error(`  [warn] 路由快照刷新失败(rc=${sr.status}),Codex 目录与 auto 首次调用可能 502,下一轮会话钩子会自愈`);
-  }
-  const cat = syncCodexCatalog({ dataDir: DATA_DIR });
-  if (cat.ok) ok(`Codex 模型目录已同步:${cat.file}(${cat.count} 条,含 auto)`);
-  else console.log(`  [note] Codex 模型目录未生成:${cat.note}(需 data/routing/codex-catalog-template.json 与路由快照)`);
-} catch (e) { console.error(`  [warn] Codex 模型目录同步失败:${e && e.message ? e.message : e}`); }
 log(`提示:项目资产都在 ${DATA_DIR} 目录下——配置 code-index.config.json、知识地图 CODE_MAP.md、索引 chunks.jsonl/index.json/vectors/(向量)。Ollama/local 模型权重不随本目录复制。`);
 // 结果框(2026-11-07 用户要求):顶部大字安装结果 + v2Dir 重要提示。
 // ZCode 数据存储路径可在其设置里修改,迁移是复制不是移动——旧 ~/.zcode/v2 文件仍在但不再更新,

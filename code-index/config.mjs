@@ -266,6 +266,8 @@ export const DEFAULT_CONFIG = {
   //   modelTiers=品牌三档默认表(normal=deepseek/glm/qwen/minimax→R2 / mid=kimi/grok/gemini→R3 / high=claude/gpt→R4,
   //   未识别品牌按 normal 兜底);lightSuffixes=轻量版本后缀(命中即默认档降一档,R1 封底,flash 恒 R1)。
   //   pro/max 不特殊:档位语义与品牌等级一一对应。改这里即可重排四档链,不用动代码。
+  // 本地量化模型(2026-12-19 用户令):模型名含参数量 token(35b/14b/8b/a3b/0.6b…)或量化格式 token
+  //   (q4_k_m/q8_0/awq/gptq/int4/4bit/fp8/gguf…)统一归 R1 轻量档,不看品牌三档(modelRoute.isLocalQuantModelName 单源)。
   // retryOnRateLimit(2026-11-03):运行时 429/5xx 同轮重选开关,默认 true——转发拿到可重试错误时不向客户端透传空回复,
   //   而是同轮冷却失败模型→重跑 resolveTier(档内滑下一个 / R4→R3→R2→R1 降档)→换模型重发;maxRetries=同轮最多重发次数
   //   (默认 2,硬上限 5)。只在 tier 模式且能重解析出新模型时才真的重发,否则等价旧的单次透传;设 false 整体关闭回到旧行为。

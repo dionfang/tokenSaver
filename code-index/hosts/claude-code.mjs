@@ -2,7 +2,7 @@
  * hosts/claude-code.mjs — Claude Code 宿主描述。
  * 钩子是官方 settings.json 的 command 钩子，事件名与载荷同 Claude 形状（--agent claude）。
  * 注入必须包在 hookSpecificOutput 里（与 TRAE 同族）。
- * 动态路由不做：只有一把 ANTHROPIC_BASE_URL，没有带密钥的多供应商清单（2026-11-28 准入）。
+ * 动态路由不做（2026-12-17 用户裁定放弃 auto 动态模型路由；保留省耗记账与 Memorix）。
  * 叶子模块：只 import node 内置。
  */
 import path from 'node:path';

@@ -266,7 +266,7 @@ export function recordPayloadKeys(payload, { dataDir = DATA_DIR, file = null, mi
 }
 
 // ---------- CLI:node proxyKeepalive.mjs --ensure(20261120 托盘死亡重拉看护配套) ----------
-// 托盘 60s 周期兜底调本入口(空载荷=无条件保活③),钩子链断(如 hook-relay 缺件)时保活不再依赖钩子。
+// 托盘 60s 周期兜底调本入口(空载荷=无条件保活③),钩子链断(如钩子条目缺失/损坏)时保活不再依赖钩子。
 // fail-open:任何异常都输出 JSON 且 exit 0,绝不阻塞托盘周期。
 // --port <n>(2026-12-08):可选,仅供测试把保活指向临时端口。不传 = 本形态默认端口(托盘调用不传,行为不变)。
 // 由来:契约测试原先直接跑 `--ensure` 落在 dev 布局的 8117 上,端口无代理时会真的分离拉起一个 dev 代理

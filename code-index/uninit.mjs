@@ -17,7 +17,6 @@
  * 不动:data/(索引、节约账、read-guard 记录)、code-index/ 本体、CODE_MAP.md、.gitignore、
  *       用户自己的 skills 与其他工具的钩子、用户级环境变量 OLLAMA_MAX_LOADED_MODELS
  *       (init 设=5,良性 Ollama 驻留调优、可能用户自设,保留不回退)。重新部署:node init.mjs
- *  另:Codex auto 入口的占位环境变量 TOKENSAVER_PROXY_KEY 仅值等于本模块占位串才删(用户自定义值保留)。
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -39,7 +38,6 @@ import {
   removeCursorMemorixMcp,
   removeTraeMemorixMcp,
   removeClaudeDesktopMcp,
-  removeCodexProxyKey,
 } from './init.mjs';
 import { uninstallPlanHost, removeBridge, removeHostMcp } from './hostInstall.mjs';
 import { atomicWriteFileSync } from './proc.mjs';
@@ -264,14 +262,7 @@ function main() {
   for (const id of ['claude-code', 'codex']) {
     const u = uninstallPlanHost({ id, home: os.homedir(), isOurs: isCodeIndexHookRef });
     say(`  [ok] ${HOSTS[id].label}:${u.removed ? `移除 ${u.groups} 组钩子` : '无本模块钩子'}(${u.file})`);
-    // Codex auto 入口对称摘除(2026-12-15):钩子/入口同文件族,与 pi/opencode 的 removeAuto 同口径
-    if (id === 'codex') {
-      const a = HOSTS[id].routing.removeAuto({ home: os.homedir(), writeFile: atomicWriteFileSync });
-      say(`  [ok] ${HOSTS[id].label}:${a.removed ? '虚拟模型入口已摘([model_providers.tokensaver])' : '无虚拟模型入口'}`);
-    }
   }
-  const ck = removeCodexProxyKey();
-  say(`  [${ck.removed ? 'ok' : 'skip'}] Codex 环境变量:${ck.note}`);
   for (const id of Object.keys(BRIDGE_FORWARDERS)) {
     const b = removeBridge({ id, home: os.homedir() });
     const a = HOSTS[id].routing.removeAuto({ home: os.homedir(), writeFile: atomicWriteFileSync });

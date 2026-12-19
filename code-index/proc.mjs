@@ -118,6 +118,25 @@ export function findNodeScriptProcesses({ scriptNames = [], moduleDir = '', plat
   return out;
 }
 
+/**
+ * 布局无关的常驻候选排序(20261218 修 S16-F1):findNodeScriptProcesses 的 moduleDir 是排除语义
+ * ("别的项目同名脚本不算"),双布局机上按开发仓目录过滤会漏认安装版常驻
+ * (Program Files/%LOCALAPPDATA% 下的 resources/node_modules/code-index)→ 客户端接管机探活恒假阴性。
+ * 用法:调用方**不传 moduleDir** 全量扫,把命中交给本函数按「cmdline 含 code-index 目录段」过滤,
+ * preferDirs(开发仓 code-index 目录)命中排前。返回排序后的候选数组(过滤掉非 TokenSaver 布局的同名脚本)。
+ */
+export function rankResidentCandidates(hits, preferDirs = []) {
+  const prefs = (Array.isArray(preferDirs) ? preferDirs : [preferDirs])
+    .map((d) => String(d || '').split(/[\\/]/).join('/')).filter(Boolean);
+  const ranked = (hits || []).filter((p) => /[\\/]code-index[\\/]/.test(String((p && p.cmd) || '')));
+  ranked.sort((a, b) => {
+    const ra = prefs.some((d) => a.cmd.includes(d)) ? 0 : 1;
+    const rb = prefs.some((d) => b.cmd.includes(d)) ? 0 : 1;
+    return ra - rb;
+  });
+  return ranked;
+}
+
 /** 分离后台 node 脚本,stdout/stderr 追加到 logAbs。调用方负责 unref 后的语义。args 可传附加参数。 */
 export function spawnLogged(scriptAbs, logAbs, cwd, args = []) {
   fs.mkdirSync(path.dirname(logAbs), { recursive: true });

@@ -1,6 +1,6 @@
 # TokenSaver
 客户端下载 
-[TokenSaver-Setup-1.2.4.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.4/TokenSaver-Setup-1.2.4.exe)
+[TokenSaver-Setup-1.2.6.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.6/TokenSaver-Setup-1.2.6.exe)
 
 ![6fef6c29bd276909955f0554c53376b.png](https://raw.gitcode.com/user-images/assets/11189521/a7a5a091-4e8e-41dc-aa34-1b01e1c23e52/6fef6c29bd276909955f0554c53376b.png '6fef6c29bd276909955f0554c53376b.png')
 ## 中文项目简介
@@ -18,13 +18,13 @@ TokenSaver 是跑在本机的 Agent 提效工具,有三大核心功能模块。�
 | Cursor | ✓ | ✗ | ✓ |
 | TRAE | ✓ | ✗ | ✓ |
 | Claude Code | ✓ | ✗ | ✓ |
-| Codex | ✓ | ✓ | ✓ |
+| Codex | ✓ | ✗ | ✓ |
 | Pi | ✓ | ✓ | ✓ |
 | OpenCode | ✓ | ✓ | ✓ |
 
 - **✓ 支持**:该工具由安装程序自动接线(`init` 写入用户级钩子与 MCP 注册),装完即用。
 - **✗ 不支持**:该能力在此工具上不成立,面板对应状态灯恒为灰色,不做任何自动配置注入。
-  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers；Codex 不再有独立池（2026-12-16 退役），与其它 auto 宿主共用共享模型清单、只调度 openai-responses 协议池（auto 入口写进 config.toml 的 `[model_providers.tokensaver]`，官方 openai provider 不动，可随时切回内置模型；其 `env_key=TOKENSAVER_PROXY_KEY` 由 init/安装器在未设时写入占位用户级环境变量，卸载只删占位值）。内置模型一律不参与路由。
+  - **动态模型路由**的准入条件是「auto 档虚拟模型能写入该工具内的自定义模型清单,并经本地代理透传做难度定档与换模型」。Cursor、TRAE、Claude Code、Codex 不满足。Pi 读 `models.json`，OpenCode 读 `opencode.json` 的 providers。内置模型一律不参与路由。
 
 ### 环境
 
@@ -74,7 +74,7 @@ ollama pull tev1:0.8b
 #### 动态模型路由(要点)
 
 - 会话选 `auto` 虚拟模型即启用;本地代理按 prompt 难度每轮定档 R1-R4,贵模型只在必要时用;续接轮沿用当前档不反复换档。
-- ZCode、Qoder、Codex、Pi、OpenCode 支持,且只对以自定义模型接入的供应商生效;内置模型不参与路由。Cursor、TRAE、Claude Code 不支持。
+- ZCode、Qoder、Pi、OpenCode 支持,且只对以自定义模型接入的供应商生效;内置模型不参与路由。Cursor、TRAE、Claude Code、Codex 不支持。
 - 费率以 R3=1x 为基准(R1≈0.05x / R2≈0.5x / R4≈3.6x),长期实测综合费率 ≈0.15x。
 - 上游限流/配额尽自动换下一家模型;各端共用共享模型清单,auto 按参数配置选中的协议筛池,段内池协议保持一致。
 - 生效条件与配置字段见「配置」的 modelRouting 段。
@@ -92,7 +92,7 @@ ollama pull tev1:0.8b
 
 #### 客户端安装(托盘守护程序,推荐)
 
-安装包随 Release 发布:在线包 ≈257MB(1.2.4 实物口径 269,447,587 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
+安装包随 Release 发布:在线包 ≈257MB(1.2.6 实物口径 269455506 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
 首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
@@ -130,7 +130,7 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--set-roots`:逗号分隔目录**整表替换**(与 `--roots` 的合并语义相反;可重复传,传空=清空)。
 
-`--hooks`:`all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围接线:动态模型路由只装 ZCode、Qoder、Codex、Pi、OpenCode。
+`--hooks`:`all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`。只写选中工具的会话 hook,不改其他工具已有文件。不传时按「项目简介」的兼容范围接线:动态模型路由只装 ZCode、Qoder、Pi、OpenCode。
 
 `--model-in`:`ollama` 或 `local`,写入 `modelIn`,不改模型名。新建配置时不传则为 `local`,已有配置不传则保持原路径。
 
@@ -142,9 +142,9 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 
 `--primary-model`:`[protocol:]r1=...|[protocol:]r2=...|...` 按模型协议分表设置四档主力模型(可重复,按协议+档合并;`protocol` 取 `anthropic|openai|openai-responses`,裸档位=三协议同写;传 `[protocol:]r2=` 空值清该档)。
 
-`--brand-priority`:`glm,minimax,deepseek,...` 整表重排品牌优先序(须恰好含全部默认 9 品牌且无重复;只改次序不增删;也可以直接用托盘「参数配置 → 主力模型配置」页的「默认模型优先级」tab 调整)。
+`--brand-priority`:`glm,minimax,deepseek,...` 整表重排品牌优先序(须恰好含全部默认 9 品牌且无重复;只改次序不增删;也可以直接用托盘「参数配置 → auto模型配置」页的「默认模型优先级」tab 调整)。
 
-`--custom-models-*`:TokenSaver 自维护模型清单(`data/routing/tokensaver-providers.json`,2026-12-17)。`--custom-models-list` 只读输出清单 JSON(apiKey 掩码);`--custom-model-add <json>` 新增条目(json 含 `providerId/baseUrl/apiKey/models`,可选 `providerName/protocol`,写完自动刷新共享快照);`--custom-model-update <json>` 修改(必含 `providerId`;apiKey 留空=沿用原值;未提供字段沿用原值);`--custom-model-del <providerId>` 删除。日常增删改也可用托盘「参数配置 → 自定义模型」页(同一 CLI 通道)。
+`--custom-models-*`:TokenSaver 自维护模型清单(`data/routing/tokensaver-providers.json`,2026-12-17)。`--custom-models-list` 只读输出清单 JSON(apiKey 掩码);`--custom-model-add <json>` 新增条目(json 含 `baseUrl/apiKey/models/protocol`,可选 `providerName`;`providerId` 缺省自动生成 10 位随机码;protocol 必填=anthropic|openai|openai-responses(同一 API 不同协议 baseUrl 不同,不做宽松不筛);`models` 支持英文逗号/换行分隔一次导入多个,**中文逗号「，」拒收**;写完自动刷新共享快照);`--custom-model-update <json>` 修改(必含 `providerId`;apiKey 留空=沿用原值;未提供字段沿用原值);`--custom-model-del <providerId>` 删除。日常增删改也可用托盘「参数配置 → auto模型配置 → auto模型配置」tab 左栏(同一 CLI 通道;2026-12-18 原独立「自定义模型」菜单已并入)。
 
 `--ollama-tune`:只写用户级 `OLLAMA_MAX_LOADED_MODELS=5` 后退出,不做其余部署。
 
@@ -188,14 +188,14 @@ node init.mjs [--roots "<路径1>[,<路径2>...]"] [--set-roots "<路径1>[,<路
 | 键 | 说明 |
 |---|---|
 | `enabled` | prompt-guard 门控(默认 `true`)。关闭=停 L1 分类、定档行注入与路由日志;auto 流量无论开关都照常路由 |
-| `primaryModels` | 按模型协议的四档主力模型 `{anthropic:{r1..r4:'模型[@供应商]' 或 品牌名'}, openai:{...}, openai-responses:{...}}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。各协议只看自己的子表;旧全局形态 `{r1..r4}` 仍可读(只读兼容,回落仅限原 zcode/qoder 双宿主);旧按工具分表(宿主键)同样只读兼容。也可用托盘「参数配置 → 主力模型配置」页 |
+| `primaryModels` | 按模型协议的四档主力模型 `{anthropic:{r1..r4:'模型[@供应商]' 或 品牌名'}, openai:{...}, openai-responses:{...}}`(默认 `{}` 不设):每档可配一个**先调**的主力,主力不可用再走默认优先级链;写模型可跨档,写品牌名则把本档该品牌模型整组提到链头。各协议只看自己的子表;旧全局形态 `{r1..r4}` 仍可读(只读兼容,回落仅限原 zcode/qoder 双宿主);旧按工具分表(宿主键)同样只读兼容。也可用托盘「参数配置 → auto模型配置」页(2026-12-18 改名,原「主力模型配置」) |
 | `brandPriority` | 同档品牌的调用优先序(默认 glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | 同名模型挂多供应商时的取序,配额尽自动滑下一供应商 |
 | `retryOnRateLimit` / `maxRetries` | 上游失败同轮换模型重试(默认 true / 2) |
 | `switchGuard` | 上下文过厚时不升档(默认开,阈值 20 万 tokens) |
-| 其余键 | (品牌三档表/轻量后缀/门控等)有默认值,一般不用改;要改见 [`部署使用说明.txt`](code-index/部署使用说明.txt) |
+| 其余键 | (品牌三档表/轻量后缀/门控等)有默认值,一般不用改;要改见 [`部署使用说明.txt`](code-index/部署使用说明.txt)。**本地量化模型归 R1**:模型名含参数量标记(`35b/14b/8b/a3b/0.6b`…)或量化格式标记(`q4_k_m/q8_0/awq/gptq/int4/4bit/fp8/gguf`…)自动归 R1 轻量档,不看品牌三档(2026-12-19) |
 
-生效范围:ZCode、Qoder、Codex、Pi、OpenCode;auto 只调度以**自定义模型**接入的供应商,接入协议不限(Anthropic Messages / OpenAI Chat Completions / OpenAI Responses 均可)。各端共用同一份共享模型清单(快照按宿主前缀归一),auto 请求按「参数配置选中的协议」筛可路由池;auto 激活段内池协议保持一致,入站端点与池协议不符时按信封桥转发(选型绝不跨出池协议)。
+生效范围:ZCode、Qoder、Pi、OpenCode;auto 只调度以**自定义模型**接入的供应商,接入协议不限(Anthropic Messages / OpenAI Chat Completions / OpenAI Responses 均可)。各端共用同一份共享模型清单(快照按宿主前缀归一),auto 请求按「参数配置选中的协议」筛可路由池;auto 激活段内池协议保持一致,入站端点与池协议不符时按信封桥转发(选型绝不跨出池协议)。
 
 ### 仓库模块
 
@@ -224,13 +224,13 @@ TokenSaver is a local agent productivity tool with three core feature modules.
 | Cursor | ✓ | ✗ | ✓ |
 | TRAE | ✓ | ✗ | ✓ |
 | Claude Code | ✓ | ✗ | ✓ |
-| Codex | ✓ | ✓ | ✓ |
+| Codex | ✓ | ✗ | ✓ |
 | Pi | ✓ | ✓ | ✓ |
 | OpenCode | ✓ | ✓ | ✓ |
 
 - **✓ supported**: the installer wires this tool automatically (init writes the user-level hooks and MCP registration) — it works right after install.
 - **✗ not supported**: the capability does not hold on that tool, its status lamp stays grey, and nothing is auto-injected.
-  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, and Claude Code do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`; Codex no longer has a standalone pool (retired 2026-12-16) — it shares the common model list with the other auto hosts and routes only openai-responses-protocol providers (the auto entry is a `[model_providers.tokensaver]` block in config.toml; the official openai provider stays untouched, so built-in models remain one switch away; its `env_key=TOKENSAVER_PROXY_KEY` gets a placeholder user-level value written by init/the installer when unset, and uninstall removes only the placeholder). Built-in models never take part in routing.
+  - **Dynamic model routing** requires that the `auto` virtual model can be written into that tool's own custom-model list and then passed through the local proxy for difficulty grading and model switching. Cursor, TRAE, Claude Code, and Codex do not qualify. Pi reads `models.json`; OpenCode reads the `providers` block in `opencode.json`. Built-in models never take part in routing.
 
 ### Requirements
 
@@ -280,7 +280,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 #### Dynamic model routing (key points)
 
 - Selecting the `auto` virtual model enables it; the local proxy tiers each turn R1-R4 by prompt difficulty so expensive models run only when needed; continuation turns keep the current tier instead of switching back and forth.
-- ZCode, Qoder, Codex, Pi, and OpenCode only, and only for providers wired in as custom models; built-in models never take part in routing. Cursor, TRAE, and Claude Code are not supported.
+- ZCode, Qoder, Pi, and OpenCode only, and only for providers wired in as custom models; built-in models never take part in routing. Cursor, TRAE, Claude Code, and Codex are not supported.
 - Rates use R3 = 1x as base (R1≈0.05x / R2≈0.5x / R4≈3.6x), with the long-run blended rate measured at ≈0.15x.
 - Upstream rate limits / exhausted quotas slide to the next model automatically; all hosts share one model list, auto filters it by the protocol selected in settings, and the pool protocol stays consistent within a segment.
 - Scope and config keys: see the `modelRouting` subsection under "Configuration" below.
@@ -298,7 +298,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 #### Client install (tray guardian, recommended)
 
-The installer ships with the Release: the online package ≈257MiB (v1.2.4 actual size, 269,447,587 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
+The installer ships with the Release: the online package ≈257MiB (v1.2.6 actual size, 269455506 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
 First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 
@@ -336,7 +336,7 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--set-roots`: comma-separated directories that **replace the whole list** (opposite of `--roots`, which merges; repeatable; an empty value clears it).
 
-`--hooks`: `all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": dynamic model routing installs on ZCode, Qoder, Codex, Pi, and OpenCode only.
+`--hooks`: `all` | `detected` | `cursor` | `zcode` | `qoder` | `trae` | `claude-code` | `codex` | `pi` | `opencode`. Only the selected tool's session hooks are written; other tools' files are left as they are. When omitted, detection follows the compatibility scope under "Overview": dynamic model routing installs on ZCode, Qoder, Pi, and OpenCode only.
 
 `--model-in`: `ollama` or `local`. It writes `modelIn` and does not change model names. Omitted on a new config, the path is `local`; omitted when a config already exists, the current path is kept.
 
@@ -348,9 +348,9 @@ node init.mjs [--roots "<path1>[,<path2>...]"] [--set-roots "<path1>[,<path2>...
 
 `--primary-model`: `[protocol:]r1=...|[protocol:]r2=...|...` sets primary models per protocol per tier (repeatable, merged per protocol and tier; `protocol` is `anthropic|openai|openai-responses`; a bare tier writes the same value to all three protocols; an empty value like `[protocol:]r2=` clears that tier for that protocol).
 
-`--brand-priority`: e.g. `glm,minimax,deepseek,...` reorders the whole brand call order list (must contain exactly all 9 default brands with no duplicates; order only — brands cannot be added or removed). The same can be done from the tray's Settings -> primary models page, under the "Default model priority" tab.
+`--brand-priority`: e.g. `glm,minimax,deepseek,...` reorders the whole brand call order list (must contain exactly all 9 default brands with no duplicates; order only — brands cannot be added or removed). The same can be done from the tray's Settings -> auto model config page, under the "Default model priority" tab.
 
-`--custom-models-*`: TokenSaver's self-maintained model list (`data/routing/tokensaver-providers.json`, 2026-12-17). `--custom-models-list` prints the list as JSON (apiKey masked); `--custom-model-add <json>` adds an entry (json holds `providerId/baseUrl/apiKey/models`, optional `providerName/protocol`; the shared snapshot is refreshed automatically after the write); `--custom-model-update <json>` edits one (`providerId` required; an empty apiKey keeps the stored one; omitted fields keep their previous values); `--custom-model-del <providerId>` removes one. Day-to-day add/edit/remove is also available from the tray's Settings -> custom models page (same CLI channel).
+`--custom-models-*`: TokenSaver's self-maintained model list (`data/routing/tokensaver-providers.json`, 2026-12-17). `--custom-models-list` prints the list as JSON (apiKey masked); `--custom-model-add <json>` adds an entry (json holds `baseUrl/apiKey/models/protocol`, optional `providerName`; an omitted `providerId` is auto-generated as a 10-character random code; protocol is required and must be anthropic|openai|openai-responses — the same API uses different baseUrls per protocol, so there is no permissive "unset" mode; `models` accepts English commas/newlines to import several models at once, while a Chinese comma 「，」 is rejected with an error; the shared snapshot is refreshed automatically after the write); `--custom-model-update <json>` edits one (`providerId` required; an empty apiKey keeps the stored one; omitted fields keep their previous values); `--custom-model-del <providerId>` removes one. Day-to-day add/edit/remove is also available from the left column of the tray's Settings -> auto model config -> auto model config tab (same CLI channel; the former standalone "custom models" menu entry was merged in on 2026-12-18).
 
 `--ollama-tune`: only writes user-level `OLLAMA_MAX_LOADED_MODELS=5`, then exits without any other deployment steps.
 
@@ -394,12 +394,12 @@ The `modelRouting` section is scaffolded by init (`enabled` defaults to `true`);
 | Key | Meaning |
 |---|---|
 | `enabled` | prompt-guard gate (default `true`); off stops L1 classification, the tier line, and the routing log — auto routing itself is unaffected |
-| `primaryModels` | Per-protocol primary models `{anthropic:{r1..r4:'model[@provider]' or a brand name}, openai:{...}, openai-responses:{...}}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Each protocol only reads its own sub-table; the legacy global shape `{r1..r4}` is still readable (read-only compatibility; fallback applies only to the original zcode/qoder hosts), as is the older per-tool (host-key) shape. Also configurable from the tray's Settings -> primary models page |
+| `primaryModels` | Per-protocol primary models `{anthropic:{r1..r4:'model[@provider]' or a brand name}, openai:{...}, openai-responses:{...}}` (default `{}` = none): one primary per tier that is **tried first**, falling back to the default priority chain when unavailable; a model may cross tiers, while a brand name moves that brand's models of this tier to the head as a group. Each protocol only reads its own sub-table; the legacy global shape `{r1..r4}` is still readable (read-only compatibility; fallback applies only to the original zcode/qoder hosts), as is the older per-tool (host-key) shape. Also configurable from the tray's Settings -> auto model config page (renamed from "primary models" on 2026-12-18) |
 | `brandPriority` | Within-tier brand call order (default glm,deepseek,qwen,minimax,kimi,grok,claude,gpt,gemini) |
 | `providerPriority` | Same-name ordering when one model is hosted by several providers; an exhausted quota slides to the next one |
 | `retryOnRateLimit` / `maxRetries` | Same-turn model re-selection on upstream failure (default true / 2) |
 | `switchGuard` | No upgrades on very thick context (on by default, threshold 200k tokens) |
-| remaining keys | (tier tables / lightweight suffixes / gates) have defaults, rarely touched — see `部署使用说明.txt` |
+| remaining keys | (tier tables / lightweight suffixes / gates) have defaults, rarely touched — see `部署使用说明.txt`. **Local quantized models map to R1**: a model name carrying a parameter-count token (`35b/14b/8b/a3b/0.6b`…) or a quantization-format token (`q4_k_m/q8_0/awq/gptq/int4/4bit/fp8/gguf`…) is classified R1 regardless of the brand table (2026-12-19) |
 
 Scope: ZCode, Qoder, Pi, and OpenCode take part; auto dispatches only providers wired in as **custom models**. Any of the three protocols works (Anthropic Messages / OpenAI Chat Completions / OpenAI Responses); a continuous auto activation segment stays same-protocol.
 

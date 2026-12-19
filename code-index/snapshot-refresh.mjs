@@ -35,7 +35,6 @@ const files = {
   pi: path.join(home, '.pi', 'agent', 'models.json'),
   opencode: HOSTS.opencode.mcpPathOf(home), // 与宿主共用 json/jsonc 优先序
   tokensaver: TOKENSAVER_PROVIDERS_FILE, // TokenSaver 独立自定义模型源(2026-12-16):改文件即重抓快照(面板维护界面后续)
-  // (Codex 独立池已退役 2026-12-16:Codex 与其它 auto 宿主共用共享清单,无自有池文件可守)
 };
 const bridgeHosts = ROUTING_HOST_IDS.filter((id) => HOSTS[id].bridgeKind);
 const zcodeHooks = HOSTS.zcode.configPathOf(home);
@@ -65,7 +64,7 @@ function sourceStamp() {
 const record = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 function validSource(id, cfg) {
   // 损坏判定在 readJson 之后:坏文件返回 null ⇒ 调用方按「文件损坏」走 retainHosts(保留旧库存)。
-  if (id === 'codex' || id === 'tokensaver') return record(cfg) && Array.isArray(cfg.providers); // 池/独立源文件形态=providers 数组(与宿主 settings 的 record 形态不同)
+  if (id === 'tokensaver') return record(cfg) && Array.isArray(cfg.providers); // 独立源文件形态=providers 数组(与宿主 settings 的 record 形态不同)
   if (!record(cfg)) return false;
   if (id === 'zcode') return Array.isArray(cfg.config?.providerConfigRules?.providerRules);
   if (id === 'opencode' && 'provider' in cfg && !record(cfg.provider)) return false;
