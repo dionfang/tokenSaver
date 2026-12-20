@@ -149,6 +149,8 @@ const SYSTEMONE_STICKY_TTL_MS = 10 * 60 * 1000;
 // S12-2(20261119 夜审):decision 能力模型(tev1 家族)只暴露 /v1/systemone——systemone 已败不再空跑 generate
 // 回退(免 2×timeoutMs 死等);普通 LLM 判定模型(qwen3 等)仍走"systemone 失败 → generate"降级老路。
 const SYS_ONLY_MODEL_RE = /^tev1(?![A-Za-z0-9_])/;
+/** 是否 tev1 家族决策模型(与"只走 systemone"同一口径)。decisionModel 据此给 tev1 换四档判据(2026-12-20 判据按后端分)。 */
+export function isTev1Model(name) { return SYS_ONLY_MODEL_RE.test(String(name || '')); }
 
 /** 判定分片(systemone 协议):POST {base}/v1/systemone → {answers:{qN:{choice,probabilities,confidence}}}。
  *  成功返回 {shaped,usage},失败 null。 */

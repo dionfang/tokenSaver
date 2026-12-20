@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, decisionActive, loadConfig } from './config.mjs';
 import { vectorsLayerPaths } from './vectorLayers.mjs'; // base 包内嵌档案的定位(轻量模块,无环)
 import { promptKey } from './buildExemplars.mjs'; // 决策台账的 pkey 与黄金集/影子账同键口径
-import { judgeLocal, extractJson, shapeAnswers, localBackendOf } from './localDecision.mjs';
+import { judgeLocal, extractJson, shapeAnswers, localBackendOf, isTev1Model } from './localDecision.mjs';
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 
 /** 单请求最多 16 道题(实测:questions 超过 16 直接 ValidationError)。超过就分片。 */
@@ -34,15 +34,78 @@ export const TYPE_CRITERIA = {
 };
 
 /**
- * 四档需求判据(2026-11-08 v2.1 R-ref 预兜底票):与 ticketClassify 四档语义同口径。
- * 决策模型只投"这条任务**需要**哪一档能力",不猜结果、不猜价格——R4 仍只认用户显式点名。
+ * 四档需求判据——**本地常驻 strands 用**(tev1 另见 TIER_CRITERIA_TEV1;2026-12-19 重写;2026-11-08 v2.1 旧版见 git 历史):
+ * 逐条忠实描述 tierClassify.classifyDifficulty 的实际规则
+ * (用户裁定 2026-12-19:判据与语义分类都以词法难度定档为准)。决策模型只投"这条任务需要哪一档能力",不猜结果、不猜价格。
+ *   R1=照着做或读懂:疑问拦截(在问不是在下命令,主题再难也算)+ 杂务 + 单个编辑动作 + **兜底**(词法的默认档,必须写明,
+ *      否则"你好/嗯/整理一下"这类无类目短句会漏到 R2);R2=关键性/慎重词命中其一,或多处/全局改动;R3=R3_SIGNS 顶格词
+ *      (顶格词+印证同击);R4=点名。旧版与词法不一致的三处已清:R1 漏掉整个 routine 类、R2/R3 线索重叠("线上"对"线上故障")、
+ *      R3 与 R4 共用"最强"且含"增强档修不动"(结果侧证据,读 prompt 判不了,归 P2 上梯)。
+ * 实测(strands q4f16,场景套件 49 条):旧判据判对 21 条(真值 R1 的 24 条仅 3 条,"你好"判 R3)、与词法难度定档一致 19 条;
+ * 本判据 39 条 / 39 条,零误投 R4,词法歧义窗 12 条零误救。判定顺序不写进判定器 context(实测写进上下文后误投 R4 25 条)。
+ * 描述长度即延迟:同模型同题,总长 156→238 字符单题中位延迟 1.7→3.0s,而 strands arm1 的延迟预算是 3000ms(档案
+ * arm1.maxLatencyMs),再长会超时失效(fail-open 回词法定档);改措辞须同步复测延迟。
+ * 全文复核(2026-12-19,参照=远程 decision-model 按本判据给黄金集 1113 行判的档,见 data/routing/tier-truth):生产会咨询判定器的
+ * 366 行里,本判据与参照在 R1 对 R2+ 上一致 309/366,歧义窗 206 行救回 9 行(7 行与参照一致),延迟中位 2.6s / p90 3.8s。
+ * 旧评测集 decision-model-eval.jsonl 把文本截到 120 字,线索词被截掉后会得出"真题上几乎只投 R1"的假象——评判据必须用全文。
+ * 判据长度对照(2026-12-20,冻结小样本 data/routing/tier-truth/sample-small.json:远程真值抽 60 行 R1 30/R2 20/R3 10,全文):
+ *   旧判据(v0,162 字)R1 1/30,同内容压到 93 字后 R1 18/30——旧判据的失败确与冗长含糊有关;且它倒序选项后翻转 37/60(位置敏感)。
+ *   本判据 238 字是同族里最好的(R1 30/30、R2 13/20、R3 10/10、零误升);压到 163/120/102/49 字全部变差(R1 掉、R4 漏、R2 掉),
+ *   给 R2 补例、换回旧 R2、收紧 R1 兜底句等 7 个改写也无一稳定超过它(±2 行属噪声)——不要再朝"压短措辞"的方向改。
+ *   唯一无损的缩短是去掉 R4 选项(204 字):60 行逐行同票、366 行仅 12 行票变且 arm2 升档不变,背靠背延迟中位 2.24→1.89s、
+ *   p90 3.88→2.59s、超 3000ms 的 10→3 行。**未落盘**:R4 票在 arm1 会被当作"非 R1"触发救回;夜间基准的 R4 场景与远程真值
+ *   标注脚本也引用本判据,待用户裁决。
+ * **两后端不通用(2026-12-20,tev1=Ollama GPU 实弹,100% GPU、~60-90ms/题,走 judgeBatch 同一入口)**:同一 60 行样本上本判据 strands 53/60,
+ * 但 tev1 只有 38/60——R2 是 0/20(只投 R1/R3),场景 30/49;旧判据在 tev1 上反而 49/60(R2 12/20)。逐成分替换定位:R1 的兜底句不是原因,
+ * 换 R2 写法也救不回(R1 保持本判据写法时十一种 R2 最多 6/20);tev1 要的是短 R1+排除句、R2 写"做法要自己想"(v3a/v1 骨架:50/60、49/60),
+ * 而这两样恰恰是 strands 上必需的反面(v1 在 strands 上 R1 17/30)。tev1 档案 arm1 是 all-r1 窗(全部词法 R1 轮都咨询):951 行里
+ * 本判据救回 8 行全对(召回 8/47)、旧判据 16 对/6 误、v1 14 对/1 误。⇒ 没有一版措辞两头都好。
+ * **2026-12-20 用户裁定:判据按后端分开**(与门槛同一原则"跟随被选模型")——本判据只用于本地常驻 strands 与未建档模型,
+ * tev1 用下面的 TIER_CRITERIA_TEV1,judgeTier 经 tierCriteriaFor(config) 按后端选;门槛也各按新真值重标(见档案表注释)。
  */
 export const TIER_CRITERIA = {
-  R1: '日常主力:纯提问/解释/咨询、文档与杂务(提交/写文档/格式化)、单点例行小改',
-  R2: '增强:慎重修改——关键性/疑难信号(重构/迁移/线上/资金/并发…)、多处独立改动、全局范围改动',
-  R3: '最强(慎投):高危顶格任务(生产事故/线上故障/资损/数据丢失/深层疑难内核级调试),或有确凿迹象表明增强档修不动',
-  R4: '奢侈:用户显式点名要最强/最好的模型',
+  R1: '照着做或读懂就行:提问、解释、咨询(在问不是在下命令,主题再难也算);文档与杂务;单个动作的例行改动(加字段、改参数、按报错修、写测试、代码审查);其余日常对话、简短指令都算。',
+  R2: '慎重改动:要重构、迁移、做方案或选型、动架构;涉及线上、生产、支付、资金、安全、并发;原因不明或偶发难查;或要改多处、全局范围。',
+  R3: '在处理事故或底层疑难:生产事故、线上故障、资损、数据丢失、死锁、内存泄漏、内核、编译器、竞态、无法复现。',
+  R4: '用户明确点名要用最强、最好的模型。任务重要、紧急、难但没点名的不算。',
 };
+
+/**
+ * 四档需求判据——**Ollama tev1 专用**(2026-12-20 用户裁定:判据按后端分开)。只在 modelIn=ollama 且 models.decision 是 tev1
+ * 家族时由 judgeTier 选用(tierCriteriaFor);其余后端用上面的 TIER_CRITERIA。
+ * 写法与 TIER_CRITERIA 相反,这是实测出来的(见上"两后端不通用"):R1 不写兜底句"其余…都算",改成排除句;R2 写"只给了目标、
+ * 做法要自己想"而不是线索词清单;R1~R3 每档末尾带"不含:"排除句,把相邻档点名排除(v1x=v1+排除句;各自最佳门槛处比 v1 多救对 6 行:22 对/3 误 对 16 对/2 误)。
+ * 选型(参照=远程 decision-model 真值 data/routing/tier-truth/tier-truth.remote.jsonl,不写回任何标签;规则:救对数−误救数最大,
+ * 并列取精准率高者;tev1 咨询窗=全部词法 R1 轮 951 行,其中真值非 R1 的 47 行):
+ *   本版 411 字最佳——0.55 处 22 救对/3 误救(得分 19);次选 vL3 15、v1 14、旧判据 12;TIER_CRITERIA 在 tev1 上只有 12
+ *   (0.35 处 15/3;60 行样本 38/60、R2 0/20),本版 60 行样本 53/60。arm2 窗(词法 R2 160 行,真值 R3 的 2 行):R3 票 5 张,
+ *   ≥0.85 升 1 行且对。
+ * 与 TIER_CRITERIA 的语义出入(已知并接受):组织轴不同——本版按"做法是否已知"分(已说明怎么改的单点小改=R1、做法要自己想=R2),
+ * TIER_CRITERIA 按词法规则分(疑问拦截+兜底句 / 慎重词清单)。线索词清单在 tev1 上只投 R1/R3(R2 0/20),没法照搬。
+ * tev1 单题 ~70ms,411 字不占延迟预算(strands 才占,所以本版不用于 strands)。
+ */
+export const TIER_CRITERIA_TEV1 = {
+  R1: '轻量档,照着做或读懂就行:提问、解释、咨询、确认;文档、注释、格式化、提交等杂务;已说明改哪里、改成什么的单点小改(加字段、改参数、按报错修、补一个测试)。不含:要自己想做法或跨模块的改动(R2),正在出事(R3)。',
+  R2: '主力档,只给了目标、做法要自己想:方案、架构、选型,评审找问题,重构、迁移、拆分,跨模块或全项目的批量改动,原因不明的排查,复杂算法,涉及资金或用户数据的改动。不含:已说明怎么改的单点小改(R1),线上正在出事(R3)。',
+  R3: '强力档,正在出事或公认最难:线上或生产环境正在故障(报错、宕机、超时、不可用),已出现资损或数据丢失损坏,不可逆的破坏性操作(删库、重置线上数据),并发死锁、内存泄漏、无法复现等问题的根因排查。不含:只要求解释原理的提问(R1),没在出事的设计与重构(R2),用户点名(R4)。',
+  R4: '顶配档,仅限用户明确要求用最强、最好、旗舰或某个顶级模型。任务重要、紧急、难,但用户没有点名,不属于这一档。',
+};
+
+/** 判据 → 决策台账 kind:两版四档判据都记 'tier',其余(任务类型)记 'type'。 */
+export function decisionKindOf(criteria) {
+  return criteria === TIER_CRITERIA || criteria === TIER_CRITERIA_TEV1 ? 'tier' : 'type';
+}
+
+/**
+ * 该后端该用的四档判据(2026-12-20):ollama 后端的 tev1 家族 → TIER_CRITERIA_TEV1;其余(本地常驻 strands、未建档模型、
+ * ollama 上的非 tev1 模型)→ TIER_CRITERIA。后端与模型名的取法与 judgeBatch 判后端同一口径(soft 配置叠加显式 config 的浅合并)。
+ */
+export function tierCriteriaFor(config = null) {
+  const cfgBase = loadConfig({ soft: true });
+  const cfg = config ? { ...cfgBase, ...config } : cfgBase;
+  const model = localBackendOf(cfg) === 'ollama' ? cfg.models && cfg.models.decision : cfg.models && cfg.models.localDecision;
+  return isTev1Model(model) ? TIER_CRITERIA_TEV1 : TIER_CRITERIA;
+}
 
 // ---------- 模型判定档案(2026-11-09 v3 方案 §2):门槛跟随被选模型,不跟全局数字 ----------
 // 键=判定后端名(与 decision-ledger 的 backend 前缀同源):'ollama:<models.decision>' / 'local:<models.localDecision>'。
@@ -71,9 +134,20 @@ export const TIER_CRITERIA = {
 //   **q8 备档(不删)**:strands 切 q4f16 前的 q8 标定=arm1 0.6/ambiguous、signing 0.4/0.85(240 条:65.4%,
 //     ambiguous 窗 0.6→1/0 精准 1.0;全窗 0.7→0.818、0.85→1.0)——切回 q8(`:q8` 后缀)按此取值并复跑标定;
 //     存档 data/routing/profile-calibration-strands-q8.md(两档置信口径有偏移,不可混用门槛)。
+// **arm1 救回门槛按新真值重标(2026-12-20,用户裁定:判据按后端分开、门槛各按新真值重标)**——参照不再是上面那套 240 行旧评测集
+//   (文本截到 120 字、标签是机器合议自动签的,见 data/routing/tier-truth/summary.md 的核查),改为远程 decision-model 按现行判据
+//   给黄金集 1113 行**全文**判的档(data/routing/tier-truth/tier-truth.remote.jsonl;它是"远程模型按新语义的判档",不是人工真值)。
+//   规则不变:救对数−误救数最大,并列取精准率高者;两后端各在自己的咨询窗、各用自己的四档判据上标:
+//   tev1(TIER_CRITERIA_TEV1,all-r1 窗 951 行,其中真值非 R1 的 47 行):**0.55**——22 救对/3 误救(0.60 处 20/2、0.65 处 16/1、
+//     0.71 起零误救 14 行);自助重采样 4000 次,0.55 有 79% 落在最优、0.60 只有 36% ⇒ 由 0.6 改为 0.55。
+//     arm2:词法 R2 160 行里 R3 票 5 张,≥0.85 升 1 行且对 ⇒ 0.85 不动。
+//   strands(TIER_CRITERIA,ambiguous 窗 206 行,其中真值非 R1 的 19 行):**维持 0.5**——0.45 与 0.50 逐行相同(7 救对/2 误救),
+//     0.70 起零误救(3 行);arm2:词法 R2 153 行里 R3 票 3 张但置信都 <0.70,≥0.85 零触发 ⇒ 0.85 不动。
+//   只重标了救回门槛:signing.min / twoVote 本次没标(新真值里 R2|R3 边界样本不足,见 summary.md),仍是 2026-11-09 的值。
+//   复跑:test/scripts/arm1-recalibrate.mjs --backend=tev1|strands(票与报告落 data/routing/tier-truth/arm1-*)。
 export const DECISION_PROFILES_DEFAULT = {
-  'ollama:tev1:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.6, window: 'all-r1', maxChars: 2000 }, arm2: { rescue: true, r3MinConf: 0.85 } },
-  'local:strands:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.5, window: 'ambiguous', maxChars: 2000, maxLatencyMs: 3000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // maxLatencyMs: 判定延迟预算(20261109 批测旧声明已过期:20261119 夜审生产台账 strands type 票 n=6650 实测 p95=3569、超 3000 占 5.71%、超 5000 占 0.56%;arm1 tier 票样本仅 1,3000 预算余量待 kind=tier 影子样本复核;超时 fail-open 维持词法定档,2026-11-10 落地)
+  'ollama:tev1:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.55, window: 'all-r1', maxChars: 2000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // minConf 2026-12-20 按新真值重标 0.6→0.55(同日判据换 TIER_CRITERIA_TEV1)
+  'local:strands:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.5, window: 'ambiguous', maxChars: 2000, maxLatencyMs: 3000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // minConf 2026-12-20 按新真值重标后维持 0.5;maxLatencyMs: 判定延迟预算(20261109 批测旧声明已过期:20261119 夜审生产台账 strands type 票 n=6650 实测 p95=3569、超 3000 占 5.71%、超 5000 占 0.56%;arm1 tier 票样本仅 1,3000 预算余量待 kind=tier 影子样本复核;超时 fail-open 维持词法定档,2026-11-10 落地)
 };
 export const DECISION_PROFILE_FALLBACK = { signing: { min: 0.6, twoVote: 0.9 }, arm1: { live: false, minConf: 0.75, window: 'ambiguous', maxChars: 1200 }, arm2: { rescue: true, r3MinConf: 0.85 } }; // S2-F4(2026-11-10 夜审):未建档模型恒影子(live:false),不实弹救回
 
@@ -352,7 +426,7 @@ export function appendDecisionLedger({ model, criteria, items, answers, latencyM
   // 测试文件顶部设 CODE_INDEX_NO_LEDGER=1 即全量静默;生产不设该变量,正常落盘。
   if (process.env.CODE_INDEX_NO_LEDGER === '1') return;
   try {
-    const kind = criteria === TIER_CRITERIA ? 'tier' : 'type';
+    const kind = decisionKindOf(criteria);
     const byId = new Map((items || []).map((it) => [it.id, it]));
     // batchSize/latencyMs 均摊(2026-11-09 修):批量代签时 latencyMs 是整批耗时,直读会误导延迟分析
     // (实测 200 条共享 25627ms);记录单题均值 = 整批 / 答案数,batchSize 保留批量上下文。
@@ -393,7 +467,8 @@ export const JUDGE_CONTEXT_CHARS = 400;
 
 /**
  * 单条 prompt → 需求档位判定(R-ref 预兜底票,2026-11-08 v2.1)。
- * criteria=TIER_CRITERIA、值域白名单 R1-R4;返回 {answer:{type,confidence}|null, error, endpoint, latencyMs, usage}。
+ * criteria=tierCriteriaFor(config)(2026-12-20 判据按后端分:tev1 用 TIER_CRITERIA_TEV1,其余用 TIER_CRITERIA)、
+ * 值域白名单 R1-R4;返回 {answer:{type,confidence}|null, error, endpoint, latencyMs, usage}。
  * 热路径调用方(代理)自管断路器/开关/缓存,本函数只做"一题一判"。
  * fetchFn 缺省不注入 → judgeBatch 走本地判定(2026-11-08 本地化);注入时走显式远程。
  */
@@ -403,7 +478,7 @@ export async function judgeTier(prompt, { context = null, config = null, dataDir
   // S4-F3(2026-11-11 夜审):provider/providers/local 三个死参数清理——v4 判定恒本地,传入即被忽略。
   const text = context ? `【前文摘要】${String(context).slice(0, JUDGE_CONTEXT_CHARS)}\n【本轮任务】${String(prompt || '')}` : String(prompt || '');
   const r = await judgeBatch({
-    items: [{ id: 1, text }], criteria: TIER_CRITERIA,
+    items: [{ id: 1, text }], criteria: tierCriteriaFor(config),
     valueRe: /^R[1-4]$/i, config, dataDir, fetchFn: fetchFn || undefined, timeoutMs, chunkSize, concurrency, retries, baseDelay,
   });
   return { ...r, answer: r.answers && r.answers.length ? r.answers[0] : null };

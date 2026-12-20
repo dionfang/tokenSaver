@@ -59,6 +59,7 @@ const RULE_CLAIM = {
   'R-light杂务信号': { metric: 'actionRate', baseline: 0.5 },
   'R-routine审查信号': { metric: 'answerRate', baseline: 0.5 }, // 声称:审查=读+说,不写
   'R-multi方案信号': { metric: 'answerRate', baseline: 0.5 },
+  'R-multi难度对齐': { metric: 'heavyRate', baseline: 0.6 }, // 难度档对齐(2026-12-19):难度档非 R1 而决策树未判 multi 的行;声称:重活(生产 routinglog-labels 250 条实测 heavyRate 0.58)
   'R-light提问信号': { metric: 'answerRate', baseline: 0.6 },
 };
 

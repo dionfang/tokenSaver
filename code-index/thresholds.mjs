@@ -9,9 +9,9 @@
  *  消费方:modelRouteProxy(arm1 触发窗 / R1 宽限歧义轮 / 影子对账)、profileCalibrate(ambiguous 窗)。 */
 export const R1_AMBIGUOUS_CONF = 0.5;
 
-/** P2 证据升级的逐级上梯表(R1→R2→R3 封顶;R4 恒不可达,只认显式点名)。
+/** P2 证据升级的逐级上梯表(2026-12-19 用户放行 R3→R4:三档都失败 ⇒ 试探奢侈档,收费仍受 switchGuard 与链可达性天然制约)。
  *  消费方:modelRouteProxy(实弹上梯)、tierTruth(影子对账同口径)。 */
-export const ESC_NEXT = { R1: 'R2', R2: 'R3', R3: null, R4: null };
+export const ESC_NEXT = { R1: 'R2', R2: 'R3', R3: 'R4', R4: null };
 
 /** 升档阶段最长人类轮数(到顶回主循环)。消费方:config 默认值、init 播种骨架、modelRouteProxy 读取。 */
 export const MAX_PHASE_TURNS = 4;

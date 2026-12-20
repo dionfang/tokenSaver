@@ -11,7 +11,7 @@
  *     该池**不进优化器网格、不学权重**(黄金集 R3 正样本近乎为 0,优化器量尺看不见 R3 收益会压平通道;
  *     自进化 v2 重建(区间真值)落地后由有下界行赋予收益)。2026-11-14 起词法 R3 与 P2 提前一拍恒开,
  *     用户配置中的 modelRouting.r3Lexical 不再生效。
- *   - R4:仅显式点名旗舰(FLAGSHIP_DEMAND,高置信,不受疑问/低置信影响)。
+ *   - R4:仅显式点名旗舰(2026-12-19 起两条入口:FLAGSHIP_DEMAND 泛词 + 具名高档品牌模型;疑问拦截与元追问/词性讨论守卫在前——提问不是点名)。
  * 旧 R3/R4 词表(重构/死锁/从零设计…)整体降为 R2 的**关键性证据池**:这类任务从 R2 起步,解决不了由 P2 上梯。
  * 裸"优化/算法/排查/规划"等泛词不入池(常规小优化与排期问答不值 10 倍档;强形态"性能优化/动态规划"保留)。
  * 词表人工扩充(2026-11-04 用户授权,优化器永不自动改):入池判据是"黄金集支持数 + 正例纯度 + 净代价"三件,
@@ -20,7 +20,7 @@
  * `是不是`(VERIFY,8 命中里 7 条真值 R1);拒入 `zcode`/`qoder`/`data`/`进行`(语料来源代理,非难度形态)、
  * `部署`/`文案`(纯度 0.5 = 拿 10 倍价差掷硬币)。量尺 111 条:总代价 410.29→401.90M、准确率 68.5→69.4%、
  * R2 召回 20.5→23.1%、R1 召回 94.4% 不动、误升 4 条不变。
- * 否定感知(NEG_ZH_RE via hitsOf)与引用剥离(stripCitations)沿用 classify.mjs 同口径;纯 ASCII 词按整词
+ * 否定感知(NEG_ZH_RE via hitsOf)与引用剥离(stripCitations)沿用 L1 同口径(共用原语在叶子模块 textMatch.mjs,2026-12-19 逐字自 classify.mjs 下沉——本模块改引叶子后,classify.mjs 才能反向 import 本模块做难度档对齐而不成环);纯 ASCII 词按整词
  * 边界匹配(add 不再误中 additional/fix 不再误中 prefix),重叠命中(如"修改成"同时含 修改/改成)按跨度合并计一次。
  * 纯函数,text 可注入;调用方 try/catch 兜底,分类失败回落 R1(最省)。
  *
@@ -34,7 +34,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.mjs';
-import { stripCitations, hitsOf } from './classify.mjs';
+import { stripCitations, hitsOf } from './textMatch.mjs';
+import { tierOfModel } from './modelTiers.mjs'; // P1(2026-12-19):具名旗舰判档单源(叶子模块,防环)
 
 // 疑问/征询结构:出现即视为"在问不是在做"(同 classify.mjs 元提问防线思路)
 const VERIFY_WORDS = ['吗', '呢', '是否', '是不是', '能不能', '会不会', '怎么样', '怎么', '怎样', '如何', '为什么', '什么', '多少', 'what is', 'how to', 'difference'];
@@ -43,8 +44,29 @@ const IMPERATIVE_PREFIX = ['帮我', '帮忙', '请', '麻烦', '给我', '替�
 // 范围词:改动波及面大=慎重工作,编辑动词 + 范围词构成 R2 印证("全站统一改"不是单点例行编辑)
 const SCOPE_WORDS = ['所有', '全部', '每个', '统一', '整体', '批量', '全站', '全项目', '整个', '全局', '全量', '跨模块', '多个文件', 'all ', 'every '];
 
-// 显式点名旗舰模型 → R4(高置信,用户明确要求最好的;这是 R4 的唯一词法入口)
+// 显式点名旗舰模型 → R4(高置信,用户明确要求最好的)。
+// 两条入口(2026-12-19 深度审计):① FLAGSHIP_DEMAND 泛词(用最强/最好的模型/顶配/教授档…);
+// ② 具名旗舰「R4_CHOOSE_VERBS + 模型名,且 tierOfModel 判 R4」(“用 claude opus 5.5 帮我…”)。
+// 判点在疑问拦截之后、常规池之前(见 classifyDifficulty)——提问(什么是旗舰模型/claude 是什么/…怎么选)不是点名,
+// 不得带走 3.625x 档。
 const FLAGSHIP_DEMAND = ['用最强', '最强的模型', '最好的模型', '用最好', '旗舰模型', '顶配', '最强模型', '用最贵', '上最好的', '用教授', '教授档', 'best model', 'strongest model'];
+// 具名旗舰形态:选择动词 + 可选空格/标点 + 模型名
+const R4_NAMED_RE = /^(用|请用|使用|调用|换用|换成|改用|切到|切换到|上)[\s·.:,、”“”'「」]*/i;
+// 元追问/词性讨论句式(命中且无实任务动词 ⇒ 「在谈模型」,不判 R4)
+const R4_QUERY_RE = /(区别|区分|不同|是什么|什么是|有哪些|什么意思|怎么选|如何选|怎样|查一下|找一下|介绍|解释|说说|了解|哪个|比较|对比|怎么样|为什么|如何)/;
+// 强任务动词(同一句里出现 ⇒ 是实任务不是词性讨论,”用最强模型分析区别”照点名)
+const R4_TASK_VERB_RE = /(重构|写|修改|评估|清理|设计|分析|修复|构建|生成|操作|处理|部署|测试|优化|升级|排查|实现|梳理|开发|解决|做|弄)/;
+
+/** 具名旗舰命中的模型名(无命中或形态不符返回 null;动词必须是选择动词。纯导出供测试与审计。 */
+export function namedFlagshipOf(low) {
+  const m = R4_NAMED_RE.exec(String(low || ''));
+  if (!m) return null;
+  const rest = String(low || '').slice(m[0].length);
+  if (!rest || !/^[a-z]/i.test(rest)) return null;
+  const end = rest.search(/[\s\p{Script=Han}，。;:?？!！]+/u);
+  const cand = (end === -1 ? rest : rest.slice(0, end)).toLowerCase();
+  return cand.length >= 2 ? cand : null;
+}
 // R3 顶格词池(2026-11-08 重建裁定):事故/资损/底层疑难——词法可达 R3 的**必要不充分**条件。
 // 判定口径(见 classifyDifficulty):单池命中只算证据,须另有一池(CRITICAL/EDIT/SCOPE)在**非重叠跨度**
 // 上印证才判 R3;单顶格词命中维持 R2。与 CRITICAL 的重复词(死锁/内存泄漏/deadlock/memory leak)是有意的:
@@ -165,7 +187,7 @@ export function resetTierCalibrationCache() { _calibCache.clear(); }
 
 /**
  * prompt → 难度档。返回 {tier, confidence, signals, reason, scores?}。
- * 定档优先级:显式旗舰(R4)> 纯提问(R1)> 顶格词+独立印证(R3)> 关键性信号(R2)> 编辑印证/范围(R2)> 杂务(R1)> 默认 R1。
+ * 定档优先级:显式点名旗舰 R4(疑问/元话题守卫后)> 纯提问(R1)> 顶格词+独立印证(R3)> 关键性信号(R2)> 编辑印证/范围(R2)> 杂务(R1)> 默认 R1。
  * 档位上限 R3(顶格词+印证同击可达;P2 行为证据亦可逐级上梯)、R4 只能显式点名(2026-11-08 重建裁定,见文件头)。
  * scores 仅在传入 calibration 时附带(审计用:优化器要看加分来自哪些信号)。
  */
@@ -175,10 +197,6 @@ export function classifyDifficulty(text, { calibration = null } = {}) {
   if (t.length < 2) return { tier: 'R1', confidence: 0.3, signals: [], reason: '过短/空 → 默认日常主力档' };
   const low = t.toLowerCase();
   const TH = thresholdsOf(calibration);
-
-  // 显式点名旗舰 → R4(用户明确要最好的,高置信)
-  const flagship = collect(low, FLAGSHIP_DEMAND);
-  if (flagship.count) return { tier: 'R4', confidence: 0.95, signals: flagship.words, reason: '显式点名旗舰模型 → 奢侈档' };
 
   // 关键性/编辑印证得分先算:疑问拦截在 verifyOverride>0 且证据够硬时可被推翻(档案门控,默认关闭)
   const critical = collect(low, CRITICAL_SIGNS, weightFn('CRITICAL_SIGNS', calibration));
@@ -202,6 +220,20 @@ export function classifyDifficulty(text, { calibration = null } = {}) {
   if (verifyFires && !hasImperative && !strongReview && !(TH.verifyOverride > 0 && critical.score >= TH.verifyOverride)) {
     const q = r1;
     return { tier: 'R1', confidence: q.length ? 0.85 : 0.6, signals: q.length ? q : [t.slice(0, 20)], flags: { verifyBlocked: true }, reason: '纯提问/征询 → 日常主力档' };
+  }
+  // 显式点名旗舰 → R4(2026-12-19 守卫化:提问/词性讨论不点名;判点在疑问拦截之后,合法提问先落 R1)
+  //   ① FLAGSHIP_DEMAND 泛词命中(用最强/顶配/教授档…)且无词性讨论句式;
+  //   ② 具名旗舰:选择动词 + 模型名,且 tierOfModel 判 R4("用 claude opus 5.5 帮我看一遍")。
+  //   词性讨论(区别/是什么/有哪些/怎么选…)压真相,除非同句有实任务动词("用最强模型分析区别"="分析"压过"区别")。
+  //   具名 R3(kimi 等 mid 品牌)不特殊:沿用旧路径落 R2/R3 常规池提档——R4 语义仍只到高档品牌。
+  const flagship = collect(low, FLAGSHIP_DEMAND);
+  const named = namedFlagshipOf(low);
+  const querySuffixed = R4_QUERY_RE.test(low);
+  const taskVerb = R4_TASK_VERB_RE.test(low);
+  const guardBlocked = querySuffixed && !taskVerb; // 词性讨论句:点名词不是任务
+  if (!guardBlocked && flagship.count) return { tier: 'R4', confidence: 0.95, signals: flagship.words, reason: '显式点名旗舰模型 → 奢侈档' };
+  if (!guardBlocked && named && tierOfModel(named) === 'R4') {
+    return { tier: 'R4', confidence: 0.95, signals: [named], reason: `具名旗舰模型(${named}=R4 档)→ 奢侈档` };
   }
 
   // R3 词法可达·顶格词+独立印证同击(2026-11-08 重建裁定,见文件头):

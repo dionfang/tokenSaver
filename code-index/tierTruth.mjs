@@ -7,11 +7,10 @@
  * 函数签名里根本没有 prompt 参数 ⇒ 结构上无法自我确认。它与词法分类器正交,与类型映射并列,
  * 两条口径**分开报数、永不混算**(混了就分不清是"分类器不准"还是"量尺漂移")。
  *
- * 上梯口径与 modelRouteProxy 一致:P2 = 当前服务档连续 2 轮修复失败才升一档(R1→R2→R3,封顶 R3),
+ * 上梯口径与 modelRouteProxy 一致:P2 = 当前服务档连续 2 轮修复失败才升一档(R1→R2→R3→R4 逐级,封顶 R4),
  * 所以"escalated 的那一轮"就是**低档确实干不动**的直接证据 ⇒ 真值 = 上梯后的那一档。
- * R4 真值只认"用户显式点名旗舰/客户端选定的模型本身就在 R4 档"这类用户侧事实,词法永远给不出 R4 真值。
- * D6 未落地(S2-F5②,2026-11-17):ESC_NEXT.R3 仍 null(thresholds.mjs),从 R3 上梯的真值恒 R3 不出 R4;
- * 日后扩 R3→R4 时,本文件 escalated 分支(:59-65)须与 thresholds.ESC_NEXT 同步改,勿只改一处。
+ * R4 真值两类:用户显式点名旗舰(词法侧行为不写、只写用户侧事实),或 P2 自 R3 上梯(2026-12-19 用户放行;
+ * 前置=目标档真的可达——resolveTier 级联巡检保证上梯目标链可解析,代理才会升)。
  */
 import { TIER_FROM_TYPE, TIER_FROM_INTENSITY } from './tierClassify.mjs';
 import { ESC_NEXT } from './thresholds.mjs'; // S1-F4:上梯表单源(thresholds.mjs)
@@ -70,7 +69,7 @@ export function deriveTierTruth(ev = {}) {
 
   if (ev.flagship === true) return { tier: 'R4', confidence: 0.9, rule: 'user-named-flagship' };
   if (ev.escalated === true) {
-    // 上梯那一轮 = 低档真干不动的直接证据 ⇒ 真值取上梯后的目标档;R3 封顶(代理 P2 不上 R4),
+    // 上梯那一轮 = 低档真干不动的直接证据 ⇒ 真值取上梯后的目标档(ESC_NEXT 逐级,封顶 R4;2026-12-19 放行 R3→R4);
     // 已在上限仍标 escalated 时**保持原档**,不能倒挂成低一档(那会把"最强档还失败"误读成"活儿轻")。
     // S2-1(20261119 夜审):上梯事件行的 servedTier 记**上梯后**实际服务档(modelRouteProxy 两路写方
     // 均记上梯目标档;生产 routing-shadow 4 条 escalated 行实测 servedTier=escalationTo)——旧口径

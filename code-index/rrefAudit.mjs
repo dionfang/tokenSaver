@@ -57,18 +57,20 @@ export function auditRRef({ dataDir = DATA_DIR, now = new Date() } = {}) {
       if (e && e.escalated) a.appliedEscalatedLater += 1; // 救回后同 pkey 仍上梯 = 该轮强度被低估(救不到位或救错向)
     }
   }
-  // D6 影子:R3 服务轮 + 证据达标(errCount≥2 或死循环)——若 D6 开将上 R4
+  // D6 影子 → R4 上梯实弹对账(2026-12-19 用户放行 R3→R4,原影子先行阶段结束):
+  // R3 服务轮 + 证据达标(errCount≥2 或死循环)的候选仍照记——现役语义=「将上 R4」,实弹已在 decideTarget 发生(ESC_NEXT.R3=R4),
+  // 此处对账数与实弹的一致性(与旧口径相反,是实弹→影子核对而非影子攒数)。
   // (2026-11-09 夜审 S2-F3):proxy-usage 实际写 loopRepeat/loopFired(modelRouteProxy.mjs),
   // 旧读 u.loopStreak 字段不存在,死循环证据恒 false。
   const d6Candidates = usage.filter((u) => u && u.tier === 'R3' && (Number(u.errCount) >= 2 || Number(u.loopRepeat) >= 4 || Number(u.loopFired) >= 2 || (u.escalated === true && u.escalationFrom === 'R3')));
 
   const pct = (n, d) => (d ? Math.round((n / d) * 1000) / 10 : null);
   const lines = [
-    '# R-ref 影子对账报告(D5/D6 验收通道;只读,不改路由)',
+    '# R-ref 影子对账报告(D5 验收通道 + R4 上梯实弹对账;只读,不改路由)',
     '',
     `> 生成:${now.toISOString()}|影子行:${shadow.length}(臂 ${rref.length}/D4 ${d4.length})|账本轮:${usage.length}|tier-evidence:${evidence.length}`,
     '> 口径:救回轮同 pkey 后续 P2 再上梯 = 该轮被低估(方向对但幅度不足或救错);干净完成 = 救对。',
-    '> D6 影子 = R3 服务轮中报错≥2/死循环证据计数(若 D6 开将上 R4),**不真上梯**;解锁门槛见 decision-upgrade-plan-2.md §3 D5/D6。',
+    '> D6= R3 服务轮中报错≥2/死循环证据计数(2026-12-19 起 R3→R4 已实弹,候选数对账实弹上 R4 的门槛证据,不再是影子攒数)。',
     '',
     '## 1. 臂级对账',
     '',
@@ -94,7 +96,7 @@ export function auditRRef({ dataDir = DATA_DIR, now = new Date() } = {}) {
     }, {}))).map(([f, s]) => `| ${f} | ${s.n} | ${s.up} | ${s.same} | ${s.down} | ${pct(s.cached, s.n)}% |`),
     ...(d4.length ? [] : ['| (暂无 d4-critical 影子行——临界轮尚未出现或判定不可用) | | | | | |']),
     '',
-    '## 3. D6 影子(R3 服务轮证据达标计数)',
+    '## 3. R3→R4 上梯证据(R3 服务轮达标计数;2026-12-19 起实弹)',
     '',
     `R3 轮中报错≥2/死循环/从 R3 上梯事件:**${d6Candidates.length} 次**${d6Candidates.length ? `(pkey:${[...new Set(d6Candidates.map((u) => u.pkey).filter(Boolean))].slice(0, 8).join(', ')})` : ''}`,
     '',

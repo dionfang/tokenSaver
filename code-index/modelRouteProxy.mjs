@@ -35,7 +35,7 @@
  *       客户端只能选 auto 虚拟档,不能人工指定档位。
  *   - 工具续接(最后一条是工具结果):阶段内沿用本阶段模型,否则 sticky。
  *   - 证据升级(P2,2026-11-04 逐级上梯):连续 2 个工具轮含报错 tool_result → 从当前服务档上梯一档
- *     (R1→R2→R3 封顶 R3,不越级——资费语义"R2 明确无法解决才上 R3";上梯成功 errStreak 清零重新积累;
+ *     (R1→R2→R3→R4 逐级,不越级——资费语义"R2 明确无法解决才上 R3、R3 还失败才试 R4";上梯成功 errStreak 清零重新积累;
  *     受切换税门控,门控抑制不标记下轮重试;目标档不可达则本轮沿用现档)。
  *   - 切换税门控(modelRouting.switchGuard.enabled,默认 true,2026-11-05 用户定档):估算上下文 tokens(标定口径 bytes/3.2)
  *     超阈值时不升档——**只拦升档**(2026-11-04 成本复算修正#5:降档当轮即省钱,拦降档是纯自伤),
@@ -1398,11 +1398,12 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   // 门控墓碑:让疲劳计数跨轮存续(工具续接/R1 轮不清零);缓存冷/已压缩/真阶段(有 model)都不携带
   const gateTomb = () => (phase && !phase.model && Number(phase.suppressedCount) >= 1 && !cacheCold && !gateCompressed ? { ...phase } : null);
 
-  // 证据升级(P2,2026-11-04 逐级上梯):连续 2 轮修复失败 → 从**当前服务档**上梯一档(R1→R2→R3,封顶 R3)。
-  // 资费语义(R3=1x 基准):R3 只在"R2 明确无法解决"后才调用——R1 会话先试 R2(0.5x),R2 再失败才 R3(1x),不越级;
-  // R4 恒不可达(仅显式点名旗舰)。上梯成功后调用方把 errStreak 清零,新档重新积累 2 连才继续上梯。
-  // P2 提前一拍(v2 2026-11-08 重建裁定):eagerR3=true(开关+1 连败+本轮任务定档 R2)且服务档=R2 时,
-  // 第 1 次报错即上 R3——R2 难度任务第 1 次报错就是"R2 可能不够"的真实行为证据,省一轮 R2 空转;R1→R2 仍 2 连败。
+  // 证据升级(P2,2026-11-04 逐级上梯):连续 2 轮修复失败 → 从**当前服务档**上梯一档(R1→R2→R3→R4,封顶 R4)。
+  // 资费语义(R3=1x 基准):R1 会话先试 R2(0.5x),R2 再失败才 R3(1x),R3 还失败才试探 R4(3.625x)——不越级,
+  // 且每级都经"目标档链可解析 + 切换税门控(极厚上下文仍拦)"两道天然制约(2026-12-19 用户放行 R3→R4)。
+  // 上梯成功后调用方把 errStreak 清零,新档重新积累 2 连才继续上梯。
+  // P2 提前一拍(v2 2026-11-08 重建裁定;2026-12-19 扩到 R3):任务难度定档=当前服务档,1 连败即上下一档——
+  // R2 难度第 1 次报错→R3,R3 难度第 1 次报错→R4;R1→R2 仍 2 连败。
   // 返回 {decision} 上梯成功 | {mark:false} 已封顶/目标档不可达/门控抑制(落到普通工具续接,streak 保持)。
   const ESC_NEXT = thresholdsEscNext; // S1-F4:上梯表单源(thresholds.mjs)
   // 服务档按链档(2026-11-30 主力模型可跨档):档位语义=「经哪条档链服务」——阶段记的是链档(phase.tier),
@@ -1426,10 +1427,12 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     if (!escTarget) return { mark: false, decision: null };
     // 同一段死循环只升一次(2026-11-05 A 项):已经因循环升过档就不要再升——否则同一循环会连吃多次冷读税。
     if (loopStreak > 0 && phase?.loopEscalated === true) return { mark: false, decision: null };
-    // 提前一拍仅限 R2→R3 且已有 1 连败(R1→R2 维持 2 连败;R3 已封顶 escTarget=null 更早拦截)
-    if (eagerR3 && (servingTier !== 'R2' || Number(errStreak) < 1)) return { mark: false, decision: null };
+    // 提前一拍(2026-12-19 扩到 R3):当轮任务定档与当前服务档同级且已有 1 连败 ⇒ 上下一档(R2→R3 / R3→R4);
+    // R1→R2 维持 2 连败(R1 杂务报错常自愈,不给 eager)
+    if (eagerR3 && (servingTier !== 'R2' && servingTier !== 'R3')) return { mark: false, decision: null };
+    if (eagerR3 && Number(errStreak) < 1) return { mark: false, decision: null };
     // 跨档主力(2026-11-30):上梯目标档的链头若就是当前服务模型(主力跨档,或相邻两档共用一个主力),这一级不是真升级——
-    // 沿阶梯继续找第一个「换了模型」的档(封顶 R3);否则会空记一次上梯事件、白等两连败才真升级。
+    // 沿阶梯继续找第一个「换了模型」的档(封顶 R4);否则会空记一次上梯事件、白等两连败才真升级。
     const curModelId = inPhase ? phase.model : baseModel;
     const curProvId = inPhase ? phase.providerId : baseProvider;
     const sameAsCurrent = (x) => x.modelId === curModelId && (x.providerId || null) === (curProvId || null);
@@ -1466,7 +1469,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     const why = loopStreak > 0
       ? `死循环(同参数工具调用连续 ${loopStreak} 次,工具都"成功"但没进展)`
       : (eagerR3 && Number(errStreak) < 2
-        ? `连续 1 轮修复失败 + 本轮任务为 R2 难度(提前一拍,不等第 2 连败)`
+        ? `连续 1 轮修复失败 + 本轮任务定档 R2/R3(提前一拍,不等第 2 连败)`
         : `连续 ${Math.max(errStreak, 2)} 轮修复失败`);
     return { mark: true, decision: { model, providerId: target.providerId, switched: model !== baseModel, escalated: true, escalationFrom: servingTier, escalationTo: targetTier, chainTier: targetTier, reason: `证据升级(${why},${servingTier}→${targetTier} 逐级上梯${targetTier !== escTarget ? `;${escTarget} 档链头仍是当前服务模型(主力跨档/相邻档共用主力),直接上 ${targetTier}` : ''})`, nextPhase } };
   };
@@ -1477,7 +1480,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       const e = tryEscalate();
       if (e.decision) return e.decision;
       if (e.gateSuppressed) escGate = { ...(inPhase ? phase : {}), ...e.gateSuppressed };
-      // 已封顶(R3/R4 服务档)/目标档不可达/门控抑制 → 普通工具续接(errStreak 保持;门控抑制轮上下文变薄后下轮重试)
+      // 已封顶(R4 服务档;2026-12-19 放行 R3→R4 后封顶只剩 R4)/目标档不可达/门控抑制 → 普通工具续接(errStreak 保持;门控抑制轮上下文变薄后下轮重试)
     }
     if (inPhase) return { model: phase.model, providerId: phase.providerId, ...chainOf(phase.model), switched: phase.model !== baseModel, reason: '阶段延续(工具续接沿用升级档)', nextPhase: escGate || phase };
     // auto 且无阶段:sticky 基准=R1 解析(工具续接不重新解析,保持上一发的一致性)
@@ -1919,7 +1922,8 @@ export function hostOfUrl(url = '') {
 
 export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS_FILE, basePath = '/apps/anthropic', chainsOverride = null, usageFile = PROXY_USAGE_LOG, healthDataDir = DATA_DIR, configPath = path.join(DATA_DIR, 'code-index.config.json'), l2Override = null } = {}) {
   // chainsOverride:测试注入的四档位链(生产恒走快照派生)
-  const state = new Map(); // convKey → {model,baseRequested,humanTurns}:升档阶段驻留(#1/#5 阶段粘住)
+  const state = new Map(); // convKey → {model,baseRequested,humanTurns,rev}:升档阶段驻留(#1/#5 阶段粘住);rev=提交代次(并发守卫,2026-12-19)
+  let phaseRevSeq = 0; // 2026-12-19 P1(20261126-S1-N1 / 20261120-S1-F2):phase 提交代次单源(单调不复用,跨 convKey 比较只同 key 内有效)
   const autoProtocolLocks = new Map(); // autoSegmentKey → {protocol,generation,pending,established,at};独立于阶段状态
   const sessionL2 = { embedFn: undefined, vectors: undefined }; // L2 融合票缓存(懒初始化:首次 L2 票时挂 embedFn/vectors;l2Live 恒开)
   const shutdownGuard = createShutdownGuard(); // 控制通道鉴权单源(shutdownToken.mjs):/health 与 /shutdown 共用
@@ -2081,6 +2085,8 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       let prevAssistant = null; // 上一条助手回复摘要≤400 字(2026-11-22:续接轮任务难度只能从上一轮回复内容推断,接进 tev1 arm1 context)
       let l2KnnVote = null; // 本轮 kNN 原始票(L2 融合块落,影子账消费:2026-11-22 L2 降档救援影子)
       let promptHeadLog = null; // 本轮任务的人类 prompt 头(与影子/黄金集同 200 字口径,pkey join 用)
+      let myCommitRev = null; // 2026-12-19:本请求决策提交的代次(滑档成功回写的乐观锁基准,见 20261120-S1-F2)
+      const phaseRevAtArrival = state.get(convKey)?.rev || 0; // 2026-12-19 P1:到达时相位代次(await 期间别人提交过 ⇒ 提交时判并发交错)
       // 归一消息(2026-11-24,Responses 接入):协议差异收敛在 adapter.messagesOf —
       // 决策内核(轮型/人类文本/工具报错/重复调用)只认这一份 messages(Chat/Responses 各自的 input 由适配器映射)。
       const routeMsgs = adapter && typeof adapter.messagesOf === 'function' ? adapter.messagesOf(bodyObj) : null;
@@ -2268,7 +2274,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           }
         }
         // 证据升级(P2,逐级上梯):连续 2 个工具轮含报错 tool_result → 申请上梯;
-        // 目标档=当前服务档+1(decideTarget 内定,封顶 R3),上梯成功后 errStreak 清零重新积累
+        // 目标档=当前服务档+1(decideTarget 内定,封顶 R4;2026-12-19 放行 R3→R4),上梯成功后 errStreak 清零重新积累
         const rawPhase0 = state.get(convKey) || null;
         const phaseProvider0 = rawPhase0?.providerId ? routeUpstreams.providers?.[rawPhase0.providerId] : null;
         // 旧阶段可能来自显式模型/已移除供应商;auto 只接受严格同协议池里仍可达的钉死模型。
@@ -2288,11 +2294,14 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           roundErrCount = errs;
           errStreak = errs > 0 ? ((phase0?.errStreak || 0) + 1) : 0;
           escalate = errStreak >= 2 || loopStreak > 0;
-          // P2 提前一拍(v2 2026-11-08 重建裁定):R2 难度任务第 1 次报错即上 R3,不等第 2 连败;
-          // R1→R2 仍维持 2 连败不变。工具轮的 lastHumanText 恒可读(即本轮任务的人类 prompt)。
-          // 服务档是否真在 R2 由 decideTarget 内验(档位语义只在决策层一处)。
+          // P2 提前一拍(v2 2026-11-08 重建裁定;2026-12-19 扩到 R3):任务难度定档 R2 或 R3 时第 1 次报错即上下一档
+          // (R2→R3 / R3→R4,不等第 2 连败);R1→R2 仍维持 2 连败不变。工具轮的 lastHumanText 恒可读(即本轮任务的人类 prompt)。
+          // 服务档是否真在 R2/R3 由 decideTarget 内验(档位语义只在决策层一处)。
           if (!escalate && ro.r3Lexical.enabled && ro.r3Lexical.eagerEscalate && errStreak >= 1 && loopStreak === 0) {
-            try { eagerR3 = classifyDifficulty(adapter.lastHumanText(routeMsgs))?.tier === 'R2'; } catch { eagerR3 = false; }
+            try {
+              const tTier = classifyDifficulty(adapter.lastHumanText(routeMsgs))?.tier;
+              eagerR3 = tTier === 'R2' || tTier === 'R3';
+            } catch { eagerR3 = false; }
           }
         }
         roundErrStreak = errStreak;
@@ -2390,6 +2399,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
               servedTier: tierOfModel(d.model || requestedModel, { modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes }) || null,
               ambWouldTier: amb ? (amb.tier || null) : null,
               ambWouldModel: amb ? (amb.modelId || null) : null,
+              flagship: !!(diff && diff.tier === 'R4'), // P3(2026-12-19):难度 R4 人类轮盖用户侧真值章(loadShadowEvidence 回流黄金集)
               host: reqHost,
               shortTurn: shortSc.short ? shortSc.kind : null,
               inheritWouldTier, inheritWouldModel,
@@ -2404,9 +2414,18 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         // 证据升级永远凑不齐 2 连(2026-11-03 实弹三连探针抓到);人工改档/收尾/无错轮后重新计数。
         const prevPhase = state.get(convKey);
         const escalatedFlag = d.nextPhase?.escalated === true || prevPhase?.escalated === true || d.escalated === true;
-        if (d.nextPhase) state.set(convKey, { ...d.nextPhase, escalated: escalatedFlag, errStreak: d.escalated ? 0 : errStreak, at: Date.now() });
-        else if (escalatedFlag || errStreak > 0) state.set(convKey, { escalated: escalatedFlag, errStreak, at: Date.now() });
-        else state.delete(convKey);
+        // 2026-12-19 P1(20261126-S1-N1):并发交错守卫——到达时代次 ≠ 当前代次 ⇒ 本请求 await(L2/决策票)期间别人已提交。
+        // 此时 R2 sticky 等分支的 r1Streak:0 不得重置并发 R1 宽限:r1Streak 取 max,提交顺序任意宽限最多生效一次。
+        const concurrentCommit = (prevPhase?.rev || 0) !== phaseRevAtArrival;
+        if (d.nextPhase) {
+          const nextPhase = { ...d.nextPhase, escalated: escalatedFlag, errStreak: d.escalated ? 0 : errStreak, at: Date.now() };
+          if (concurrentCommit) nextPhase.r1Streak = Math.max(Number(nextPhase.r1Streak) || 0, Number(prevPhase?.r1Streak) || 0);
+          nextPhase.rev = ++phaseRevSeq;
+          state.set(convKey, nextPhase);
+          myCommitRev = nextPhase.rev;
+        } else if (escalatedFlag || errStreak > 0) {
+          state.set(convKey, { escalated: escalatedFlag, errStreak, at: Date.now(), rev: ++phaseRevSeq });
+        } else state.delete(convKey);
         if (d.switched) bodyObj.model = d.model;
         targetModel = bodyObj.model;
         bodyObj = adapter.prepareBody(bodyObj);
@@ -2560,9 +2579,11 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       // 否则下一轮"阶段延续"又发给刚 429 的模型,每轮白付一次重试。
       // S1-F3(2026-11-10 夜审):重选**全败**时末次服务的是刚失败且已冷却的模型,旧逻辑照样回写阶段,
       // 下轮 sticky 直发坏模型;限制为仅当末次是干净成功(与下方成功清零同口径)才回写。
-      if (attempts > 0 && curModel && !usage?.retry && !usage?.netError && Number(usage?.status) >= 200 && Number(usage?.status) < 300) {
+      // 2026-12-19 P1(20261120-S1-F2):乐观锁——仅当 phase 仍是我这轮提交的那一版(rev===myCommitRev)才回写;
+      // 晚到成功不得覆盖并发更新的新阶段(harness C:R4 阶段被晚到重试回写 pro-x 覆盖,phase model/tier 不一致)。
+      if (attempts > 0 && curModel && myCommitRev != null && !usage?.retry && !usage?.netError && Number(usage?.status) >= 200 && Number(usage?.status) < 300) {
         const ph = state.get(convKey);
-        if (ph && ph.model && ph.model !== curModel) state.set(convKey, { ...ph, model: curModel, providerId: curUpstream?.providerId || ph.providerId });
+        if (ph && ph.model && ph.model !== curModel && ph.rev === myCommitRev) state.set(convKey, { ...ph, model: curModel, providerId: curUpstream?.providerId || ph.providerId, rev: ++phaseRevSeq });
       }
       // 成功清零(2026-11-04):一次干净成功(2xx)即删除该 provider/model 的健康记录,重置渐进退避计数——
       // 恢复中的模型不被历史失败放大冷却;失败透传/客户端错/netError 不清(无记录时 clearHealth 不写盘,热路径零开销)。

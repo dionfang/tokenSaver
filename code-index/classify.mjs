@@ -17,6 +17,11 @@
  *   ④ 多命中加权:同类信号命中越多置信越高(封顶 0.95),单命中维持原值——代理 0.7 升档门槛的
  *      边界行为不变(单命中 T3/T5/T6/T7/T8 仍恰为 0.7)。
  * 规则名(R-T*)保持稳定:calibrateSignals.RULE_CLAIM 按名字统计规则精确率,改名=统计漂移(unclaimed)。
+ *
+ * 难度档对齐(2026-12-19 用户裁定:语义分类以词法难度定档为准):决策树之外再按 tierClassify.classifyDifficulty 校正——
+ * 难度档不是 R1 ⇒ 类型必须是 multi;难度档是 R1 ⇒ 类型不得是 multi(跳过 T4/T5、/plan 分支)。
+ * 三类本就"按路由后果折叠"(multi=R2 及以上),此前两套词法各写各的词表,同一批 240 条真题上映射档只有 85% 一致。
+ * 详见 classifyRules 头注。文本匹配原语(hitsOf/stripCitations)已下沉叶子模块 textMatch.mjs(依赖单向,不成环)。
  * 纯函数,text/dataDir 可注入以便测试密闭;调用方 try/catch 兜底,分类失败不影响注入。
  */
 import fs from 'node:fs';
@@ -25,6 +30,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR } from './config.mjs';
+import { classifyDifficulty, loadTierCalibration } from './tierClassify.mjs'; // 难度档对齐(语义分类以词法难度定档为准)
+import { stripCitations, hitsOf } from './textMatch.mjs'; // 文本匹配原语(叶子模块,2026-12-19 自本模块下沉)
+export { stripCitations, hitsOf }; // re-export:既有导入方(tierClassify/l1Optimize/测试)零改动
 
 const self = fileURLToPath(import.meta.url);
 
@@ -114,50 +122,13 @@ const IMPERATIVE_WORDS = ['帮我', '帮忙', '请', '麻烦', '给我', '替我
 /** 动作动词:区分"写测试"与"测试某现象"。 */
 const ACTION_VERBS = ['写', '编写', '补', '跑', '执行', '生成', '增加', '加', '修复', '改', '覆盖', '实现', '重构', '迁移', '删除', '替换', '合并', '跑一下', '执行一下', '搭'];
 
-// ---------- 否定过滤:紧邻前缀是否定 ⇒ 该命中不作数 ----------
-
-/** 中文否定:单字 不/没/未/无(不收"别/非"——"区别/级别"这类同字结尾的普通词会误伤)+
- *  紧邻否定 无需/先不/暂不/不再/不要/没有/不需/不用/不必/不需要(2026-11-03 补:原实现漏判"不要X/没有X/
- *  不需要X"——窗口≤3字锚尾,双字否定以第二字结尾,旧正则只认以否定字结尾的形态)。 */
-const NEG_ZH_RE = /(?:无需|先不|暂不|不再|不要|没有|不需|不用|不必|不需要|[不没未无])$/;
-/** 英文否定要求词边界(防 cannot 的 not 子串误匹配)。 */
-const NEG_EN_RE = /(?:^|\s)(?:don'?t|do not|no need|without|avoid|never|not)\s*$/i;
-
-/** 命中位置紧前方(≤3 字中文窗 / ≤14 字符英文窗)是否为否定前缀。 */
-function negatedBefore(lowText, idx) {
-  if (NEG_ZH_RE.test(lowText.slice(Math.max(0, idx - 3), idx))) return true;
-  return NEG_EN_RE.test(lowText.slice(Math.max(0, idx - 14), idx));
-}
-
-/** 否定感知命中:每个词只计首次出现;紧邻否定前缀的命中丢弃("没报错"不再是报错)。
- *  导出给 tierClassify 复用(难度定档与 L1 同口径,防"不要重构"误升档花钱)。 */
-export function hitsOf(low, words) {
-  const out = [];
-  for (const w of words) {
-    const i = low.indexOf(String(w).toLowerCase());
-    if (i < 0) continue;
-    if (negatedBefore(low, i)) continue;
-    if (!out.includes(w)) out.push(w);
-  }
-  return out;
-}
+// 否定过滤(negatedBefore)、否定感知命中(hitsOf)、引用剥离(stripCitations):2026-12-19 下沉到 textMatch.mjs(叶子),
+// 本模块经顶部 re-export 保持原导出面。
 
 /** 多命中加权:base + 每多 1 个命中加 step,至多 extra 步,封顶 0.95;保留两位小数。 */
 function confOf(base, n, { step = 0.05, extra = 2, cap = 0.95 } = {}) {
   const c = base + Math.max(0, Math.min(n - 1, extra)) * step;
   return Math.round(Math.min(c, cap) * 100) / 100;
-}
-
-/**
- * 引用内容不参与路由信号匹配(#9 引用误触发防线)。
- * 实测复现:澄清式提问里引用了含"重构/迁移/批量"字样的他人文本,被误判 T4 并进入代理改写路径。
- * 只剥成对符号(代码围栏/行内码/中文引号/ASCII 双引号),不剥单引号——英文缩写 don't/it's 会跨词误删。
- */
-export function stripCitations(text) {
-  return String(text || '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ')
-    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/g, ' ');
 }
 
 /** 主入口:返回 {type,confidence,rule,signals} 或 null(uncertain)。prompt 为空/过短返回 null。
@@ -194,14 +165,39 @@ function act(hits, arrName, weights) {
   return sum >= (weights.threshold || 1);
 }
 
-/** 未校准未加权的原始规则判定:calibrateSignals 用它统计规则精确率,l1Optimize 以它为拟合基线。 */
+/** 未校准未加权的原始规则判定:calibrateSignals 用它统计规则精确率,l1Optimize 以它为拟合基线。含难度档对齐(与实弹同口径)。 */
 export function classifyPromptRaw(prompt) {
   return classifyRules(prompt);
 }
 
-/** 规则判定主体。opts.weights 非 null 时,各类别激活走词级加权门控(见 act);为 null 时纯词表。 */
+/**
+ * 规则判定入口 = 决策树 + 难度档对齐(2026-12-19 用户裁定:语义分类以词法难度定档为准)。
+ * 对齐口径(映射表 TIER_FROM_TYPE:multi→R2,routine/light→R1):
+ *   - 难度档不是 R1(R2/R3/R4)⇒ 类型必须是 multi:决策树自己判出 multi 的保留原规则名(规则统计不漂移),
+ *     否则改判 multi,规则名 'R-multi难度对齐',置信与信号取自难度定档;
+ *   - 难度档是 R1 ⇒ 类型不得是 multi:跳过会判 multi 的分支(T4/T5、/plan),按其余分支落 routine/light,
+ *     都落不中仍是 null(uncertain)。
+ * 难度档取 classifyDifficulty(带 tier-calibration 档案,与代理实弹同一调用口径);过短/引用剥离后过短的文本
+ * 只走决策树(本就落 null,不问难度)。opts.tierAlign=false 关闭对齐 = 2026-12-19 之前的旧行为(对照/测试用)。
+ * 改前实测(240 条真题):语义类型映射档与难度定档一致 139/164——报错/单点改动带"安全/线上/支付"时难度升 R2
+ * 而语义仍判 routine(21 条),"方案是否可行"类语义判 multi 而难度被疑问拦截回 R1(4 条)。
+ */
 export function classifyRules(prompt, opts = {}) {
-  const { weights = null } = opts || {};
+  const { weights = null, tierAlign = true } = opts || {};
+  const text = String(prompt || '');
+  if (!tierAlign || text.trim().length < 6 || stripCitations(text).trim().length < 6) return classifyTree(text, { weights });
+  const diff = classifyDifficulty(text, { calibration: loadTierCalibration() });
+  const tree = classifyTree(text, { weights, skipMulti: diff.tier === 'R1' });
+  if (diff.tier !== 'R1' && (!tree || tree.type !== 'multi')) {
+    return { type: 'multi', confidence: diff.confidence, rule: 'R-multi难度对齐', signals: (diff.signals || []).slice(0, 3) };
+  }
+  return tree;
+}
+
+/** 决策树主体(不含难度档对齐)。opts.weights 非 null 时,各类别激活走词级加权门控(见 act);为 null 时纯词表。
+ *  opts.skipMulti=true 时跳过会判 multi 的分支(第 0 步 /plan、T4、T5)——难度档对齐在"难度=R1"时用它取后续分支的落点。 */
+export function classifyTree(prompt, opts = {}) {
+  const { weights = null, skipMulti = false } = opts || {};
   const text = String(prompt || '');
   if (text.trim().length < 6) return null;
   const scan = stripCitations(text);
@@ -231,14 +227,14 @@ export function classifyRules(prompt, opts = {}) {
 
   // 第 0 步:显式指令(#5 决策树)——/review→T6、/plan→T5,指令形态高精度,置信给满
   if (/^\s*\/\s*review\b/i.test(scan)) return { type: 'routine', confidence: 0.9, rule: 'R-routine审查信号', signals: ['/review'] };
-  if (/^\s*\/\s*plan\b/i.test(scan)) return { type: 'multi', confidence: 0.9, rule: 'R-multi方案信号', signals: ['/plan'] };
+  if (!skipMulti && /^\s*\/\s*plan\b/i.test(scan)) return { type: 'multi', confidence: 0.9, rule: 'R-multi方案信号', signals: ['/plan'] };
 
   // T4:范围词+重构/迁移动词(双条件,最强信号);2026-11-06 T4 专项扩两条入口——
   //   ①合成证据单独命中(清剿式修复/结构性移除);②重构动词+祈使前缀("帮我重构X",无范围词也是多点改组)。
   // "…是否可行/怎么做"这类征询不是执行任务(疑问词且无祈使 → null;元提问门控在其上,不受影响)。
   const t4Scope = act(scope, 'scope', weights) && act(refAny, 'refactor', weights);
   const t4Hit = refSynthetic.length > 0 || t4Scope || (refAny.length > 0 && imperative.length > 0);
-  if (t4Hit) {
+  if (t4Hit && !skipMulti) {
     if (verify.length && !imperative.length) return null;
     return {
       type: 'multi', confidence: confOf(0.8, Math.max(scope.length, refAny.length)),
@@ -271,7 +267,7 @@ export function classifyRules(prompt, opts = {}) {
   // T5:方案/规划
   // multi(旧 T5):方案/规划=深权衡的重活。疑问守卫只拦"纯征询"('这个怎么做'这类空想词,无实方案名词);
   // 有实方案名词('出一版详细设计,怎么做才稳妥')即任务,不拦。(PLAN_TASKLESS 已提升为模块级常量)
-  if (act(plan, 'plan', weights)) {
+  if (!skipMulti && act(plan, 'plan', weights)) {
     const strongPlan = plan.filter((w) => !PLAN_TASKLESS.has(w));
     if (verify.length && !imperative.length && !strongPlan.length) return null;
     return {

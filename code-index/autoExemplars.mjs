@@ -204,6 +204,10 @@ export function loadShadowEvidence({ dataDir = DATA_DIR, tailCap = 50000, host =
       servedTier: (typeof r.servedTier === 'string' && r.servedTier.trim()) ? r.servedTier.trim() : ((prevRow && prevRow.servedTier) || null),
       servedModel: r.servedModel || ((prevRow && prevRow.servedModel) || null),
       decisionTier: r.decisionTier || ((prevRow && prevRow.decisionTier) || null),
+      // P3(2026-12-19):难度 R4 人类轮的 flagship 章——用户点名旗舰的用户侧真值(deriveTierTruth 最高优先级);
+      // 与 escalated 同款"本行有值取本行,缺则留前值"?不:flagship 必须精确到行(pkey 即行),上一行与本行同 key
+      // 罕见(同问题重复问),取并(任何一行点过名,该 pkey 即用户点名核心问题=R4 类)。行字段只收 true。
+      flagship: !!(r.flagship === true || (prevRow && prevRow.flagship === true)),
       // S2-1(20261119 夜审):转发 escalationFrom/To——上梯目标档是派生真值的单源字段,丢了它
       // deriveTierTruth 只能按 servedTier(上梯后实际服务档)回落。与 servedTier 同口径:本行有值取本行,缺则留前值。
       escalationFrom: (typeof r.escalationFrom === 'string' && r.escalationFrom.trim()) ? r.escalationFrom.trim() : ((prevRow && prevRow.escalationFrom) || null),
@@ -506,7 +510,10 @@ export function buildDecisionLedgerIndex(dataDir = DATA_DIR) {
  * 决策模型批量判定失败/异常 → 跳闸并弃权,三票照常。返回 {voters:Map(row→voters), decisionNote}。
  */
 async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVoteConf = 0.9, classifyBatchFn, behaviorFrom = null }) {
-  const { classifyPromptRaw } = await import('./classify.mjs');
+  // 黄金集 L1 票走**不对齐**的决策树(2026-12-19):语义分类自 2026-12-19 起默认按词法难度定档对齐(见 classifyRules 头注),
+  // 但代签的 L1 票必须与被评的 classifyDifficulty 互相独立——对齐后这张票在 R1/非 R1 上恒等于难度定档的结论,
+  // 经 标签→R 真值(scoreGoldenTier/tierOptimize 的量尺)回流,就是 #14 红线禁止的"预测回灌"。
+  const { classifyRules } = await import('./classify.mjs');
   const { l2EmbedFn, loadVectors, knnClassify, vectorsMatchModel } = await import('./modelRoute.mjs');
   const { signable } = await import('./autoLabel.mjs');
   const embedFn = await l2EmbedFn({ dataDir });
@@ -585,7 +592,7 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
   // 代签/复核时按 pkey 排除自身,断掉"L2 背答案自证"(taintFactor 只降权不剔除)。
   const refPkeys = vectorsDoc ? new Set(Object.values(vectorsDoc.vectors || {}).map((e) => e && e.pkey).filter(Boolean)) : null;
   for (const c of rows) {
-    const l1 = classifyPromptRaw(c.prompt);
+    const l1 = classifyRules(c.prompt, { tierAlign: false }); // 不对齐:与被评的难度分类器保持独立(#14 红线,见函数头)
     let l2 = null;
     const pk = c.pkey || c.promptKey || promptKey(c.prompt || '');
     if (embedFn && vectorsDoc) {
@@ -677,6 +684,8 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
     if (ex) {
       if (ex.escalated === true) extra.escalated = true;
       if (ex.servedTier) extra.servedTier = ex.servedTier;
+      // P3(2026-12-19):难度 R4 人类轮的 flagship 章——用户点名旗舰的用户侧真值(deriveTierTruth 最高优先级分支)。
+      if (ex.flagship === true) extra.flagship = true;
       // S2-1(20261119 夜审):上梯事件行的 from/to 一并回流——黄金证据缺 escalationTo 时
       // deriveTierTruth 只能按 servedTier 回落,真值单源字段不能断流。
       if (ex.escalationFrom) extra.escalationFrom = ex.escalationFrom;
