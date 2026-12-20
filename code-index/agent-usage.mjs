@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, QODER_USER_DIR } from './config.mjs';
+import { takeJsonLock, releaseJsonLock, atomicWriteFileSync } from './proc.mjs'; // 20261204-S14-N2(2026-12-20 T2):compaction 边界读改写加锁+原子写
 
 const self = fileURLToPath(import.meta.url);
 
@@ -144,27 +145,33 @@ export function readCompactionMap(usageDir) {
   return out;
 }
 
-/** 合并写 data/usage/compaction-boundaries.json:{<sessionId>:[{ts,preTokens,postTokens}]},按 ts 去重。返回新增条数。 */
+/** 合并写 data/usage/compaction-boundaries.json:{<sessionId>:[{ts,preTokens,postTokens}]},按 ts 去重。返回新增条数。
+ *  20261204-S14-N2(2026-12-20 T2):并发 hook 读改写加跨进程锁(锁内重读合并,不丢其他会话边界)+ 原子写。
+ *  锁拿不到(极端忙)则退化为无锁合并写(仍然原子写,不丢本进程本批);锁内成功重读=最新并集,交叉丢键消除。 */
 function writeCompactionMap(dataDir, foundBySession) {
   const usageDir = path.join(dataDir, 'usage');
   const file = path.join(usageDir, COMPACTION_FILE);
-  // 以「新 ∪ 旧」为基底:首次写入时旧文件的边界被种进新文件;旧文件本身不改
-  const map = readCompactionMap(usageDir);
-  let added = 0;
-  for (const [sid, list] of Object.entries(foundBySession)) {
-    const prev = Array.isArray(map[sid]) ? map[sid] : [];
-    const seen = new Set(prev.map((b) => Number(b?.ts)));
-    const fresh = (list || []).filter((b) => !seen.has(b.ts));
-    if (!fresh.length) continue;
-    added += fresh.length;
-    map[sid] = [...prev, ...fresh].sort((a, b) => Number(a.ts) - Number(b.ts));
-  }
-  if (!added) return 0;
+  try { fs.mkdirSync(usageDir, { recursive: true }); } catch { return 0; }
+  const lockPath = file + '.lock';
+  const held = takeJsonLock(lockPath);
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(map));
-  } catch { return 0; }
-  return added;
+    // 以「新 ∪ 旧」为基底:首次写入时旧文件的边界被种进新文件;旧文件本身不改
+    const map = readCompactionMap(usageDir);
+    let added = 0;
+    for (const [sid, list] of Object.entries(foundBySession)) {
+      const prev = Array.isArray(map[sid]) ? map[sid] : [];
+      const seen = new Set(prev.map((b) => Number(b?.ts)));
+      const fresh = (list || []).filter((b) => !seen.has(b.ts));
+      if (!fresh.length) continue;
+      added += fresh.length;
+      map[sid] = [...prev, ...fresh].sort((a, b) => Number(a.ts) - Number(b.ts));
+    }
+    if (!added) return 0;
+    try { atomicWriteFileSync(file, JSON.stringify(map)); } catch { return 0; }
+    return added;
+  } finally {
+    if (held) releaseJsonLock(lockPath);
+  }
 }
 
 function parseQoderLine(line, fp) {

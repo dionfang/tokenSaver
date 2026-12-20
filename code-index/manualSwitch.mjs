@@ -266,7 +266,14 @@ export function auditSwitchAgreement({ dataDir = DATA_DIR, host = null, agreeMin
     if (seenAnchor.has(ak)) continue;
     seenAnchor.add(ak);
     const at = a.promptTs ?? a.ts;
-    const pool = shadowByPkey.get(a.pkey) || [];
+    // 20261122-S2-F1(2026-12-20 T4):锚点 pkey=promptKey(全文≤400) vs 影子 pkey=promptKey(前200字) 长文系统性失配;
+    // 对账池按锚点 pkey + 200 字头键双键回落(与 logTierShadow 的 promptHead 200 截断同口径)。
+    const poolKeys = [a.pkey, a.promptHead ? promptKey(String(a.promptHead)) : null].filter(Boolean);
+    let pool = [];
+    if (poolKeys.length) {
+      const seenS = new Set();
+      for (const k of poolKeys) for (const s of shadowByPkey.get(k) || []) { if (!seenS.has(s)) { seenS.add(s); pool.push(s); } }
+    }
     const cands = pool.filter((s) => {
       if (s.ts == null || at == null || Math.abs(s.ts - at) > windowMs) return false;
       if (a.sessionId && s.sessionId && a.sessionId !== s.sessionId) return false;

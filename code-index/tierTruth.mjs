@@ -120,7 +120,12 @@ export function truthFromType(row = {}) {
  * 兼容:两轴都缺 ⇒ null(该行不进量尺)。
  */
 export function tierTruthFromAxes(row = {}) {
-  const sem = String(row.semanticType || row.humanLabel || '');
+  // 2026-12-20 语义纯净化(20261204-S2-N2):semanticType 现契约=纯语义轴结果(未达 quorum 写 null,见 autoLabel.autoSign);
+  // 显式 null 时**不得**回落 humanLabel/ensembleType(那会把行为票混回语义轴)。
+  // 仅旧行(无 semanticType 字段,2026-12-20 前签入)按 humanLabel 兼容回落;存量旧值不失真、不重算(迁移需人工裁定,台账提议)。
+  const hasSemAttr = Object.prototype.hasOwnProperty.call(row, 'semanticType');
+  const semRaw = hasSemAttr ? row.semanticType : row.humanLabel;
+  const sem = semRaw == null ? '' : String(semRaw);
   if (TIER_FROM_TYPE[sem]) return { tier: TIER_FROM_TYPE[sem], source: 'semantic' };
   const inten = row.intensityType ? String(row.intensityType) : null;
   if (inten && TIER_FROM_INTENSITY[inten]) return { tier: TIER_FROM_INTENSITY[inten], source: 'intensity' };

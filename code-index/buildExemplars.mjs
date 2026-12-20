@@ -51,7 +51,8 @@ export function loadPool(file) {
  *     双层向量合并生效后,本地层不再设比例限制(全量入库);config exemplars.capPerLabel/totalCap
  *     显式配正数才重新启用治理,0/未配=不限。
  *   - stats 记录 supply / droppedByCap(触顶可观测,旧实现静默丢弃)。
- * 池内已由导出端按 prompt 去重。
+ * 池内按 promptKey 去重(20261220-S5-F2:standalone 入口先按质量排序再去重,同 prompt 留最优一条;
+ * 注释修正:旧注「池内已由导出端按 prompt 去重」与实现相反——mergePools 去重但 standalone 不去重)。
  */
 export function buildExemplars(pool, { capPerLabel = 0, totalCap = 0, dynamicQuota = true } = {}) {
   const rows = (pool || []).filter((r) => r && r.label && r.prompt);
@@ -63,7 +64,17 @@ export function buildExemplars(pool, { capPerLabel = 0, totalCap = 0, dynamicQuo
   };
   const confOf = (r) => Number(r.confidence) || 0;
   const recOf = (r) => Number(r.signedAt || r.reviewedAt || r.ts || 0);
-  const ranked = [...rows].sort((a, b) => srcRank(b) - srcRank(a) || confOf(b) - confOf(a) || recOf(b) - recOf(a));
+  // 去重(20261126-S5-F2):按 promptKey(完整 prompt,400 字上限)去重——先排序(质量优先)再留首条,
+  // 同 prompt 只留最优(来源 rank>置信>新鲜度);与 mergePools 的去重口径一致。
+  const rankedAll = [...rows].sort((a, b) => srcRank(b) - srcRank(a) || confOf(b) - confOf(a) || recOf(b) - recOf(a));
+  const seenPk = new Set();
+  const ranked = [];
+  for (const r of rankedAll) {
+    const k = r.pkey || promptKey(r.prompt);
+    if (seenPk.has(k)) continue;
+    seenPk.add(k);
+    ranked.push(r);
+  }
 
   const supply = {};
   for (const r of rows) supply[r.label] = (supply[r.label] || 0) + 1;

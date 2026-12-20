@@ -1476,8 +1476,9 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
   // 自愈补拉节流(2026-11-14 用户定案:用户级可配)。默认值单源=DEFAULT_CONFIG.warmMinIntervalMs,
   // 此处不再写第二颗字面量(原「|| 60000」已删,2026-11-26 用户令:去掉重复兜底,避免默认值双点)。
   // 最小 1000ms 防 0/负值风暴;坏值(非有限数)回落默认——否则 NaN 会让 rerankerWarmDue 恒判"该补",补拉风暴。
-  const warmMinRaw = Math.floor(Number(cfg.warmMinIntervalMs));
-  const warmMinIntervalMs = Math.max(1000, Number.isFinite(warmMinRaw) && warmMinRaw > 0 ? warmMinRaw : DEFAULT_CONFIG.warmMinIntervalMs);
+  // S14-R3-T9(2026-12-20):解析抽成导出纯函数 resolveWarmMinIntervalMs(单源),测试直接调真函数,
+  // 不再在测试里复刻消费侧取数逻辑当 oracle。
+  const warmMinIntervalMs = resolveWarmMinIntervalMs(cfg);
   const modelIn = activeBackend();
   const base = resolveBase();
   let ollama = 'down';
@@ -1504,6 +1505,11 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
   let residentFailStreak = { embedding: 0, reranker: 0, decision: 0 };
   let residentFailConfirmed = { embedding: false, reranker: false, decision: false };
   let psLoadingWindow = false; // 2026-11-25:ollama 分支置位(探针撞冷加载窗口);local 分支恒 false
+  // 20261126-S14-R2-N7(2026-12-20 T4):加载窗口容错的持续时长上限——ps 持续超时但 tags 存活时,旧实现永久跳过
+  // warm 与自愈。连续 loading 超过 PS_LOADING_MAX_MS 即按 ps 失败处理(释放自愈闸),防永久卡死。
+  // 起点持久化在健康缓存(钩子每轮是新进程,进程内变量无法跨轮累计)。
+  const PS_LOADING_MAX_MS = 10 * 60 * 1000;
+  let psLoadingSince = Number(readHealthCache()?.health?.psLoadingSince) || 0;
   if (modelIn === 'local') {
     residentServing = residentProcessServing();
     const health = await residentHealth();
@@ -1553,8 +1559,16 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     }
     if (tagsRes.ok || versionUp) ollama = 'up';
     else if (ollamaProcessesRunning()) ollama = 'process-only';
-    // 服务活而 ps 探针超时=极可能正冷加载/主线程忙;灯侧据此出 loading 态,不再把 null 当未驻留打黄
-    const psLoading = (tagsRes.ok || versionUp) && !psRes.ok;
+    // 服务活而 ps 探针超时=极可能正冷加载/主线程忙;灯侧据此出 loading 态,不再把 null 当未驻留打黄。
+    // 20261126-S14-R2-N7:持续超上限(10min)不再当 loading——释放 warm/自愈闸,避免永久跳过自愈。
+    const psLoadingRaw = (tagsRes.ok || versionUp) && !psRes.ok;
+    const nowTs = Date.now();
+    if (psLoadingRaw) { if (!psLoadingSince) psLoadingSince = nowTs; } else psLoadingSince = 0;
+    // 超过上限后保留起点不再刷新?写回 0:本轮按 ps 失败处理(释放 warm/自愈闸),下轮重新计时——
+    // 否则起点一直留在上限前,自愈闸永远放不开;重置让"超限后自愈"与"新加载窗口"各有独立 10min。
+    const psLoadingOver = psLoadingRaw && psLoadingSince > 0 && (nowTs - psLoadingSince >= PS_LOADING_MAX_MS);
+    if (psLoadingOver) psLoadingSince = 0;
+    const psLoading = psLoadingRaw && !psLoadingOver;
     psLoadingWindow = psLoading;
     if (tagsRes.ok) {
       const names = installedSet(tagsRes.j);
@@ -1578,6 +1592,10 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     } else if (psLoadingWindow) {
       // 加载窗口:本轮不补拉不 heal(加载完成前补拉只会再撞窗口);embedRunning 等维持 null=未知,
       // 状态句读方已按"无法确认"降级,不会误报未拉起
+    } else if (psLoadingOver) {
+      // 20261126-S14-R2-N7:加载窗口已持续超上限(10min)——不再当 loading,释放 warm/自愈闸(按 running 未知处理)。
+      try { maybeWarmReranker({ health: decisionLocalWanted() ? { modelIn, ollama, rerankInstalled, rerankRunning: null, decisionInstalled, decisionRunning: null } : { modelIn, ollama, rerankInstalled, rerankRunning: null }, minIntervalMs: warmMinIntervalMs }); } catch { /* 拉起失败不影响状态句 */ }
+      try { ollamaRunnerSelfHeal({ running: new Set(), models, decisionWanted: decisionLocalWanted() }); } catch { /* 自愈失败不影响状态句 */ }
     }
   }
 
@@ -1620,6 +1638,7 @@ export async function assessModelStatus({ sessionId = null, phase = null } = {})
     decisionRunning,
     decisionModelLabel: null, // v4:远程链已删,恒 null(状态句决策模型名走本地后端名)
     psLoadingWindow, // 2026-11-25:探针撞冷加载窗口(sched 锁阻塞)——状态句说"加载中"而非"无法确认/未拉起"
+    psLoadingSince, // S14-R2-N7:加载窗口起点(跨轮累计;超上限清零放行自愈)
   };
   writeHealthCache(health);
   return renderStatusWith(health, sessionId, { phase });
@@ -1669,6 +1688,13 @@ export function healthIsHealthy(h) {
     && h.embedRunning === true
     && h.rerankRunning === true
     && (h.decisionRunning == null || h.decisionRunning === true);
+}
+
+/** S14-R3-T9(2026-12-20):自愈补拉节流窗口解析(单源纯函数)。坏值(NaN/字符串/0/负数/缺省)→
+ *  DEFAULT_CONFIG.warmMinIntervalMs;下限 1000ms 防风暴。assessModelStatus 与本函数是同一实现(测试直调本函数)。 */
+export function resolveWarmMinIntervalMs(cfg = {}) {
+  const raw = Math.floor(Number(cfg?.warmMinIntervalMs));
+  return Math.max(1000, Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_CONFIG.warmMinIntervalMs);
 }
 
 /** 预热补拉判定(纯函数,测试密闭)。ollama:网关可达 ∧ 模型已下载 ∧ 未驻留;local:常驻缺位/未就绪。

@@ -32,11 +32,35 @@ export function takeJsonLock(lockPath, { ttlMs = LOCK_TTL_MS } = {}) {
       return true;
     } catch (e) {
       if (!e || e.code !== 'EEXIST') return false;
-      let raw = null;
-      try { raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch { /* 锁文件损坏视为陈旧 */ }
-      const stale = !raw || !pidAlive(raw.pid) || !Number.isFinite(raw.ts) || Date.now() - raw.ts >= ttlMs;
-      if (!stale) return false;
-      try { fs.unlinkSync(lockPath); } catch { /* 并发对手已清→下轮 wx 直接成功 */ }
+      // 2026-12-20 T4:陈旧锁回收必须串行化(reap 锁),否则两个等待者先后判陈旧 → B unlink 后建新锁,
+      // C 再 unlink 把 B 的新锁删掉 → 双持有者(实测 memorix 捕获串行断言偶发倒序 13ms)。
+      // 只让持 reap 锁的那一个进程复核+删锁;其他等待者让行(返回 false 由调用方重试)。
+      const reap = lockPath + '.reap';
+      let reapFd = null;
+      try { reapFd = fs.openSync(reap, 'wx'); } catch {
+        // reap 锁残留(持者崩溃)超 2s 才强制回收,防卡死
+        try {
+          if (Date.now() - fs.statSync(reap).mtimeMs > 2000) { fs.unlinkSync(reap); reapFd = fs.openSync(reap, 'wx'); }
+        } catch { /* 对手已清或仍新鲜:让行 */ }
+        if (reapFd == null) return false;
+      }
+      try {
+        let raw = null;
+        try { raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch { /* 锁文件损坏/半写 */ }
+        // 空/半写锁文件不再一律当陈旧——openSync('wx') 建文件与 writeFileSync 写内容之间存在
+        // 微秒级窗口,对手此刻读到空内容会把「新鲜锁」当陈旧删掉。解析失败看 mtime:1s 内视为新鲜不删,超 1s 才按损坏回收。
+        let corruptFresh = false;
+        if (!raw) {
+          try { corruptFresh = Date.now() - fs.statSync(lockPath).mtimeMs < 1000; } catch { /* 已消失→按陈旧走 */ }
+        }
+        const stale = !raw ? !corruptFresh : (!pidAlive(raw.pid) || !Number.isFinite(raw.ts) || Date.now() - raw.ts >= ttlMs);
+        if (stale) {
+          try { fs.unlinkSync(lockPath); } catch { /* 对手已清→下轮 wx 直接成功 */ }
+        } else return false;
+      } finally {
+        try { fs.closeSync(reapFd); } catch { /* 已关 */ }
+        try { fs.unlinkSync(reap); } catch { /* 已删 */ }
+      }
     }
   }
   return false;

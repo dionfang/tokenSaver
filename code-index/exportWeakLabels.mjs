@@ -160,13 +160,16 @@ export function exportWeakLabels({ db: dbPath = DEFAULT_DB, out = DEFAULT_OUT, l
   // 并集保护(2026-11-08):ZCode 会话库会被清理(旧 turn 从 db 消失),全量替换导出会让样本池缩水,
   // 连带 exemplars 重建截断(实弹:769→32 触发 332→26)。写前与既有 out 文件按同款 prompt 哈希并集:
   // 旧条目保留,db 重导仅在置信更高时在摘要面覆盖;文件面保持 py 原语义(按序全量,含同话重复行)。
+  // S5-F1(2026-12-20):并集键统一按**最终落盘文本**(截 600 后)计算。原实现 DB 行用全文哈希、旧池行用截断
+  // 文本哈希 ⇒ 长 prompt(>600 字)每轮都因两键不等被当成"db 已丢失"重追加(1→2→3,最大同 id 142 份)。
+  const poolKey = (text) => crypto.createHash('sha1').update(String(text || '').replace(/\s+/g, ' ').trim().toLowerCase(), 'utf8').digest('hex');
   try {
     for (const line of fs.readFileSync(out, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try {
         const o = JSON.parse(line);
         if (o && o.prompt) {
-          const k = crypto.createHash('sha1').update(String(o.prompt).replace(/\s+/g, ' ').trim().toLowerCase(), 'utf8').digest('hex');
+          const k = poolKey(o.prompt);
           if (!best.has(k)) best.set(k, o);
           oldPool.push(o);
         }
@@ -200,11 +203,13 @@ export function exportWeakLabels({ db: dbPath = DEFAULT_DB, out = DEFAULT_OUT, l
         const total = r.tc;
         const [label, conf, rule] = labelTurn(prompt, total, we, rd, agent);
         const proj = path.basename(String(r.dir || '').replace(/[\\/]+$/, '')) || 'unknown';
-        const key = crypto.createHash('sha1').update(prompt.replace(/\s+/g, ' ').trim().toLowerCase(), 'utf8').digest('hex');
+        // S5-F1:键必须与落盘文本同源(先截 600 再哈希),否则旧池重算键恒不等于 DB 全文键 → 每轮重复追加
+        const storedPrompt = prompt.slice(0, 600);
+        const key = poolKey(storedPrompt);
         const prev = best.get(key);
         const rec = {
           id: 'w-' + key.slice(0, 12), turnId: r.tid, project: proj,
-          prompt: prompt.slice(0, 600), toolCalls: total, writeEdits: we, reads: rd,
+          prompt: storedPrompt, toolCalls: total, writeEdits: we, reads: rd,
           spawnedAgents: agent, label, confidence: conf,
           labelRule: rule, pool: 'weak-v1',
         };
@@ -219,7 +224,7 @@ export function exportWeakLabels({ db: dbPath = DEFAULT_DB, out = DEFAULT_OUT, l
     // 并集池一次原子落盘(2026-11-10 审计修复 + 夜审 S5-F1 修复):本轮 db 行全文 + 旧文件里
     // db 已不存在的条目原样追回——文件保持"按序全量"契约,同时 E3(db 清理后重导)池不缩。
     for (const o of oldPool) {
-      const k = crypto.createHash('sha1').update(String(o.prompt).replace(/\s+/g, ' ').trim().toLowerCase(), 'utf8').digest('hex');
+      const k = poolKey(o.prompt);
       if (!dbKeys.has(k)) linesOut.push(JSON.stringify(o));
     }
     atomicWriteFileSync(out, linesOut.join('\n') + '\n');

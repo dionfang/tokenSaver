@@ -185,8 +185,10 @@ export function upsertTokensaverProvider({ file = TOKENSAVER_PROVIDERS_FILE, ent
   out.providerName = name || (prev && typeof prev.providerName === 'string' && prev.providerName.trim()) || '';
   if (protocol) out.protocol = protocol;
   else if (prev && prev.protocol != null && String(prev.protocol).trim()) out.protocol = String(prev.protocol).trim();
-  if (entry.enabled === false) out.enabled = false;
-  else if (prev && prev.enabled === false) out.enabled = false;
+  // 20261218-S14-N2 修:显式 enabled=true 置真优先——停用条目经 upsert 可重新启用(此前只有两条 false 分支,无恢复路径)
+  if (entry.enabled === true) out.enabled = true;
+  else if (entry.enabled === false) out.enabled = false;
+  else if (prev && prev.enabled === false) out.enabled = false; // 未提供 ⇒ 沿用原条目
   if (idx >= 0) raw[idx] = out; else raw.push(out);
   writeRawProviders(file, raw);
   return { providers: raw.length, providerId, keptApiKey };

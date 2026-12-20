@@ -138,10 +138,15 @@ export function uninstallQoderUserHooks({ home = os.homedir() } = {}) {
       groups += before - cfg.hooks[key].length;
       if (!cfg.hooks[key].length) delete cfg.hooks[key];
     }
-    const skeletonOnly = Object.keys(cfg).every(k => k === 'hooks') && Object.keys(cfg.hooks).length === 0;
+    // 20261218-S3-F1(2026-12-20 T3):骨架判据扩到 providers——uninit 先摘钩子再摘虚拟供应商条目后,
+    // 文件成 {hooks:{},providers:{}} 空骨架(旧判据只认 hooks 单键 ⇒ 永留空骨架)
+    const skeletonOnly = Object.keys(cfg).every(k => k === 'hooks' || k === 'providers') && Object.keys(cfg.hooks).length === 0
+      && (!cfg.providers || (typeof cfg.providers === 'object' && Object.keys(cfg.providers).length === 0));
     if (skeletonOnly) { rmIfExists(file); fileDeleted = true; }
     else fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
   }
+  // 20261218-S3-F1:顺带清残留的 settings.json.bak-tokensaver(含旧配置全文,卸载后不该留)
+  if (rmIfExists(file + '.bak-tokensaver')) fileDeleted = fileDeleted || !fs.existsSync(file);
   let forwarders = 0;
   for (const f of QODER_FORWARDERS) if (rmIfExists(path.join(hooksDir, f))) forwarders++;
   rmdirIfEmpty(hooksDir);
@@ -169,6 +174,8 @@ export function uninstallTraeUserHooks({ home = os.homedir() } = {}) {
     if (skeletonOnly) { rmIfExists(file); fileDeleted = true; }
     else fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
   }
+  // 20261218-S3-F4(2026-12-20 T3):删 hooks.json 后递归清空目录 ~/.trae-cn(无转发器文件,像 cursor/qoder 分支)
+  rmdirIfEmpty(path.join(home, '.trae-cn'));
   return { host: 'TRAE', file, touched: groups > 0 || fileDeleted, groups, forwarders: 0, fileDeleted };
 }
 
@@ -224,8 +231,16 @@ export function removeVirtualProviderEntry({ home = os.homedir(), providerId = '
     if (!pc || typeof pc !== 'object' || !pc.providers || typeof pc.providers !== 'object' || !pc.providers[providerId]) return { removed: false, note: '无该条目' };
     fs.copyFileSync(file, file + '.bak-tokensaver');
     delete pc.providers[providerId];
-    fs.writeFileSync(file, JSON.stringify(pc, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
-    return { removed: true, file };
+    // 20261218-S3-F1(2026-12-20 T3):删条目后成空骨架(只剩 hooks/providers 且都空)⇒ 整文件删(不留空壳);
+    // uninstallQoderUserHooks 先跑已把 hooks 清空,此处在 removeVirtualProviderEntry 后补最后一刀。
+    const emptyAfter = Object.keys(pc).every(k => k === 'hooks' || k === 'providers')
+      && (!pc.hooks || Object.keys(pc.hooks).length === 0)
+      && (!pc.providers || Object.keys(pc.providers).length === 0);
+    if (emptyAfter) {
+      rmIfExists(file);
+      rmIfExists(file + '.bak-tokensaver'); // 20261218-S3-F1:整删时连带清备份(含旧配置全文,不留残留)
+    } else fs.writeFileSync(file, JSON.stringify(pc, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
+    return { removed: true, file, skeletonDeleted: emptyAfter };
   }
   const rules = pc?.config?.providerConfigRules?.providerRules;
   if (!Array.isArray(rules) || !rules.some((r) => r?.providerId === providerId)) return { removed: false, note: '无该条目' };
@@ -236,6 +251,13 @@ export function removeVirtualProviderEntry({ home = os.homedir(), providerId = '
   if (Array.isArray(modelRules)) pc.config.modelConfigRules.providerModelRules = modelRules.filter((x) => x?.providerId !== providerId);
   fs.writeFileSync(file, JSON.stringify(pc, null, 2) + (raw.endsWith('\n') ? '\n' : ''));
   return { removed: true, file };
+}
+
+/** S14-R3-T10(2026-12-20):运行时痕迹清理抽成真实导出函数(卸载主流程与测试同源调用)。
+ *  只删运行期状态文件(data/.prefetch-last.json),不动 data/ 其余(索引/节约账/read-guard 记录)。 */
+export function cleanRuntimeTrace({ dataDir = DATA_DIR } = {}) {
+  const removedPrefetch = rmIfExists(path.join(dataDir, '.prefetch-last.json'));
+  return { removedPrefetch, dataDir };
 }
 
 function main() {
@@ -290,8 +312,8 @@ function main() {
   }
 
   say('[5/5] 清理运行时痕迹');
-  const pf = path.join(DATA_DIR, '.prefetch-last.json');
-  if (rmIfExists(pf)) say('  [ok] data/.prefetch-last.json 已删除');
+  const rt = cleanRuntimeTrace();
+  if (rt.removedPrefetch) say('  [ok] data/.prefetch-last.json 已删除');
   else say('  [skip] 无预取状态');
 
   const mx = uninstallMemorix();

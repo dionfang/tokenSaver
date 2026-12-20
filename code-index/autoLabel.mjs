@@ -13,6 +13,8 @@
  * 规则:
  *   - 唯一得票领先且 ≥2 票 ⇒ 自动签(humanLabel + reviewed + auto 标记 + 票型明细);
  *   - 平票/只有 1 票 ⇒ **不签**,条目只留在样本池(不进量尺)——量尺保持"高置信子集"的性质;
+ *   - **multi 语义侧强证据门(2026-12-20)**:multi 须 l1/l2 投 multi,或决策票投 multi 且置信 ≥
+ *     MULTI_SIGN_DECISION_MIN_CONF——只压"纯行为票+低置信决策票"两票联盟(人工裁定 65/112 过判的根源);
  *   - 续写类指令(继续/接着/下一步…)本身不可独立分类 ⇒ 直接排除;
  *   - 短 prompt(<8 字)不签(信号不足);
  *   - 标签冲突时不做人工裁决,一律按票数走;分歧项进"分歧报告"仅作诊断,不需要人处理。
@@ -25,6 +27,7 @@ import path from 'node:path';
 import { DATA_DIR } from './config.mjs';
 import { promptKey } from './buildExemplars.mjs';
 import { normalizeType } from './classify.mjs';
+import { MULTI_SIGN_DECISION_MIN_CONF } from './thresholds.mjs';
 
 /** 续写类指令:不可独立分类,排除。 */
 export const CONTINUATION_RE = /^\s*(继续|接着|然后|下一步|那就|好的|go on|continue|next)/i;
@@ -116,7 +119,16 @@ export function restoreVoters(voters = {}) {
  * 门槛(2026-11-02 修漏洞):**必须至少两个不同投票源**,否则即便权重合计 ≥2 也不签——
  * 原实现只有"权重≥2"这一条,导致决策模型单票(权重2)即可独签黄金集,等于"一个模型自己说了算"。
  * 权重只用于比较领先幅度,不再充当"票数"。
- * 返回 {type, votes(权重和), sources(投票源数), total, agreement, voters, contested}。
+ *
+ * **multi 语义侧强证据门(2026-12-20 人工裁定审查新增)**:
+ *   gold-multi 人工裁定 112 条里 65 条过判(判 R1),根因=「行为票 heavy + 决策票低权重(conf<0.85→weight1)」
+ *   两票凑够 quorum 就签 multi,而语义侧(l1/l2 文本票)没投 multi 或弃权(52/65 是 decision+behavior 两票签出)。
+ *   multi 是"多点改组"的**意图侧**判断,行为票只是结果侧"活多"代理(会话级强度会漏进单轮)——
+ *   因此 multi 签名须有语义侧强证据:l1 或 l2 投 multi,或决策票投 multi 且 confidence ≥
+ *   MULTI_SIGN_DECISION_MIN_CONF(thresholds 单源,0.7)。无强证据时**不签**(contested),退样本池。
+ *   l1/l2/decision 任一文本票投了 multi 即满足(不限权重);只卡"纯行为票+低置信决策票"两票联盟。
+ *
+ * 返回 {type, votes(权重和), sources(投票源数), total, agreement, voters, contested, gated?}。
  */
 export function voteLabel(voters = {}) {
   const tally = {};
@@ -144,13 +156,25 @@ export function voteLabel(voters = {}) {
   const topSources = (detail[top] || []).length; // 支持最高票标签的**不同投票源**数
   // 唯一领先 + 权重 ≥2 + 最高票标签有 ≥2 个不同投票源 ⇒ 可签
   const ok = !tied && n >= 2 && topSources >= 2;
+  // multi 语义侧强证据门(2026-12-20):见函数头注。
+  let multiGated = false;
+  if (ok && normalizeType(top) === 'multi') {
+    const l1m = voters.l1 && normalizeType(String(voters.l1.type)) === 'multi';
+    const l2m = voters.l2 && normalizeType(String(voters.l2.type)) === 'multi';
+    const d = voters.decision || {};
+    const dm = d.type && normalizeType(String(d.type)) === 'multi';
+    const dConf = d.confidence != null ? Number(d.confidence) : (Number(d.weight) >= 2 ? 1 : -1);
+    multiGated = !(l1m || l2m || (dm && dConf >= MULTI_SIGN_DECISION_MIN_CONF));
+  }
   // 1B(20261119 用户裁定):行为票否决权——行为票是四票里唯一的结果侧证据。当最高票标签由
   // ≥2 个非行为票(L1/L2/决策)联盟撑起、而行为票明确指向另一类时,不签(降级 contested),
   // 防文本/检索联盟压掉真实行为证据。行为票缺席或同意最高票时不触发。
   const behaviorOpposes = ok && voters.behavior && voters.behavior.type
     && normalizeType(String(voters.behavior.type)) !== normalizeType(top);
-  const okFinal = ok && !behaviorOpposes;
-  return { type: okFinal ? top : null, votes: n, sources: topSources, total, agreement: Math.round(agreement * 100) / 100, voters: detail, contested: !okFinal };
+  const okFinal = ok && !behaviorOpposes && !multiGated;
+  const out = { type: okFinal ? top : null, votes: n, sources: topSources, total, agreement: Math.round(agreement * 100) / 100, voters: detail, contested: !okFinal };
+  if (multiGated) out.multiGate = 'no-semantic-support';
+  return out;
 }
 
 /**
@@ -177,8 +201,12 @@ export function autoSign(candidates, votersOf, { minVotes = 2 } = {}) {
       prompt: c.prompt,
       autoLabel: v.type,
       humanLabel: v.type,
-      // 双轴字段(2026-11-06):语义形态轴=意图侧合议;行为强度轴=结果侧证据(可能为 null=行为证据缺失)
-      semanticType: dual.semantic.type || v.type,
+      // 双轴字段(2026-11-06):语义形态轴=意图侧合议;行为强度轴=结果侧证据(可能为 null=行为证据缺失)。
+      // 20261204-S2-N2 修(2026-12-20):旧 `dual.semantic.type || v.type` 在语义轴未达 quorum 时把四票结果
+      // (含行为票)写进 semanticType ⇒ 语义轴与强度轴重新混算(存量 456 行名实不符)。
+      // 现契约:semanticType **只放纯语义轴结果**,未达 quorum 写 null;四票签出标签另存 ensembleType(=humanLabel)。
+      semanticType: dual.semantic.type ?? null,
+      ensembleType: v.type,
       intensityType: dual.intensity.type,
       reviewed: true,
       autoSigned: true,

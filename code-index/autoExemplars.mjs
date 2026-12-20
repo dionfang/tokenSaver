@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, decisionActive, loadConfig } from './config.mjs';
 import { isInquiryShape, normalizeType, classifyPrompt } from './classify.mjs';
 import { deriveTierTruth } from './tierTruth.mjs';
-import { R3_SEED_MIN } from './thresholds.mjs';
+import { R3_SEED_MIN, DECISION_BATCH_TIMEOUT_MS } from './thresholds.mjs';
 import { buildExemplars, loadPool, promptKey, resolveExemplarCaps } from './buildExemplars.mjs';
 import { atomicWriteFileSync, takeJsonLock, releaseJsonLock } from './proc.mjs';
 
@@ -191,27 +191,55 @@ export function loadShadowEvidence({ dataDir = DATA_DIR, tailCap = 50000, host =
   let lines;
   try { lines = fs.readFileSync(path.join(dataDir, 'usage', 'routing-shadow.jsonl'), 'utf8').split('\n').filter(Boolean); } catch { return out; }
   if (lines.length > tailCap) lines = lines.slice(-tailCap);
-  for (const l of lines) {
+  // 20261126-S2-N4(2026-12-20 T4):证据合并必须限定在同一事件标识内——旧实现跨事件按字段「有值留前值」
+  // 拼接:旧上梯行(缺 from/to)+ 后续非上梯行把 servedTier 推到 R3 ⇒ 可伪造 R3 真值。
+  // 事件标识=eventId > ts(有 ts 才能判同一事件)> 行号兜底(无 ts 的每行各自独立,不再合并);
+  // 跨事件不补字段:上梯字段(from/to/servedTier 等)整组取**最近一次 escalated 事件**自己的值。
+  const norm = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const eventsByKey = new Map(); // key → [{ts, rows:[...]}] (同一事件内多行才可合并)
+  lines.forEach((l, idx) => {
     let r;
-    try { r = JSON.parse(l); } catch { continue; }
-    if (!r || r.source !== 'tier') continue;
-    if (host && r.host && r.host !== host) continue;
+    try { r = JSON.parse(l); } catch { return; }
+    if (!r || r.source !== 'tier') return;
+    if (host && r.host && r.host !== host) return;
     const key = r.pkey || (r.promptHead ? promptKey(String(r.promptHead)) : null);
-    if (!key) continue;
-    const prevRow = out.get(key);
+    if (!key) return;
+    const ek = r.eventId != null ? `id:${r.eventId}` : (r.ts != null ? `ts:${r.ts}|h:${r.host ?? ''}` : `line:${idx}`);
+    let list = eventsByKey.get(key);
+    if (!list) { list = []; eventsByKey.set(key, list); }
+    let ev = list.find((e) => e.ek === ek);
+    if (!ev) { ev = { ek, ts: Number(r.ts) || 0, rows: [] }; list.push(ev); }
+    ev.rows.push(r);
+  });
+  for (const [key, list] of eventsByKey) {
+    // 每事件先做「事件内」合并(只在本事件行集内留前值——同一请求多行写入才算同一事件)
+    const mergeEvent = (rows) => {
+      const one = { escalated: false, servedTier: null, servedModel: null, decisionTier: null, flagship: false, escalationFrom: null, escalationTo: null };
+      for (const r of rows) {
+        if (r.escalated === true) one.escalated = true;
+        if (r.flagship === true) one.flagship = true;
+        if (norm(r.servedTier)) one.servedTier = norm(r.servedTier);
+        if (norm(r.servedModel)) one.servedModel = norm(r.servedModel);
+        if (norm(r.decisionTier)) one.decisionTier = norm(r.decisionTier);
+        if (norm(r.escalationFrom)) one.escalationFrom = norm(r.escalationFrom);
+        if (norm(r.escalationTo)) one.escalationTo = norm(r.escalationTo);
+      }
+      return one;
+    };
+    const mergedEvents = list.map((ev) => ({ ts: ev.ts, ...mergeEvent(ev.rows) }));
+    const escEvents = mergedEvents.filter((e) => e.escalated);
+    const lastEsc = escEvents.length ? escEvents[escEvents.length - 1] : null;
+    const latest = mergedEvents[mergedEvents.length - 1];
+    // 有上梯事件:整组字段取上梯事件自己(不借后续非上梯事件的 servedTier/from/to 拼接);无则取最近事件
+    const src = lastEsc || latest;
     out.set(key, {
-      escalated: !!(r.escalated || (prevRow && prevRow.escalated)),
-      servedTier: (typeof r.servedTier === 'string' && r.servedTier.trim()) ? r.servedTier.trim() : ((prevRow && prevRow.servedTier) || null),
-      servedModel: r.servedModel || ((prevRow && prevRow.servedModel) || null),
-      decisionTier: r.decisionTier || ((prevRow && prevRow.decisionTier) || null),
-      // P3(2026-12-19):难度 R4 人类轮的 flagship 章——用户点名旗舰的用户侧真值(deriveTierTruth 最高优先级);
-      // 与 escalated 同款"本行有值取本行,缺则留前值"?不:flagship 必须精确到行(pkey 即行),上一行与本行同 key
-      // 罕见(同问题重复问),取并(任何一行点过名,该 pkey 即用户点名核心问题=R4 类)。行字段只收 true。
-      flagship: !!(r.flagship === true || (prevRow && prevRow.flagship === true)),
-      // S2-1(20261119 夜审):转发 escalationFrom/To——上梯目标档是派生真值的单源字段,丢了它
-      // deriveTierTruth 只能按 servedTier(上梯后实际服务档)回落。与 servedTier 同口径:本行有值取本行,缺则留前值。
-      escalationFrom: (typeof r.escalationFrom === 'string' && r.escalationFrom.trim()) ? r.escalationFrom.trim() : ((prevRow && prevRow.escalationFrom) || null),
-      escalationTo: (typeof r.escalationTo === 'string' && r.escalationTo.trim()) ? r.escalationTo.trim() : ((prevRow && prevRow.escalationTo) || null),
+      escalated: escEvents.length > 0,
+      servedTier: src.servedTier,
+      servedModel: src.servedModel,
+      decisionTier: src.decisionTier,
+      flagship: mergedEvents.some((e) => e.flagship),
+      escalationFrom: lastEsc ? lastEsc.escalationFrom : null,
+      escalationTo: lastEsc ? lastEsc.escalationTo : null,
     });
   }
   return out;
@@ -322,14 +350,19 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
       const goldenNow = readJsonl(path.join(dataDir, 'routing', 'golden-set.jsonl'));
       const inG = new Set(goldenNow.map((r) => r.pkey || promptKey(r.prompt || '')));
       const pending = poolNow.filter((c) => !inG.has(c.promptKey || promptKey(c.prompt || ''))).length;
-      if (pending > 0) {
-        // 有积压 → 不返回,继续走代签(下方 readJsonl 会重新读同一个文件,语义一致)
+      // 20261204-S5-N2(2026-12-20 T4):raw-labels 单独增长(对齐 0 但弱标签池变多)也要重建 exemplars/向量——
+      // 旧早退只看 "无待投" 就把 exemplars 留旧;现比较 raw-labels 与上次 state 的多少,变多则继续走重建。
+      const rawNow = readJsonl(path.join(dataDir, 'routing', 'raw-labels.jsonl')).length;
+      const rawPrev = Number(state.rawCount) || 0;
+      const rawGrew = rawNow > rawPrev;
+      if (pending > 0 || rawGrew) {
+        // 有积压或有新弱标签 → 不返回,继续走代签(下方 readJsonl 会重新读同一个文件,语义一致)
       } else {
         // 无新数据且无积压也要执行 TTL(2026-11-10):标签不因"管线闲着"而永久有效
         const ttl = enforceLabelTtl(dataDir, now, labelTtlMs);
         if (ttl.entries.length) recordContested(dataDir, ttl.entries);
         fs.mkdirSync(path.dirname(statePath), { recursive: true });
-        fs.writeFileSync(statePath, JSON.stringify({ at: now, result: built, ttl: { stamped: ttl.stamped, demoted: ttl.demoted } }) + '\n');
+        fs.writeFileSync(statePath, JSON.stringify({ at: now, result: built, rawCount: rawNow, ttl: { stamped: ttl.stamped, demoted: ttl.demoted } }) + '\n');
         return { state: 'skipped', reason: '无新对齐数据且池内无待投条目', logRows: built.total, ttlDemoted: ttl.demoted };
       }
     }
@@ -423,7 +456,7 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
     const changed = sig(exemplars) !== beforeSig;
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
     const slim = (o) => (o ? Object.fromEntries(Object.entries(o).filter(([k]) => !/Rows$/.test(k))) : o); // 状态文件不落整批行(防膨胀)
-    fs.writeFileSync(statePath, JSON.stringify({ at: now, pool: merged.length, exemplars: exemplars.length, changed, r3Seeds: r3SeedsAll.length, sign: slim(signStats), review: slim(reviewStats), arb: slim(arbStats) }) + '\n');
+    fs.writeFileSync(statePath, JSON.stringify({ at: now, pool: merged.length, exemplars: exemplars.length, changed, r3Seeds: r3SeedsAll.length, rawCount: primary.length, sign: slim(signStats), review: slim(reviewStats), arb: slim(arbStats) }) + '\n');
     if (changed && spawnVectors) {
       // 向量重建耗时十几秒 → 分离后台,不等它
       try {
@@ -481,7 +514,7 @@ export async function maybeGrowPool({ dataDir = DATA_DIR, minIntervalMs = DEFAUL
  *   - 文件缺失/损坏 → 空 Map(退化为全量实投,不影响正确性)。
  *   - 抽出独立函数便于测试注入与观测。
  */
-export function buildDecisionLedgerIndex(dataDir = DATA_DIR) {
+export function buildDecisionLedgerIndex(dataDir = DATA_DIR, { backend = null } = {}) {
   const out = new Map();
   let lines;
   try {
@@ -492,6 +525,9 @@ export function buildDecisionLedgerIndex(dataDir = DATA_DIR) {
     let r;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || r.kind !== 'type' || !r.pkey || !r.choice) continue;
+    // 20261218-S2-N2(2026-12-20 T2):按后端代际过滤——判定模型切换后,旧代际票不再被复用进四票(dmModel 血缘不漂移)。
+    // 传 backend 才过滤(旧行 model 缺失时不过滤,向后兼容);不传=全量索引(旧调用方口径)。
+    if (backend != null && r.model && String(r.model) !== String(backend)) continue;
     out.set(String(r.pkey), {
       choice: r.choice,
       confidence: Number(r.confidence) || 0,
@@ -537,7 +573,7 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
       const cand = rows.map((r, i) => ({ id: i + 1, text: String(r.prompt || ''), row: r })).filter((x) => signable(x.row.prompt));
       if (cand.length) {
         const prof = dm.resolveDecisionProfile ? dm.resolveDecisionProfile(cfgRaw, { dataDir }) : null;
-        const maxLat = Number(prof?.arm1?.maxLatencyMs) > 0 ? Number(prof.arm1.maxLatencyMs) : 30000;
+        const maxLat = Number(prof?.arm1?.maxLatencyMs) > 0 ? Number(prof.arm1.maxLatencyMs) : DECISION_BATCH_TIMEOUT_MS; // S2-N5:默认预算单源 thresholds
         // 台账复用(2026-12-05 用户裁定):决策模型是**确定性**的(实测同 prompt 同条件连跑 10 次,
         // choice 与 confidence 六位小数逐位相同),所以同一 pkey 的既往判定结果可直接复用,不必重投。
         // 实测本机:935 条待投里 891 条(95%)台账已有结果 → 只 44 条需实投,246s 段的决策调用几乎清零。
@@ -546,7 +582,8 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
         //       又在代签轮判过时,最新的通常是代签轮(batchSize>1,不带 context),与本次判定条件同型。
         // 边界(保留说明,不做判断):若某 prompt 只在会话阶段判过、从未进过代签池,其最新记录带 context,
         //       复用会有偏差。当前数据 0 例;真出现时按"复用即可"处理(标签是独立难度近似,偏差可接受)。
-        const ledgerIdx = classifyBatchFn ? new Map() : buildDecisionLedgerIndex(dataDir);
+        // 20261218-S2-N2(2026-12-20 T2):台账复用按当前判定后端代际过滤(prof.backend)——模型切换后旧代际票不串味
+        const ledgerIdx = classifyBatchFn ? new Map() : buildDecisionLedgerIndex(dataDir, { backend: prof?.backend || null });
         const reuseRows = [];
         const needRows = [];
         for (const x of cand) {
@@ -594,7 +631,10 @@ async function gatherVoters({ rows, dataDir, l2MinConf, decisionMinConf, twoVote
   for (const c of rows) {
     const l1 = classifyRules(c.prompt, { tierAlign: false }); // 不对齐:与被评的难度分类器保持独立(#14 红线,见函数头)
     let l2 = null;
-    const pk = c.pkey || c.promptKey || promptKey(c.prompt || '');
+    // S5-N1(20261204 夜审,2026-12-20):LOO 身份键必须由**完整 prompt** 统一重算 promptKey(400 字);
+    // 旧码直接取 c.pkey/c.promptKey(来自 routinglog 的 200 字剪头键),与向量条目 pkey(400) 对不上 ⇒
+    // 长 prompt 的自邻居不被排除,以 0.99 置信参与投票。c.promptKey200 仅留作影子账本 join,不作排除键。
+    const pk = promptKey(c.prompt || '');
     if (embedFn && vectorsDoc) {
       try {
         const v = await embedFn(c.prompt);
@@ -633,7 +673,9 @@ export async function autoSignGolden({ dataDir = DATA_DIR, labels = null, minVot
   // 未建档模型回退 FALLBACK(signing 0.6/0.9 沿用旧硬编码;arm1 live:false 恒影子,并非全行为零漂移)。
   if (decisionMinConf == null || twoVoteConf == null) {
     const { resolveDecisionProfile } = await import('./decisionModel.mjs');
-    const prof = resolveDecisionProfile();
+    // 20261121-S2-F1(2026-12-20 T4):档案门槛走 dataDir 同源(gatherVoters 同口径),隔离调用不再读生产档案
+    const cfgForProfile = (() => { try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'code-index.config.json'), 'utf8')); } catch { return {}; } })();
+    const prof = resolveDecisionProfile(cfgForProfile, { dataDir });
     if (decisionMinConf == null) decisionMinConf = Number(prof.signing.min) || 0.6;
     if (twoVoteConf == null) twoVoteConf = Number(prof.signing.twoVote) || 0.9;
   }
@@ -720,7 +762,8 @@ export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionM
   // 决策票门槛缺省读模型判定档案(v3,与 autoSignGolden 同口径)
   if (decisionMinConf == null || twoVoteConf == null) {
     const { resolveDecisionProfile } = await import('./decisionModel.mjs');
-    const prof = resolveDecisionProfile();
+    const cfgForProfile = (() => { try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'code-index.config.json'), 'utf8')); } catch { return {}; } })();
+    const prof = resolveDecisionProfile(cfgForProfile, { dataDir }); // S2-F1: dataDir 同源
     if (decisionMinConf == null) decisionMinConf = Number(prof.signing.min) || 0.6;
     if (twoVoteConf == null) twoVoteConf = Number(prof.signing.twoVote) || 0.9;
   }
@@ -819,6 +862,22 @@ export async function reviewGolden({ dataDir = DATA_DIR, minVotes = 2, decisionM
     }
     const v = voteLabel(voters.get(r) || {});
     const flip = !!(v.type && v.type !== r.humanLabel);
+    // multi 语义侧强证据门复核(2026-12-20):新签门控要求 multi 须有非行为语义侧强证据(l1/l2 投 multi
+    // 或决策票 multi 且 conf≥MULTI_SIGN_DECISION_MIN_CONF);存量 multi 若当前投票被该门挡下(v.multiGate),
+    // 与下方「多票一致反对」同理:摘标退池(不重贴),让证据决定能否重签。与「multi行为证据强度不符」同族守卫。
+    if (normalizeType(r.humanLabel) === 'multi' && v.multiGate === 'no-semantic-support') {
+      demotedSet.set(r, {
+        ...r, reviewed: false, autoSigned: false, humanLabel: null, autoLabel: null,
+        demotedAt: now, demotedFrom: r.humanLabel,
+        demoteRule: 'multi语义侧无强证据(2026-12-20 门控:仅行为票+低置信决策票凑票,摘标退池)',
+      });
+      reviewRows.push({
+        ts: now, pkey: r.pkey || null, promptHead: String(r.prompt || '').slice(0, 120),
+        from: r.humanLabel || null, verdict: 'demoted', votes: 0, sources: 1,
+        voters: { multi: ['semantic-gate'] },
+      });
+      continue;
+    }
     reviewRows.push({
       ts: now, pkey: r.pkey || null, promptHead: String(r.prompt || '').slice(0, 120),
       from: r.humanLabel || null, verdict: flip ? 'demoted' : 'kept',
@@ -894,16 +953,16 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
     && Object.keys(r.voters).length
     && !(Number(r.arbAt) > 0 && now - Number(r.arbAt) < arbTtlMs));
   if (!cand.length) return { asked: 0, signed: 0, stillContested: rows.length, note: '无待仲裁条目' };
-  if (decisionMinConf == null || twoVoteConf == null) {
-    const { resolveDecisionProfile } = await import('./decisionModel.mjs');
-    const prof = resolveDecisionProfile();
-    if (decisionMinConf == null) decisionMinConf = Number(prof.signing.min) || 0.6;
-    if (twoVoteConf == null) twoVoteConf = Number(prof.signing.twoVote) || 0.9;
-  }
   const dm = await import('./decisionModel.mjs');
   const cfgRaw = (() => {
     try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'code-index.config.json'), 'utf8')); } catch { return {}; }
   })();
+  if (decisionMinConf == null || twoVoteConf == null) {
+    const { resolveDecisionProfile } = await import('./decisionModel.mjs');
+    const prof = resolveDecisionProfile(cfgRaw, { dataDir }); // S2-F1: dataDir 同源
+    if (decisionMinConf == null) decisionMinConf = Number(prof.signing.min) || 0.6;
+    if (twoVoteConf == null) twoVoteConf = Number(prof.signing.twoVote) || 0.9;
+  }
   // 与 gatherVoters 同闸:本地判定恒启用 + 断路器开 → 本轮弃权仲裁
   if (!(decisionActive(cfgRaw) && !dm.breakerOpen(dataDir))) {
     return { asked: 0, signed: 0, stillContested: rows.length, note: '决策模型断路器开启,本轮弃权仲裁' };
@@ -916,7 +975,11 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
   let dmModel = null;
   let note = null;
   try {
-    const dr = await batch(targets.map((c) => String(c.prompt || '')), { config: cfgRaw });
+    // 20261130-S2-N5(2026-12-20 T1):批量通道超时预算单源——读档案 maxLatencyMs(与 gatherVoters 同口径),
+// 档案缺省回退 DECISION_BATCH_TIMEOUT_MS(原此处裸默认 30000 且不读档案,两通道预算分裂)。
+    const tprof = dm.resolveDecisionProfile ? dm.resolveDecisionProfile(cfgRaw, { dataDir }) : null;
+    const arbMaxLat = Number(tprof?.arm1?.maxLatencyMs) > 0 ? Number(tprof.arm1.maxLatencyMs) : DECISION_BATCH_TIMEOUT_MS;
+    const dr = await batch(targets.map((c) => String(c.prompt || '')), { config: cfgRaw, timeoutMs: arbMaxLat });
     if (dr.error) { note = `决策模型失败,本轮弃权仲裁:${dr.error}`; targets.length = 0; }
     else {
       dmModel = dr.backend || null;
@@ -946,7 +1009,8 @@ export async function arbitrateContested({ dataDir = DATA_DIR, now = Date.now(),
         project: r.project || 'TokenSaver',
         prompt: r.prompt,
         autoLabel: v.type, humanLabel: v.type,
-        semanticType: v.type, intensityType: null,
+        // 双轴契约(2026-12-20):仲裁不等于语义轴合议 ⇒ semanticType 留 null(纯语义轴未算),四票标签另存 ensembleType
+        semanticType: null, ensembleType: v.type, intensityType: null,
         reviewed: true, autoSigned: true, arbitrated: true,
         labelRule: `ensemble-arb(${Object.values(v.voters).flat().join('+')})`,
         agreement: v.agreement, votes: v.votes, sources: v.sources,

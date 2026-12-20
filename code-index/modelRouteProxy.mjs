@@ -60,8 +60,8 @@ import { DATA_DIR, loadConfig, PROXY_PORT, PACKED_INSTALL, portsFor } from './co
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
 import { classifyPrompt } from './classify.mjs';
 import { classifyDifficulty, loadTierCalibration, classifyShortTurn, isContinuationTurn } from './tierClassify.mjs';
-import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122)
-import { readHealth, markHealth as markHealthCool, clearHealth, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, loadVectors, knnClassify, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForProtocol, providerBelongsToHost } from './modelRoute.mjs';
+import { R1_AMBIGUOUS_CONF as RREF_AMB_CONF, ESC_NEXT as thresholdsEscNext, MAX_PHASE_TURNS, SWITCH_GUARD_MAX_CONTEXT_TOKENS, RREF_CONSULT_TIMEOUT_MS, CACHE_TTL_MS as THRESHOLD_CACHE_TTL_MS, L2_DOWN_MIN_CONF, PHASE_IDLE_MS as THRESHOLD_PHASE_IDLE_MS } from './thresholds.mjs'; // S1-F4 单源;S1-F2 门控两值并入;S2-F1(20261118) 咨询超时并入;L2 降档影子(20261122);S14-F2(20261122) 阶段空闲窗并入
+import { readHealth, markHealth as markHealthCool, clearHealth, cooling, isProxyReachable, inventoryFromUpstreams, ingressProviders, upstreamsForHost, deriveTierChains, resolveTier, tierOfModel, logTierShadow, DEFAULT_BRAND_PRIORITY, DEFAULT_MODEL_TIERS, DEFAULT_LIGHT_SUFFIXES, TIER_RANK, loadVectors, knnClassify, vectorsMatchModel, l2TierRescue, l2EmbedFn, resolveL2Config, normalizeProtocols, providerAllowsProtocol, primaryModelsForProtocol, providerBelongsToHost } from './modelRoute.mjs'; // S1-F2(20261218):TIER_RANK 从 modelRoute 单源导入(原局部 RANK 手抄);S1-N3(20261214):cooling/pickUpstream 健康门
 import { promptKey } from './buildExemplars.mjs'; // v2 证据采集:proxy 账本行带 pkey,与影子/黄金集同口径 join
 import { resolveDecisionProfile, DECISION_PROFILE_FALLBACK, JUDGE_CONTEXT_CHARS } from './decisionModel.mjs'; // v3 档案制(2026-11-09):rRef 本地路径门槛/窗口按被选模型档案标定
 import { blendedRate, loadModelPrices } from './costProfile.mjs';
@@ -184,7 +184,7 @@ export function coolTtlMs(kind) {
 
 // 阶段驻留:空闲 30 分钟即视为另起会话,阶段表上限 200 条(超出按最旧淘汰)——旧实现用 hash%65535
 // 且永不回收,理论上跨会话碰撞、且长跑进程里单调累积(H6)。
-const PHASE_IDLE_MS = 30 * 60 * 1000;
+const PHASE_IDLE_MS = THRESHOLD_PHASE_IDLE_MS; // S14-F2(20261122):并入 thresholds 单源(同 CACHE_TTL_MS 先例 S1-F4)
 const PHASE_MAX = 200;
 // auto 段锁只在显式模型请求/代理重启时主动结束;24h 无活动视为会话已废弃,避免长跑进程无限累积。
 const AUTO_LOCK_IDLE_MS = 24 * 60 * 60 * 1000;
@@ -827,9 +827,12 @@ function chatResponseToCanonical(b) {
   const fr = b.choices?.[0]?.finish_reason;
   const stopReason = fr === 'length' ? 'max_tokens' : (fr === 'tool_calls' || fr === 'function_call') ? 'tool_use' : 'end_turn';
   const u = b.usage || {};
+  // 20261126-S14-R2-N3(2026-12-20 T1):anthropic 语义 input_tokens 不含缓存命中段;上游 prompt_tokens 含 cached,
+  // 原样填 input 再填 cache_read 会让客户端可见 input+cache_read 双计缓存(prompt=1000/cached=800 应为 200+800)。
+  const cached = u.prompt_tokens_details?.cached_tokens ?? 0;
   return {
     id: b.id, model: b.model, role: 'assistant', type: 'message', content: blocks, stop_reason: stopReason,
-    usage: { input_tokens: u.prompt_tokens ?? null, output_tokens: u.completion_tokens ?? null, cache_read_input_tokens: u.prompt_tokens_details?.cached_tokens ?? undefined },
+    usage: { input_tokens: u.prompt_tokens == null ? null : Math.max(0, u.prompt_tokens - cached), output_tokens: u.completion_tokens ?? null, cache_read_input_tokens: u.prompt_tokens_details?.cached_tokens ?? undefined },
   };
 }
 
@@ -843,9 +846,11 @@ function responsesResponseToCanonical(b) {
   }
   const stopReason = b.status === 'incomplete' && b.incomplete_details?.reason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
   const u = b.usage || {};
+  // 20261126-S14-R2-N3(2026-12-20 T1):同 chatResponseToCanonical——Responses input_tokens 含 cached,减后再填
+  const cachedR = u.input_tokens_details?.cached_tokens ?? 0;
   return {
     id: b.id, model: b.model, role: 'assistant', type: 'message', content: blocks, stop_reason: stopReason,
-    usage: { input_tokens: u.input_tokens ?? null, output_tokens: u.output_tokens ?? null, cache_read_input_tokens: u.input_tokens_details?.cached_tokens ?? undefined },
+    usage: { input_tokens: u.input_tokens == null ? null : Math.max(0, u.input_tokens - cachedR), output_tokens: u.output_tokens ?? null, cache_read_input_tokens: u.input_tokens_details?.cached_tokens ?? undefined },
   };
 }
 
@@ -1172,9 +1177,17 @@ function resolveNoIngressUpstream(model, upstreams, protocols, allowUnlisted = f
 export function pickUpstream({ providerId, model, upstreams, protocols = null, allowUnlisted = false } = {}) {
   const ups = upstreams?.providers || {};
   const ingress = ingressProviders(upstreams);
+  // 20261126-S3-N7(2026-12-20 T1):独立拒绝回环自指——污染/手改快照若把 baseUrl 指回本代理端口,
+  // 转发会绕回自身形成环路。与 snapshotUpstreams 的 isProxySelf 同口径(127.0.0.1 且端口=两形态代理端口)。
+  const loopRe = new RegExp(`127\\.0\\.0\\.1|localhost|\\[::1\\]`, 'i');
+  const selfPortRe = new RegExp(`:(?:${portsFor(true).proxy}|${portsFor(false).proxy})(?:/|$)`);
+  const isSelfLoop = (p) => {
+    const b = String(p?.baseUrl || '');
+    return loopRe.test(b) && selfPortRe.test(b);
+  };
   const ok = (id) => {
     const p = ups[id];
-    return p && p.enabled !== false && !!p.apiKey ? p : null;
+    return p && p.enabled !== false && !!p.apiKey && !isSelfLoop(p) ? p : null;
   };
   // 可用入口 = 协议匹配的入口(未知协议宽松算匹配);原 ingress 序保持不变
   const ingressOk = protocols ? ingress.filter((id) => providerAllowsProtocol(ups[id], protocols)) : ingress;
@@ -1340,7 +1353,8 @@ export function updateGateNotice({ dataDir = DATA_DIR, decision = null, est = 0,
   }
   if (decision && decision.gateRelease === true) {
     const notice = { ...prev, at: now, released: true };
-    try { atomicWriteFileSync(file, JSON.stringify(notice)); } catch { /* 留痕失败不影响路由 */ }
+    // 20261122-S1-N3(2026-12-20 T4):上梯疲劳放行同口径留痕——旧分支未建目录,首次写盘静默失败(文件缺失).
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); atomicWriteFileSync(file, JSON.stringify(notice)); } catch { /* 留痕失败不影响路由 */ }
     return notice;
   }
   return prev;
@@ -1409,7 +1423,9 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
   const gateFatigue = (cacheCold || gateCompressed) ? 0 : (Number(phase.suppressedCount) || 0);
   const releaseByFatigue = gateFatigue >= GATE_FATIGUE_RELEASE;
   // 门控墓碑:让疲劳计数跨轮存续(工具续接/R1 轮不清零);缓存冷/已压缩/真阶段(有 model)都不携带
-  const gateTomb = () => (phase && !phase.model && Number(phase.suppressedCount) >= 1 && !cacheCold && !gateCompressed ? { ...phase } : null);
+  // 20261204-S1-N3(2026-12-20 T4):无阶段 R1 宽限墓碑(r1Streak>=1)也纳入携带——旧只认门控计数,
+  // 中间的工具续接/搭桥分支会把宽限墓碑抹掉,第二个明确 R1 轮又享一次首轮宽限。
+  const gateTomb = () => (phase && !phase.model && (Number(phase.suppressedCount) >= 1 || Number(phase.r1Streak) >= 1) && !cacheCold && !gateCompressed ? { ...phase } : null);
 
   // 证据升级(P2,2026-11-04 逐级上梯):连续 2 轮修复失败 → 从**当前服务档**上梯一档(R1→R2→R3→R4,封顶 R4)。
   // 资费语义(R3=1x 基准):R1 会话先试 R2(0.5x),R2 再失败才 R3(1x),R3 还失败才试探 R4(3.625x)——不越级,
@@ -1436,6 +1452,22 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     return t ? { chainTier: t } : {};
   };
   const escTarget = ESC_NEXT[servingTier] || null;
+  // 20261214-S1-N3(2026-12-20 T1):阶段粘住/工具续接原先直发 phase.model 不看健康表——阶段模型已冷却时
+  // 仍被优先重打(其他同阶段会话白付一次失败往返)。已冷却 ⇒ 在阶段档内 resolveTier 重选同档模型并回写阶段。
+  const cooledPhaseDecision = (nextPhaseBase, { lastKind: kind } = {}) => {
+    const key = `${phase.providerId || ''}/${phase.model}`;
+    const now = Date.now();
+    if (!cooling(key, health, now)) return null; // 健康:交给原粘住/续接分支
+    const pt = phase.tier || phaseTier || null;
+    const tr = pt ? resolveTier(pt, { cfg: { modelRouting: { chains: tc, providerPriority, providerOrder, aliases } }, inventory, health, reachable: (r) => isProxyReachable({ ...r, upstreams }) }) : null;
+    if (!tr || !tr.modelId || !isProxyReachable({ providerId: tr.providerId, model: tr.modelId, upstreams })) return null; // 同档无替代:保持原状(由下游再判)
+    const nextPhase = { ...nextTurnOf(nextPhaseBase || phase), model: tr.modelId, providerId: tr.providerId, tier: tr.tier || pt || phase.tier, r1Streak: 0 };
+    return {
+      model: tr.modelId, providerId: tr.providerId, ...chainOf(tr.modelId), switched: tr.modelId !== baseModel,
+      reason: `阶段模型已冷却(${key})→ 同档重选 ${tr.tier || pt || ''} ${tr.modelId}${kind === 'tool' ? '(工具续接)' : ''}`,
+      nextPhase,
+    };
+  };
   const tryEscalate = () => {
     if (!escTarget) return { mark: false, decision: null };
     // 同一段死循环只升一次(2026-11-05 A 项):已经因循环升过档就不要再升——否则同一循环会连吃多次冷读税。
@@ -1484,7 +1516,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       : (eagerR3 && Number(errStreak) < 2
         ? `连续 1 轮修复失败 + 本轮任务定档 R2/R3(提前一拍,不等第 2 连败)`
         : `连续 ${Math.max(errStreak, 2)} 轮修复失败`);
-    return { mark: true, decision: { model, providerId: target.providerId, switched: model !== baseModel, escalated: true, escalationFrom: servingTier, escalationTo: targetTier, chainTier: targetTier, reason: `证据升级(${why},${servingTier}→${targetTier} 逐级上梯${targetTier !== escTarget ? `;${escTarget} 档链头仍是当前服务模型(主力跨档/相邻档共用主力),直接上 ${targetTier}` : ''})`, nextPhase } };
+    return { mark: true, decision: { model, providerId: target.providerId, switched: model !== baseModel, escalated: true, escalationFrom: servingTier, escalationTo: targetTier, chainTier: targetTier, reason: `证据升级(${why},${servingTier}→${targetTier} 逐级上梯${targetTier !== escTarget ? `;${escTarget} 档链头仍是当前服务模型(主力跨档/相邻档共用主力),直接上 ${targetTier}` : ''}${releaseByFatigue ? ';门控疲劳放行' : ''})`, nextPhase, ...(releaseByFatigue ? { gateRelease: true } : {}) } };
   };
 
   if (lastKind !== 'human') {
@@ -1495,7 +1527,8 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       if (e.gateSuppressed) escGate = { ...(inPhase ? phase : {}), ...e.gateSuppressed };
       // 已封顶(R4 服务档;2026-12-19 放行 R3→R4 后封顶只剩 R4)/目标档不可达/门控抑制 → 普通工具续接(errStreak 保持;门控抑制轮上下文变薄后下轮重试)
     }
-    if (inPhase) return { model: phase.model, providerId: phase.providerId, ...chainOf(phase.model), switched: phase.model !== baseModel, reason: '阶段延续(工具续接沿用升级档)', nextPhase: escGate || phase };
+    if (inPhase) return cooledPhaseDecision(escGate || phase, { lastKind: 'tool' })
+    || { model: phase.model, providerId: phase.providerId, ...chainOf(phase.model), switched: phase.model !== baseModel, reason: '阶段延续(工具续接沿用升级档)', nextPhase: escGate || phase };
     // auto 且无阶段:sticky 基准=R1 解析(工具续接不重新解析,保持上一发的一致性)
     if (isAuto && baseModel !== requestedModel) return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: 'auto→R1 档(工具续接 sticky)', nextPhase: escGate || gateTomb() };
     return { model: requestedModel, switched: false, reason: 'tool-continuation-sticky', nextPhase: escGate || gateTomb() };
@@ -1543,7 +1576,7 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
       model: keep, ...provKey(inPhase ? phase.providerId : baseProvider), ...chainOf(keep),
       switched: keep !== requestedModel,
       reason: `R1 宽限(1/2):连续第 1 个 R1 轮留在 ${effTier} 档吃热缓存,下轮仍 R1 再降档`,
-      nextPhase: inPhase ? { ...phase, r1Streak: 1 } : (gateTomb() ? { ...gateTomb(), r1Streak: 1 } : { r1Streak: 1 }),
+      nextPhase: inPhase ? { ...phase, r1Streak: 1 } : (gateTomb() ? { ...gateTomb(), r1Streak: 1, at: Date.now() } : { r1Streak: 1, at: Date.now() }),
     };
   }
   const r1Down = r1Asks && !continuationKeep && (baseTier === 'R2' || baseTier === 'R3' || baseTier === 'R4');
@@ -1561,14 +1594,14 @@ export function decideTarget({ requestedModel, lastKind, diff = null, tierChains
     return { model: baseModel, ...provKey(baseProvider), ...chainOf(baseModel), switched: baseModel !== requestedModel, reason: '阶段结束(R1 问答/杂务:连续第 2 个 R1 轮或缓存已冷)', nextPhase: gateTomb() };
   }
   const wantTier = diff && diff.tier && diff.tier !== 'R1' ? diff.tier : null;
-  const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
   // 粘住门槛(修正#2/#3/#4):目标档高于阶段档(旗舰点名)→ 不粘,立即升;
   // 阶段在 R4 且目标不是 R4 → 不粘(R3=1x 画像下 R4→R2 盈亏平衡约 0.5 轮),按目标档步降;缓存已冷(超 TTL)→ 不粘,按当轮难度重定档。
   // 续接轮豁免 cacheCold(2026-11-22):任务连续性优先于热缓存经济学,轮数上限(phaseAtCap)仍是硬边界。
-  const wantAbove = !!(inPhase && wantTier && phaseTier && RANK[wantTier] > RANK[phaseTier]);
+  const wantAbove = !!(inPhase && wantTier && phaseTier && TIER_RANK[wantTier] > TIER_RANK[phaseTier]);
   const r4StepDown = !!(inPhase && phaseTier === 'R4' && wantTier && wantTier !== 'R4');
   if (inPhase && !wantAbove && !r4StepDown && (!cacheCold || continuationKeep)) {
-    return { model: phase.model, providerId: phase.providerId, switched: phase.model !== baseModel, reason: `阶段粘住延续(${phase.tier || phaseTier || '升档'}档,第 ${(phase.humanTurns || 0) + 1} 人类轮)${continuationKeep ? ';续接轮沿用任务档' : ''}`, nextPhase: { ...nextTurnOf(phase), r1Streak: 0 } };
+    return cooledPhaseDecision({ ...nextTurnOf(phase), r1Streak: 0 }, { lastKind: 'human' })
+      || { model: phase.model, providerId: phase.providerId, switched: phase.model !== baseModel, reason: `阶段粘住延续(${phase.tier || phaseTier || '升档'}档,第 ${(phase.humanTurns || 0) + 1} 人类轮)${continuationKeep ? ';续接轮沿用任务档' : ''}`, nextPhase: { ...nextTurnOf(phase), r1Streak: 0 } };
   }
   if (wantTier) {
     const tr = resolveTier(wantTier, { cfg: { modelRouting: { chains: tc, providerPriority, providerOrder, aliases } }, inventory, health, reachable: (r) => isProxyReachable({ ...r, upstreams }) });
@@ -2007,7 +2040,19 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
     let overKill = null;
     req.on('data', (c) => { if (over) return; chunks.push(c); size += c.length; if (size > 32 * 1024 * 1024 && !over) { over = true; try { res.writeHead(413, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: 'request body too large (>32MB)' } })); } catch { /* 已断开 */ } overKill = setTimeout(() => { try { req.destroy(); } catch { /* 已断开 */ } }, 2000); } });
     req.on('end', async () => {
+      // 20261126-S14-R2-N6(2026-12-20 T1):auto 协议锁 pending 收尾放 finally——异常路径也必 settle,否则 pending 泄漏按 24h idle 才回收
+      let autoLockPending = false;
+      let autoSegmentKey = null;
+      let autoLockGeneration = null;
+      try {
       if (over) { if (overKill) { clearTimeout(overKill); overKill = null; } return; }
+      // 20261119-2-S14-F4(用户拍板方案 A,2026-12-20):方法门收窄——代理对话端点只收 POST(forward 恒 POST 转发,
+      // 旧版对 GET 的"透传"实为把 GET 改写为 POST {} 发上游,并非真透传)。非 POST(GET/OPTIONS 等第三方探活)明确 405,
+      // 不再沿用空体 400 的模糊文案;POST 空体维持 400(S12-3)。
+      if (req.method !== 'POST') {
+        try { res.writeHead(405, { 'content-type': 'application/json', allow: 'POST' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: `method ${req.method} not allowed: proxy only accepts POST chat endpoints (messages/responses/chat/completions)` } })); } catch { /* 已断开 */ }
+        return;
+      }
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) { try { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: 'empty request body' } })); } catch { /* 已断开 */ } return; } // S12-3:空体 400
       // 共享模型清单(2026-12-16 用户裁定):所有 auto 宿主共用同一份 proxy-upstreams.json,
@@ -2041,8 +2086,6 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       const convKey = convKeyOf(bodyObj, req.url, adapter || anthropicAdapter, sessionIdOf(bodyObj, req.headers));
       prunePhases(state); // 空闲超限/超量的阶段先回收(H6)
       prunePhases(autoProtocolLocks, Date.now(), { idleMs: AUTO_LOCK_IDLE_MS, max: AUTO_LOCK_MAX });
-      let autoSegmentKey = null;
-      let autoLockGeneration = null;
       if (adapter) {
         const segmentKey = autoSegmentKeyOf(bodyObj, { host: reqHost, adapter, headers: req.headers });
         if (isAutoRequest) {
@@ -2087,10 +2130,12 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
             autoLockGeneration = locked.generation;
             locked.pending = (Number(locked.pending) || 0) + 1;
             locked.at = Date.now();
+            autoLockPending = true;
           } else {
             // 首个成功请求才正式建锁;pending 占位只防止并发首轮跨协议各自成功。
             autoLockGeneration = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
             autoProtocolLocks.set(segmentKey, { protocol: poolProtocol, generation: autoLockGeneration, pending: 1, established: false, at: Date.now() });
+            autoLockPending = true;
             // 重新定档(P3-2,2026-11-24 用户裁定「重新 auto 应重新定档」):新 auto 段首轮清掉本会话档位相位,
             // 不继承显式模型段留下的 sticky/上梯钉。必须在"建锁"这支清,不能在显式清锁那支清——显式请求随后
             // 自己的路由还会写回相位;只有新 auto 段开始(锁不存在)时清,才能让 auto 首轮重新难度定档。
@@ -2186,7 +2231,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
               const l2fn = sessionL2.embedFn || (sessionL2.embedFn = l2Override?.embedFn || await l2EmbedFn({ dataDir: DATA_DIR })); // S2-F2 测试注入缝
               if (l2fn) {
                 const doc = sessionL2.vectors || (sessionL2.vectors = l2Override?.vectors || loadVectors(DATA_DIR)); // S2-F2 测试注入缝
-                if (doc && doc.vectors) {
+                // S2-N2(20261126 夜审,2026-12-20):在线 L2 融合必须过向量指纹门(与 classifyRoute/autoExemplars 同口径)。
+                // loadVectors 在两层指纹都不匹配时会把 raw doc 原样交回,旧码直接 knnClassify ⇒ 同维异模型仍出高置信票。
+                // 测试注入缝(vectors 带 model)同样须对得上,不符即弃权(维持词法定档,不抛错)。
+                if (doc && doc.vectors && vectorsMatchModel(doc)) {
                   const vec = await l2fn(adapter.lastHumanText(routeMsgs));
                   const knn = knnClassify(vec, doc);
                   l2KnnVote = knn; // 影子账消费(L2 降档救援):留原始票,别只活在本块作用域里
@@ -2255,7 +2303,9 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
                 logRRefShadow(path.dirname(usageFile || PROXY_USAGE_LOG), {
                   ts: Date.now(), pkey: cKey, contextHash: cHash, promptHead: promptHeadLog,
                   arm: rRefArm2 ? 'r3-rescue' : 'r1-amb',
-                  l1Tier: lexSnapshot ? lexSnapshot.tier : (rRefArm2 ? 'R2' : 'R1'), l1Conf: lexSnapshot ? lexSnapshot.confidence : Number(diffDecision.confidence), // S2-F2:影子 l1Conf 用词法原始
+                  // 20261218-S2-N5(2026-12-20 T2):lexSnapshot 缺失时不再按臂别虚构(R2/R1)——如实记 null(未实测),
+// 消费侧(rrefAudit 拼 rank 时 null→0 自动不参与高档统计;profileCalibrate 侧 l1Tier||'R1' 为旧行兼容保持)。
+                  l1Tier: lexSnapshot ? lexSnapshot.tier : null, l1Conf: lexSnapshot ? lexSnapshot.confidence : Number(diffDecision.confidence), // S2-F2:影子 l1Conf 用词法原始
                   rTier: vote.tier, rConf: conf, cached: vote.cached === true, rescueTier,
                   live: rRefArm2 ? true : !!ro.rRef.live, applied: !!rescueTier, host: reqHost,
                   latencyMs: voteLatency, window: rRefArm2 ? null : ro.rRef.window, // v3:D3 参与度入账(延迟/触发窗)
@@ -2281,9 +2331,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
               const cKey4 = promptHeadLog ? promptKey(promptHeadLog) : null;
               const cHash4 = contextHash(consultCtx);
               const cached4 = rRefCacheGet(cKey4, ro.decisionModel, cHash4);
-              let vote4 = cached4 ? { tier: cached4.tier, confidence: cached4.confidence, cached: true } : null;
+              const negCached4 = !!cached4 && cached4.negative === true; // 20261218-S2-N3:负缓存命中=短窗跳过咨询(与 arm1 同口径)
+              let vote4 = cached4 && !negCached4 ? { tier: cached4.tier, confidence: cached4.confidence, cached: true } : null;
               let latency4 = null;
-              if (!vote4) {
+              if (!vote4 && !negCached4) {
                 try {
                   const dm4 = await import('./decisionModel.mjs');
                   if (!dm4.breakerOpen(path.dirname(configPath))) {
@@ -2294,7 +2345,11 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
                       if (cKey4) rRefCacheSet(cKey4, vote4, ro.decisionModel, cHash4);
                     }
                   }
-                } catch { /* D4 影子 fail-open */ }
+                } catch {
+                  // 20261218-S2-N3(2026-12-20 T2):判定不可用期写负缓存 60s(与 arm1 同口径),避免每个 D4 临界轮重付 timeoutMs
+                  if (cKey4) rRefCacheSet(cKey4, { tier: null, confidence: 0, negative: true }, ro.decisionModel, cHash4);
+                  /* D4 影子 fail-open */
+                }
               }
               if (vote4) {
                 logRRefShadow(path.dirname(usageFile || PROXY_USAGE_LOG), {
@@ -2429,7 +2484,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
               wouldTier: tr.tier || null, wouldModel: tr.modelId || null, wouldProvider: tr.providerId || null,
               downgraded: tr.downgraded === true, servedModel: d.model || requestedModel,
               decisionTier: d.tier || null,
-              escalated: d.escalated === true || !!(d.nextPhase && d.nextPhase.escalated === true),
+              // 20261122-S2-F2(2026-12-20 T2):人类轮影子行只记当轮事件 escalated(不把阶段态 OR 进来);
+              // 阶段态另立 phaseEscalated 字段(保守:只加字段,消费方 tierTruth 仍只读 escalated=当轮硬证据)。
+              escalated: d.escalated === true,
+              phaseEscalated: !!(d.nextPhase && d.nextPhase.escalated === true) || !!(state.get(convKey) && state.get(convKey).escalated === true),
               switched: d.switched == null ? null : !!d.switched,
               servedTier: tierOfModel(d.model || requestedModel, { modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes }) || null,
               ambWouldTier: amb ? (amb.tier || null) : null,
@@ -2476,7 +2534,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       // 此前它被当普通模型名透传,上游回 404、按 config 族计入健康档案 failCount,白付一次往返还污染冷却。
       if (bodyObj && bodyObj.model === AUTO_MODEL) {
         const why = `${reqHost} 宿主的 auto 档解析不出真实模型(路由清单为空或全部冷却)`;
-        settleAutoProtocolLock(autoProtocolLocks, autoSegmentKey, autoLockGeneration, false);
+        if (autoLockPending) { settleAutoProtocolLock(autoProtocolLocks, autoSegmentKey, autoLockGeneration, false); autoLockPending = false; }
         logProxyUsage({
           ts: started, conv: convKey, path: req.url, host: reqHost,
           requested: requestedModel, served: null, target: null, provider: null, resolvedProvider: null,
@@ -2536,7 +2594,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
           const br = target ? bridgeRequest(adapter, target, curBody) : { fail: `未知上游协议:${upProtos.join('/')}` };
           if (br.fail) {
             try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: `协议桥拒绝:${br.fail}` } })); } catch { /* 客户端已断开 */ }
-            usage = { status: 502 };
+            usage = { status: 502, local: true }; // 20261218-S1-F1:本地桥拒绝(请求从未到供应商),不得计入上游冷却
             break;
           }
           bridgeTag = `${adapter.name}->${target.name}`;
@@ -2551,7 +2609,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         } catch (e) {
           const why = `上游请求构造失败(${e && e.code ? e.code : 'unknown'}):供应商 ${curUpstream?.providerId || '未知'}`;
           try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { type: 'proxy_error', message: why } })); } catch { /* 客户端已断开 */ }
-          usage = { status: 502, bodyHead: why };
+          usage = { status: 502, bodyHead: why, local: true }; // 20261218-S1-F1:上游请求构造失败(本地抛出),不计上游冷却
           break;
         }
         // 桥模式:上游整包已 hold,在此转换并写客户端(流式则合成最小 SSE)
@@ -2569,7 +2627,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         }
         // netError(上游连不上/DNS 失败)没有状态码可复算:采信 forward 标的 transient——
         // 复算得 null 会被当"客户端请求内容错"直接提交,同轮重选对网络故障形同虚设(2026-11-04 修复)。
-        cool = usage.malformed ? 'unknown' : (usage.netError ? (usage.cool || 'transient') : shouldCoolDown(usage));
+        // 20261218-S1-F1(2026-12-20 T1):本地失败(local: 仅桥拒绝/上游请求构造失败两态——请求从未到达供应商)
+// 不进入冷却判定(cool=null → 不 markHealth、不降档滑档)——否则会把健康供应商误记 transient。
+// 坏 key(headerInvalid)/空上游两种 502 仍走原冷却口径(S7-3 测试:坏 key 冷却后滑到健康供应商)。
+        cool = usage.local ? null : (usage.malformed ? 'unknown' : (usage.netError ? (usage.cool || 'transient') : shouldCoolDown(usage)));
         if (!usage.retry) break; // 已提交客户端(成功 / 末次错误透传)
         // body 复算后判为客户端请求内容错(cool=null,如 403 实为内容安全拦截):不是模型可用性问题,
         // 直接把缓冲的错误交回客户端——不换模型、不冷却(换模型也会因同一 prompt 再被拦,冷却更会误伤健康模型)。
@@ -2627,10 +2688,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       const cleanSuccess = !usage?.retry && !usage?.netError && Number(usage?.status) >= 200 && Number(usage?.status) < 300 && curUpstream?.providerId && curModel
           && !shouldCoolDown({ status: usage.status, bodyHead: usage.bodyHead || '' });
       if (cleanSuccess) {
-        clearHealth({ dataDir: healthDataDir, modelKey: `${curUpstream.providerId}/${curModel}` });
+        clearHealth({ dataDir: healthDataDir, modelKey: `${curUpstream.providerId}/${curModel}`, started }); // 20261214-S1-N4:只清本请求发出前写入的冷却
       }
       const autoProtocolLocked = isAutoRequest && adapter
-        ? settleAutoProtocolLock(autoProtocolLocks, autoSegmentKey, autoLockGeneration, cleanSuccess && !bridgeTag)
+        ? (autoLockPending ? (autoLockPending = false, settleAutoProtocolLock(autoProtocolLocks, autoSegmentKey, autoLockGeneration, cleanSuccess && !bridgeTag)) : false)
         : false;
       logProxyUsage({
         ts: started, conv: convKey, path: req.url, host: reqHost,
@@ -2666,6 +2727,10 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         autoSegment: autoSegmentKey, autoProtocolLocked, // 连续 auto 段锁审计;显式模型请求不建锁
         durationMs: Date.now() - started,
       }, usageFile, configPath);
+      } finally {
+        // 20261126-S14-R2-N6(2026-12-20 T1):异常路径兜底 settle——pending 必减,未 established 且 pending=0 时锁回收
+        if (autoLockPending) settleAutoProtocolLock(autoProtocolLocks, autoSegmentKey, autoLockGeneration, false);
+      }
     });
   });
   return server;

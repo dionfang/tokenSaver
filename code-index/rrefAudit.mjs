@@ -29,11 +29,12 @@ export function auditRRef({ dataDir = DATA_DIR, now = new Date() } = {}) {
   const usage = readJsonl(path.join(dataDir, 'usage', 'proxy-usage.jsonl'));
   const evidence = readJsonl(path.join(dataDir, 'routing', 'tier-evidence.jsonl'));
   // pkey → 轮后证据:该 pkey 任一轮 escalated=true ⇒ "低档确实干不动"直接证据
+  // 20261126-S2-N3(2026-12-20 T2):存带 ts 的上梯事件列表(不再只存布尔累计)——救回前的上梯不算"救回后仍上梯"。
   const escByPkey = new Map();
   for (const u of usage) {
     if (!u || !u.pkey) continue;
-    const acc = escByPkey.get(u.pkey) || { escalated: false, to: null, served: 0 };
-    if (u.escalated === true) acc.escalated = true;
+    const acc = escByPkey.get(u.pkey) || { escalated: false, to: null, served: 0, events: [] };
+    if (u.escalated === true) { acc.escalated = true; acc.events.push({ ts: Number(u.ts) || 0, to: u.escalationTo || u.tier || null }); }
     if (u.escalationTo) acc.to = u.escalationTo;
     acc.served += 1;
     escByPkey.set(u.pkey, acc);
@@ -54,7 +55,12 @@ export function auditRRef({ dataDir = DATA_DIR, now = new Date() } = {}) {
     if (r.cached) a.cached += 1;
     if (r.applied) {
       const e = escByPkey.get(r.pkey);
-      if (e && e.escalated) a.appliedEscalatedLater += 1; // 救回后同 pkey 仍上梯 = 该轮强度被低估(救不到位或救错向)
+      if (e && e.escalated) {
+        // S2-N3:只有 escalation.ts > rescue.ts(或 rescue 无 ts 旧行保守计)的上梯事件才算"救回后仍上梯"
+        const rts = Number(r.ts) || 0;
+        const later = e.events.some((ev) => (rts > 0 ? Number(ev.ts) > rts : true));
+        if (later) a.appliedEscalatedLater += 1; // 救回后同 pkey 仍上梯 = 该轮强度被低估(救不到位或救错向)
+      }
     }
   }
   // D6 影子 → R4 上梯实弹对账(2026-12-19 用户放行 R3→R4,原影子先行阶段结束):
@@ -62,7 +68,10 @@ export function auditRRef({ dataDir = DATA_DIR, now = new Date() } = {}) {
   // 此处对账数与实弹的一致性(与旧口径相反,是实弹→影子核对而非影子攒数)。
   // (2026-11-09 夜审 S2-F3):proxy-usage 实际写 loopRepeat/loopFired(modelRouteProxy.mjs),
   // 旧读 u.loopStreak 字段不存在,死循环证据恒 false。
-  const d6Candidates = usage.filter((u) => u && u.tier === 'R3' && (Number(u.errCount) >= 2 || Number(u.loopRepeat) >= 4 || Number(u.loopFired) >= 2 || (u.escalated === true && u.escalationFrom === 'R3')));
+  // 20261204-S2-N3(2026-12-20 T2):D6 服务档判据改用 servedTier(实弹服务档;u.tier 是难度档,两者可不等)——
+  // 漏计实际 R3 服务(servedTier=R3 而 tier=null)的失败轮;旧行无 servedTier 时回落 tier 兼容。
+  // 20261130-S2-N6:loopFired 是布尔(true),旧 Number(u.loopFired)>=2 恒假——改布尔判定。
+  const d6Candidates = usage.filter((u) => u && ((u.servedTier === 'R3') || (u.servedTier == null && u.tier === 'R3')) && (Number(u.errCount) >= 2 || Number(u.loopRepeat) >= 4 || u.loopFired === true || (u.escalated === true && u.escalationFrom === 'R3')));
 
   const pct = (n, d) => (d ? Math.round((n / d) * 1000) / 10 : null);
   const lines = [

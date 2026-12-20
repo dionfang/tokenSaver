@@ -47,7 +47,7 @@ const FILES = {
   state: 'routing/tier-optimize-state.json',
   usage: 'usage/proxy-usage.jsonl',
 };
-const DEFAULTS = {
+export const DEFAULTS = { // 20261220 S7-N1:导出供守卫断言默认折数(突变 5→2 套件必红)
   folds: 5, minN: 6, priorN: 8, allowBoost: false, truth: 'behavior',
   minImprovement: 0.03, minAccGain: 0.05, maxR1RecallDrop: 0.02,
   // 门槛搜索网格:只搜四个门槛的小网格,组合数受控(过拟合面比逐词学习更小)
@@ -232,6 +232,9 @@ export function evaluate({ rows = [], calibration = null, cost = null } = {}) {
  * 每折只学一次倍数,门槛组合复用;取折外总代价最低的一套进入接受门控。
  */
 export function crossValidate({ rows = [], cost = null, liveProfile = null, folds = DEFAULTS.folds, minN = DEFAULTS.minN, priorN = DEFAULTS.priorN, allowBoost = DEFAULTS.allowBoost, grid = DEFAULTS.grid } = {}) {
+  // 20261126-S14-R3-N1(2026-12-20 T2):折数下界守卫——foldOf 用 Math.max(2,k) 归折,buckets 却按原 folds 建桶,
+  // folds<2 时 foldOf→1 越界 push(TypeError)。统一钳到 ≥2 的整数,CLI --folds 1 不再崩。
+  folds = Math.max(2, Math.floor(Number(folds) || DEFAULTS.folds));
   const cp = resolveCostProfile(cost);
   const labeled = rows.filter((r) => r.trueTier);
   const buckets = [];
@@ -317,11 +320,16 @@ export function crossValidate({ rows = [], cost = null, liveProfile = null, fold
       accepted = false;
       reasons.push(`候选折外 ${best.total} 劣于现网 live ${live.total}(只赢无档案基线不算赢)`);
     }
-    if (accepted && recallDrop > num(DEFAULTS.maxR1RecallDrop, 0.02)) { accepted = false; reasons.push(`R1 召回倒退 ${recallDrop.toFixed(3)} > 容忍 ${DEFAULTS.maxR1RecallDrop}`); }
+    // 20261204-S5-N4(2026-12-20 T4):R1 召回/硬下界漏升门与 total 同口径比 live 腿(有 live 时比 live,无则回落 legacy)——
+    // 旧只比 legacy,候选可相对现网 live 退步却通过成本门。
+    const baseForGate = live || legacy;
+    const baseR1Recall = baseForGate.perTier?.R1?.recall ?? null;
+    const recallDrop2 = baseR1Recall !== null && bestR1Recall !== null ? baseR1Recall - bestR1Recall : 0;
+    if (accepted && recallDrop2 > num(DEFAULTS.maxR1RecallDrop, 0.02)) { accepted = false; reasons.push(`R1 召回倒退(相对${live ? 'live' : 'legacy'}) ${recallDrop2.toFixed(3)} > 容忍 ${DEFAULTS.maxR1RecallDrop}`); }
     // 硬下界行(interval.min≥R2,即 P2 上梯/疑难形态的真硬证据)漏升不得变多:区间量尺给了"降档省钱的诱惑",
     // 这一条保证优化器不靠把硬需求的档位预测拉低来换代价(自进化 v2,2026-11-08)。
-    if (accepted && best && best.lbUnder > legacy.lbUnder) { accepted = false; reasons.push(`硬下界(≥R2)行漏升 ${legacy.lbUnder}→${best.lbUnder},不允许以漏升换代价`); }
-    if (accepted && best.under > legacy.under) reasons.push(`注意:漏升数 ${legacy.under}→${best.under}(代价仍降,因误升更贵)`);
+    if (accepted && best && best.lbUnder > baseForGate.lbUnder) { accepted = false; reasons.push(`硬下界(≥R2)行漏升 ${baseForGate.lbUnder}→${best.lbUnder}(相对${live ? 'live' : 'legacy'}),不允许以漏升换代价`); }
+    if (accepted && best.under > baseForGate.under) reasons.push(`注意:漏升数 ${baseForGate.under}→${best.under}(代价仍降,因误升更贵)`);
   }
   return { legacy, live, best, runs: runs.slice(0, 4), accepted, reasons, folds: folds, labeled: labeled.length, perBucket: buckets.map((b) => b.length) };
 }
@@ -462,10 +470,22 @@ export function setTierProfileEnabled({ dataDir = DATA_DIR, enabled, reason = 'm
   if (enabled) return promoteCandidate({ dataDir, reason });
   const cur = readJson(f(dataDir, 'profile'));
   if (!cur) return { error: 'live 档案不存在,先晋升候选' };
+  // S14-R3-N3(20261220):台账先行(对齐 promoteCandidate 的 S10-F1 策略)——旧实现先写 live 后 append,
+  // append 失败留下 live 已停用但台账无行的无审计状态。append 失败则不动 live;live 写失败补警示行。
+  const now = Date.now();
+  try {
+    appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'disable', reason: String(reason || 'manual'), signature: profileSignature(cur) });
+  } catch (e) {
+    return { error: `停用台账写入失败,未改 live:${e && e.message ? e.message : e}` };
+  }
   cur.enabled = false;
-  cur.updatedAt = Date.now();
-  writeJson(f(dataDir, 'profile'), cur);
-  appendJsonl(f(dataDir, 'promotion'), { ts: Date.now(), type: 'disable', reason: String(reason || 'manual'), signature: profileSignature(cur) });
+  cur.updatedAt = now;
+  try {
+    writeJson(f(dataDir, 'profile'), cur);
+  } catch (e) {
+    try { appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'disable-live-write-failed', reason: String(e && e.message ? e.message : e), signature: profileSignature(cur) }); } catch { /* 尽力留痕 */ }
+    return { error: `live 停用写入失败(台账已留警示行):${e && e.message ? e.message : e}` };
+  }
   return { file: f(dataDir, 'profile'), enabled: false };
 }
 
@@ -623,6 +643,8 @@ export async function runIteration({
   allowBoost = DEFAULTS.allowBoost, truth = DEFAULTS.truth, qualityPenalty = null,
   dry = false, enable = false, spawnGrow = null,
 } = {}) {
+  // 20261126-S14-R3-N1(2026-12-20 T2):折数下界钳到 2——CLI --folds 1/0/负数不再崩溃,记录与 crossValidate 同值
+  folds = Math.max(2, Math.floor(Number(folds) || DEFAULTS.folds));
   if (allowBoost) console.error('[warn] allowBoost=true 突破「只降不升」红线(倍率上限2),请确认有意为之'); // S5-3
   if (dry) console.error('[info] dry=true 干跑:不写候选/报告,但回写 state 保持节流'); // S5-3
   let growResult = null;
@@ -706,6 +728,11 @@ export async function maybeOptimizeTier({ dataDir = DATA_DIR, minIntervalMs = 6 
     // 负龄(st.at 在未来 = 时钟回拨)不节流,放行自愈(2026-11-10 夜审 S5-F3;同 autoExemplars:107 口径)
     if (st.at && stAge >= 0 && stAge < num(opt.minIntervalMs, minIntervalMs)) return { state: 'skipped', reason: '距上次不足间隔' };
     const r = await runIteration({ dataDir, now, grow: opt.grow !== false, fit: opt.fitCost === true, folds: num(opt.folds, DEFAULTS.folds), minN: num(opt.minN, DEFAULTS.minN), allowBoost: opt.allowBoost === true, dry: opt.dry === true });
+    if (opt.dry === true) {
+      // S14-R3-N2(20261220):干跑只预演迭代,不得晋升或回滚 live(旧实现 dry 后仍调 maybeRollbackTier/maybePromoteTier)。
+      const skipped = { state: 'skipped', reason: 'dry-run 不执行 live 晋升/回滚' };
+      return { ...r, promote: skipped, rollback: skipped };
+    }
     // 先回滚后晋升(2026-11-06 P0):旧顺序同轮"晋升→回滚检查",刚写的 promote 把回滚观察窗基准刷成 now,
     // 24h 观察窗恒不满,回滚永不具备资格(台账 5 promote / 0 rollback)。对调后先结算既有晋升的观察窗。
     const rollback = await maybeRollbackTier({ dataDir, opt, now });
@@ -782,10 +809,16 @@ export async function maybePromoteTier({ dataDir = DATA_DIR, lastRun = null, opt
       const lastPromote2 = [...ledger].reverse().find((e) => e.type === 'promote');
       if (lastPromote2) {
         const afterIdx2 = ledger.lastIndexOf(lastPromote2);
-        const interrupted2 = ledger.slice(afterIdx2 + 1).some((e) => e.type === 'rollback' || e.type === 'disable');
+        // 20261121-S5-F6(2026-12-20 T2):promote-live-write-failed 也是"本次晋升未落地"的终结行——
+        // 此前 interrupted 只认 rollback|disable,live 写失败后观察窗被虚占 ~24h(自动晋升静默停摆)。
+        const interrupted2 = ledger.slice(afterIdx2 + 1).some((e) => e.type === 'rollback' || e.type === 'disable' || e.type === 'promote-live-write-failed');
         const observeMs2 = num(p.minObserveMs, 24 * 60 * 60 * 1000);
-        if (!interrupted2 && now - Number(lastPromote2.ts) < observeMs2) {
-          const leftH2 = Math.ceil((observeMs2 - (now - Number(lastPromote2.ts))) / 3600000);
+        // 20261204-S5-N3(2026-12-20 T4):未来时间戳(时钟回拨)负龄豁免——不让未来时间戳无限延长观察窗,
+        // 留痕告警后按已过窗处理(否则晋升会被永久卡死);回滚侧则保守拒绝(clock-skew 分支)。
+        const age2 = now - Number(lastPromote2.ts);
+        if (age2 < 0) console.error(`[warn] tierOptimize: 最近 promote.ts 在未来(clock-skew ${Math.round(-age2 / 3600000)}h),观察窗豁免并留痕`);
+        if (!interrupted2 && age2 >= 0 && age2 < observeMs2) {
+          const leftH2 = Math.ceil((observeMs2 - age2) / 3600000);
           return { state: 'skipped', reason: `上一个晋升观察窗未满(还剩约 ${leftH2}h),先观察再晋升` };
         }
       }
@@ -824,6 +857,13 @@ export async function maybeRollbackTier({ dataDir = DATA_DIR, opt = {}, now = Da
     if (ledger.length && ledger[ledger.length - 1].type === 'rollback') return { state: 'skipped', reason: '最近已是回滚,无活动晋升' };
     if (ledger.length && ledger[ledger.length - 1].type === 'disable') return { state: 'skipped', reason: 'live 已手动关闭,不观察' };
     const wentLiveAt = Number(lastPromote.ts);
+    // 20261204-S5-N3(2026-12-20 T4):未来 promote 时间戳(时钟回拨/漂移)——
+    // 保守策略(按 S5.md N3 建议):时钟未同步前不做自动回滚(数据窗口不可信),显式标 clock-skew 留痕,
+    // 不再误报「观察窗未满」致回滚永久停摆假象。时钟追平后自动恢复。
+    if (Number.isFinite(wentLiveAt) && wentLiveAt > now) {
+      console.error(`[warn] tierOptimize: promote.ts 在未来(clock-skew ${Math.round((wentLiveAt - now) / 3600000)}h),时钟未同步前不自动回滚`);
+      return { state: 'skipped', reason: `clock-skew:promote.ts 在未来约 ${Math.round((wentLiveAt - now) / 3600000)}h,时钟未同步前不自动回滚` };
+    }
     if (!Number.isFinite(wentLiveAt) || now - wentLiveAt < num(p.minObserveMs, 24 * 60 * 60 * 1000)) {
       return { state: 'skipped', reason: '观察窗未满' };
     }
@@ -846,8 +886,6 @@ export async function maybeRollbackTier({ dataDir = DATA_DIR, opt = {}, now = Da
     }
     const cur = readJson(f(dataDir, 'profile'));
     const prev = readJson(f(dataDir, 'prev'));
-    if (prev) writeJson(f(dataDir, 'profile'), { ...prev, rolledBackAt: now });
-    else if (cur) { cur.enabled = false; cur.rolledBackAt = now; writeJson(f(dataDir, 'profile'), cur); }
     const cooldownUntil = now + num(p.rollbackCooldownMs, 7 * 24 * 60 * 60 * 1000);
     // S5-F2(20261118):live 损坏/缺失时 cur=null → signature=null,冷却过滤 e.signature===sig 永不命中,
     // 同解法可绕冷却再晋升。归因最近一次 promote 的签名,冷却保护不蒸发。
@@ -855,7 +893,20 @@ export async function maybeRollbackTier({ dataDir = DATA_DIR, opt = {}, now = Da
     // N1(20261214 用户裁定 #2):回滚把 live 恢复成 prev —— 被恢复的 prev 签名也必须在台账里可查,
     // 否则「同签名 7 天冷却」对恢复后的 live 失配(prev≠cur 多轮晋升场景可绕冷却立即再晋升)。
     const restoredSignature = prev ? profileSignature(prev) : null;
-    appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', signature: cur ? profileSignature(cur) : lastPromoteSig, restoredSignature, beforeMedian: r3(beforeM), afterMedian: r3(afterM), cooldownUntil });
+    const signature = cur ? profileSignature(cur) : lastPromoteSig;
+    // S14-R3-N3(20261220):台账先行——旧实现先写 live 后 append,失败留无审计状态变更。
+    try {
+      appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', signature, restoredSignature, beforeMedian: r3(beforeM), afterMedian: r3(afterM), cooldownUntil });
+    } catch (e) {
+      return { state: 'failed', reason: `回滚台账写入失败,未改 live:${e && e.message ? e.message : e}` };
+    }
+    try {
+      if (prev) writeJson(f(dataDir, 'profile'), { ...prev, rolledBackAt: now });
+      else if (cur) { cur.enabled = false; cur.rolledBackAt = now; writeJson(f(dataDir, 'profile'), cur); }
+    } catch (e) {
+      try { appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback-live-write-failed', signature, reason: String(e && e.message ? e.message : e), cooldownUntil }); } catch { /* 尽力留痕 */ }
+      return { state: 'failed', reason: `live 回滚写入失败(台账已留警示行):${e && e.message ? e.message : e}` };
+    }
     return { state: 'rolled-back', before: r3(beforeM), after: r3(afterM), restoredPrev: !!prev };
   } catch (e) { return { state: 'failed', reason: String(e && e.message ? e.message : e) }; }
 }
@@ -867,12 +918,23 @@ export function rollbackNow({ dataDir = DATA_DIR, reason = 'manual', now = Date.
   if (!lastPromote) return { error: '无晋升记录,无可回滚' };
   const cur = readJson(f(dataDir, 'profile'));
   const prev = readJson(f(dataDir, 'prev'));
-  if (prev) writeJson(f(dataDir, 'profile'), { ...prev, rolledBackAt: now });
-  else if (cur) { cur.enabled = false; cur.rolledBackAt = now; writeJson(f(dataDir, 'profile'), cur); }
   // S5-F2(2026-11-11 夜审,2026-11-14 补修):手动回滚与自动回滚同权——台账带 cooldownUntil
   // (默认同自动 7 天),否则晋升门控读不到冷却期,同一签名可绕过冷却直接复活。
   const cooldownUntil = now + 7 * 24 * 60 * 60 * 1000;
-  appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', reason: String(reason || 'manual'), signature: cur ? profileSignature(cur) : (lastPromote.signature || null), cooldownUntil }); // S5-1:live 缺失归因最近 promote,冷却不蒸发
+  const signature = cur ? profileSignature(cur) : (lastPromote.signature || null); // S5-1:live 缺失归因最近 promote,冷却不蒸发
+  // S14-R3-N3(20261220):台账先行——append 失败不动 live;live 写失败补警示行。
+  try {
+    appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback', reason: String(reason || 'manual'), signature, cooldownUntil });
+  } catch (e) {
+    return { error: `回滚台账写入失败,未改 live:${e && e.message ? e.message : e}` };
+  }
+  try {
+    if (prev) writeJson(f(dataDir, 'profile'), { ...prev, rolledBackAt: now });
+    else if (cur) { cur.enabled = false; cur.rolledBackAt = now; writeJson(f(dataDir, 'profile'), cur); }
+  } catch (e) {
+    try { appendJsonl(f(dataDir, 'promotion'), { ts: now, type: 'rollback-live-write-failed', signature, reason: String(e && e.message ? e.message : e), cooldownUntil }); } catch { /* 尽力留痕 */ }
+    return { error: `live 回滚写入失败(台账已留警示行):${e && e.message ? e.message : e}` };
+  }
   return { state: 'rolled-back', restoredPrev: !!prev, cooldownUntil };
 }
 

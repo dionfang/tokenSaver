@@ -24,8 +24,16 @@ const lockPath = path.join(DATA_DIR, '.warm.lock');
 function gitDirtyOf(dir) {
   try {
         const r = spawnSync('git', ['status', '--porcelain'], { cwd: dir, timeout: 5000, encoding: 'utf8', windowsHide: true }); // 闪窗泄漏修复(2026-11-14):git 是控制台程序,漏 hide 每会话×3仓闪窗
-    return r.status === 0 && String(r.stdout || '').trim() !== '';
-  } catch { return false; }
+    // 20261119-2-S4-F4(2026-12-20 T4):超时/失败不得按「干净」处理——否则「全部 root 均新鲜」虚报。
+    if (r.error || r.status !== 0) {
+      console.error(`[warn] git status 失败/超时(${r.error?.message || `exit ${r.status}`}),按「脏」保守处理:${dir}`);
+      return true;
+    }
+    return String(r.stdout || '').trim() !== '';
+  } catch (e) {
+    console.error(`[warn] git status 异常(${e?.message || e}),按「脏」保守处理:${dir}`);
+    return true;
+  }
 }
 
 /**
@@ -173,4 +181,6 @@ if (f.need) {
   process.exit(0);
 }
 
-main();
+// directRun 守卫(20261214-S3-N4):import auto.mjs 不应触发会话编排副作用(探针/测试只读导入曾误拉起 cleanupWatch)
+const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (directRun) main();

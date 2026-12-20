@@ -1,6 +1,6 @@
 # TokenSaver
 客户端下载 
-[TokenSaver-Setup-1.2.6.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.6/TokenSaver-Setup-1.2.6.exe)
+[TokenSaver-Setup-1.2.7.exe](https://gitcode.com/dionfang/TokenSaver/releases/download/v1.2.7/TokenSaver-Setup-1.2.7.exe)
 
 ![微信图片_20261219191541.png](https://raw.gitcode.com/user-images/assets/11189521/fa2a1730-39bb-4e2b-ba89-30a22383ceaf/微信图片_20261219191541.png '微信图片_20261219191541.png')
 ## 中文项目简介
@@ -89,7 +89,7 @@ ollama pull tev1:0.8b
 
 #### 客户端安装(托盘守护程序,推荐)
 
-安装包随 Release 发布:在线包 ≈257MB(1.2.6 实物口径 269455506 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
+安装包随 Release 发布:在线包 ≈257MB(1.2.7 实物口径 269466208 字节;三 CPU 权重装后向导自动在线下载,带镜像回退)与完整离线包 ≈1.48GB(权重随包,离线环境用)。双击安装;未完成首次配置时双击只开安装向导,完成后直接进托盘。
 
 首次配置走安装向导六步:运行模式(cpu/gpu)→ 环境自检(缺项自动安装)→ memorix 记忆蒸馏(可跳过;只支持独立 API,协议/模型名/base_url/api_key 四项齐全才能点「下一步」)→ 数据上传(可选)→ 接线(自动完成 `init`)→ 完成(同会话转入托盘)。
 
@@ -295,7 +295,7 @@ Configuration has two layers: model deployment parameters in `code-index/config.
 
 #### Client install (tray guardian, recommended)
 
-The installer ships with the Release: the online package ≈257MiB (v1.2.6 actual size, 269455506 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
+The installer ships with the Release: the online package ≈257MiB (v1.2.7 actual size, 269466208 bytes; three CPU weights are downloaded by the wizard right after install, with mirror fallback) and the full offline package ≈1.48GB (weights bundled, for offline machines). Double-click to install; before first-time setup is finished, double-clicking opens the installer wizard only, and afterwards it opens straight into the tray.
 
 First-time setup runs the six-step wizard: run mode (cpu/gpu) → environment self-check (missing items auto-install) → memorix memory distillation (skippable; independent APIs only — provider / model / base_url / api_key must all be filled before "next" unlocks) → data upload (optional) → wiring (runs `init` automatically) → finish (hands over to the tray in the same session).
 

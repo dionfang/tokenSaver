@@ -23,6 +23,7 @@ import { vectorsLayerPaths } from './vectorLayers.mjs'; // base 包内嵌档案�
 import { promptKey } from './buildExemplars.mjs'; // 决策台账的 pkey 与黄金集/影子账同键口径
 import { judgeLocal, extractJson, shapeAnswers, localBackendOf, isTev1Model } from './localDecision.mjs';
 import { atomicWriteFileSync, appendJsonlCrashSafe } from './proc.mjs';
+import { DECISION_BATCH_TIMEOUT_MS } from './thresholds.mjs'; // 20261130-S2-N5(2026-12-20 T1):决策票批量单题超时预算单源
 
 /** 单请求最多 16 道题(实测:questions 超过 16 直接 ValidationError)。超过就分片。 */
 export const MAX_QUESTIONS = 16;
@@ -96,6 +97,15 @@ export function decisionKindOf(criteria) {
   return criteria === TIER_CRITERIA || criteria === TIER_CRITERIA_TEV1 ? 'tier' : 'type';
 }
 
+/** 判据代际指纹(20261218-S2-N4,2026-12-20 T2):判定判据文本变了 ⇒ 旧的 eval 判定列不可复用。
+ *  稳定短哈希(md5 前 12 位),供 decision-model-report 写 `gen` 列、profileCalibrate 守卫比对。 */
+export function criteriaGeneration(criteria = TYPE_CRITERIA) {
+  const s = JSON.stringify(criteria || {});
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return `g${(h >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 /**
  * 该后端该用的四档判据(2026-12-20):ollama 后端的 tev1 家族 → TIER_CRITERIA_TEV1;其余(本地常驻 strands、未建档模型、
  * ollama 上的非 tev1 模型)→ TIER_CRITERIA。后端与模型名的取法与 judgeBatch 判后端同一口径(soft 配置叠加显式 config 的浅合并)。
@@ -146,7 +156,7 @@ export function tierCriteriaFor(config = null) {
 //   只重标了救回门槛:signing.min / twoVote 本次没标(新真值里 R2|R3 边界样本不足,见 summary.md),仍是 2026-11-09 的值。
 //   复跑:test/scripts/arm1-recalibrate.mjs --backend=tev1|strands(票与报告落 data/routing/tier-truth/arm1-*)。
 export const DECISION_PROFILES_DEFAULT = {
-  'ollama:tev1:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.55, window: 'all-r1', maxChars: 2000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // minConf 2026-12-20 按新真值重标 0.6→0.55(同日判据换 TIER_CRITERIA_TEV1)
+  'ollama:tev1:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.55, window: 'all-r1', maxChars: 2000, maxLatencyMs: 3000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // minConf 2026-12-20 按新真值重标 0.6→0.55(同日判据换 TIER_CRITERIA_TEV1);maxLatencyMs 3000=20261121-S9-F1 对齐 strands 预算(tev1 p95=2148ms/超3000=0,2026-12-20 T4 落地)
   'local:strands:*': { signing: { min: 0.4, twoVote: 0.85 }, arm1: { live: true, minConf: 0.5, window: 'ambiguous', maxChars: 2000, maxLatencyMs: 3000 }, arm2: { rescue: true, r3MinConf: 0.85 } }, // minConf 2026-12-20 按新真值重标后维持 0.5;maxLatencyMs: 判定延迟预算(20261109 批测旧声明已过期:20261119 夜审生产台账 strands type 票 n=6650 实测 p95=3569、超 3000 占 5.71%、超 5000 占 0.56%;arm1 tier 票样本仅 1,3000 预算余量待 kind=tier 影子样本复核;超时 fail-open 维持词法定档,2026-11-10 落地)
 };
 export const DECISION_PROFILE_FALLBACK = { signing: { min: 0.6, twoVote: 0.9 }, arm1: { live: false, minConf: 0.75, window: 'ambiguous', maxChars: 1200 }, arm2: { rescue: true, r3MinConf: 0.85 } }; // S2-F4(2026-11-10 夜审):未建档模型恒影子(live:false),不实弹救回
@@ -337,6 +347,7 @@ export async function judgeBatch(args = {}) {
     let endpoint = null;
     let backend = null;
     let failedChunks = 0;
+    let invalidAnswers = 0; // S2-N1(2026-12-20):值域外标签(parseAnswers→type:null)计入失败信号,不再静默吞掉
     let lastErr = '';
     let skipped = false; // 批量嵌入让行:忙跳过不算故障(调用方不得据此跳闸)
     let usage = null;
@@ -357,7 +368,7 @@ export async function judgeBatch(args = {}) {
       const cStart = Date.now();
       const lr = await judgeLocal({
         items: [chunk], criteria, valid, config, dataDir: args.dataDir || DATA_DIR,
-        fetchFn: fetchFn || fetch, timeoutMs: args.timeoutMs || 30000, retries: args.retries ?? 1,
+        fetchFn: fetchFn || fetch, timeoutMs: args.timeoutMs || DECISION_BATCH_TIMEOUT_MS, retries: args.retries ?? 1,
       });
       const raw = (lr.rawChunks || [])[0];
       // ONNX 打分路径直接给归一答案图(shaped);ollama systemone 路径直接给归一答案图;文本路径走 extractJson+shapeAnswers
@@ -392,18 +403,25 @@ export async function judgeBatch(args = {}) {
       }
       if (!lr.rawChunks || !lr.rawChunks.length) { failedChunks += 1; continue; }
       if (!shaped) { failedChunks += 1; continue; }
+      // S2-N1(20261220 夜审,2026-12-20):值域外标签(parseAnswers 规范化为 type:null)此前被当"解析成功"
+      // 塞进 parsedAll——所有分片都回非法标签时 parsedAll 非空 ⇒ 不报 error/不跳闸,总失败被吞掉。
+      // 现:无合法标签的答案不计入已解析;整片无合法答案 ⇒ 记 failedChunks(全失败仍走 error 跳闸)。
+      const validParsed = parsed.filter((a) => a && a.type != null);
+      invalidAnswers += parsed.length - validParsed.length;
+      if (!validParsed.length) { failedChunks += 1; continue; }
       // S2-F5(20261118):原有一行二次重映射(把 a.id 当「位置+1」再查 chunk)——parseAnswers 已按
       // items 位置解析出真实 id,再重写会在 id≠position+1 时把答案安到别的条目头上(生产 chunkSize=1 零暴露)。
-      parsedAll.push(...parsed);
+      parsedAll.push(...validParsed);
       judgeMs += ms;
     }
     parsedAll.sort((a, b) => a.id - b.id);
     const judgeWallMs = Date.now() - judgeStart; // 有界并发的整体墙钟(批量层诊断用)
     if (failedChunks > 0) console.error(`[warn] judgeBatch 部分分片失败(${failedChunks}/${chunks.length}),已判答案照常计票`); // S7-9:静默失败补告警
+    if (invalidAnswers > 0) console.error(`[warn] judgeBatch 丢弃 ${invalidAnswers} 条值域外标签答案(S2-N1:不再计为解析成功)`);
     // latencyMs 语义(20261121,2026-12-14 复核后不变):已判分片**各自实测耗时之和**——台账按答案数均摊后即
     // 「并发争用下的真实单题延迟」(实测 16 题 4 路时单题 ≈633ms vs 空载 197ms,如实反映争用代价);
     // 不做墙钟折算:批量层要看总耗时用 wallMs,单题延迟锚由 dm-bench(单题调用)给。
-    const base = { answers: parsedAll, usage, latencyMs: parsedAll.length ? judgeMs : null, wallMs: judgeWallMs, concurrency, endpoint, chunks: chunks.length, failedChunks, retriedChunks: 0, backend, skipped };
+    const base = { answers: parsedAll, usage, latencyMs: parsedAll.length ? judgeMs : null, wallMs: judgeWallMs, concurrency, endpoint, chunks: chunks.length, failedChunks, invalidAnswers, retriedChunks: 0, backend, skipped };
     // 与远程口径一致:只有**全部分片**失败才是 error(触发跳闸/弃权);部分失败只记 failedChunks,
     // 已判出的答案照常计票——否则一次超时就把整轮判定作废 + 误跳断路器
     if (!parsedAll.length) return { ...base, error: `本地决策模型判定失败:${lastErr || '无可解析答案'}` };
@@ -548,23 +566,46 @@ function readJsonl(file) {
  * **绝不写黄金集**(量尺写入面只有手工 CLI 与四票代签两处,红线不变)。
  * 断路器未开才判定;失败跳闸并退出 1。fetchFn 可注入(测试密闭,mock ollama)。
  */
-export async function reviewGolden({ dataDir = DATA_DIR, goldenFile = null, limit = 0, decisionMinConf = 0.6, fetchFn = null } = {}) {
+export async function reviewGolden({ dataDir = DATA_DIR, goldenFile = null, limit = 0, decisionMinConf = null, fetchFn = null } = {}) {
   const breaker = breakerOpen(dataDir);
   if (breaker) {
     return { skipped: true, reason: `断路器开(${breaker.reason || '未知原因'})——不再尝试网关;人工 --probe 探活成功后恢复` };
   }
+  // 20261218-S2-N1(2026-12-20 T2):未显式传 decisionMinConf 时读模型判定档案 signing.min(与 gatherVoters 同口径),
+  // 缺省回退 0.6——旧硬编码 0.6 与 tev1 现值 0.4 分叉,评审与代签口径不一。
+  if (decisionMinConf == null) {
+    try {
+      const prof = resolveDecisionProfile(readCfg(dataDir), { dataDir });
+      decisionMinConf = Number(prof?.signing?.min) > 0 ? Number(prof.signing.min) : 0.6;
+    } catch { decisionMinConf = 0.6; }
+  }
   const file = goldenFile || path.join(dataDir, 'routing', 'golden-set.jsonl');
-  let rows = readJsonl(file).filter((r) => (/^(multi|routine|light|T[1-8])$/.test(String(r.humanLabel || ''))) && r.prompt);
+  const validRows = readJsonl(file).filter((r) => (/^(multi|routine|light|T[1-8])$/.test(String(r.humanLabel || ''))) && r.prompt);
+  // S12-N4(2026-12-20):同一 pkey 只投一票——重复 pkey 不再重复加权 reviewed/agree/agreementRate;
+  // 标签冲突的 pkey 整体退出自动复核并显式上报(交人工),不静默任取一条。
+  const byKey = new Map();
+  const duplicateKeys = new Set();
+  const conflictingKeys = new Set();
+  for (const r of validRows) {
+    const key = String(r.pkey || promptKey(r.prompt));
+    const prevRow = byKey.get(key);
+    if (!prevRow) { byKey.set(key, r); continue; }
+    duplicateKeys.add(key);
+    if (String(prevRow.humanLabel) !== String(r.humanLabel)) conflictingKeys.add(key);
+  }
+  for (const key of conflictingKeys) byKey.delete(key);
+  const dedup = { duplicateCount: duplicateKeys.size, duplicatePkeys: [...duplicateKeys], conflictingPkeys: [...conflictingKeys] };
+  let rows = [...byKey.values()];
   if (limit > 0) rows = rows.slice(0, limit);
-  if (!rows.length) return { skipped: true, reason: `无可复核的已签条目(${file})` };
+  if (!rows.length) return { skipped: true, reason: `无可复核的已签条目(${file})`, ...dedup };
   const dr = await classifyBatch(rows.map((r) => String(r.prompt)), { fetchFn: fetchFn || undefined, config: readCfg(dataDir) });
   if (dr.skipped) {
     // 批量嵌入让行:忙跳过 ≠ 故障,不断路、保留断路器现状,下次复核再试
-    return { skipped: true, reason: dr.error || '批量嵌入进行中' };
+    return { skipped: true, reason: dr.error || '批量嵌入进行中', ...dedup };
   }
   if (dr.error) {
     tripBreaker(`黄金集复核失败:${dr.error}`, dataDir);
-    return { error: dr.error, tripped: true };
+    return { error: dr.error, tripped: true, ...dedup };
   }
   const byId = dr.byId;
   let agree = 0;
@@ -584,6 +625,7 @@ export async function reviewGolden({ dataDir = DATA_DIR, goldenFile = null, limi
     '# 决策模型黄金集复核(独立工具;只读报告,不改量尺)',
     '',
     `> 复核时间:${new Date().toISOString()}　已签条目:${rows.length}　判定一致:${agree}　复核折减(×0.5):${rows.length - agree}`,
+    `> 重复 pkey:${dedup.duplicateCount}　标签冲突(已退出自动复核):${dedup.conflictingPkeys.length}`,
     '> reviewScore = 四票 agreement × (一致 ? 1 : 0.5)——纯诊断分,不影响 humanLabel;分歧条目仅供人工判断词表/代签质量。',
     '> 判定恒本地(v4:ollama tev1 / 常驻 Strands,门槛走模型判定档案);失败自动跳闸,--probe 探活恢复。',
     '',
@@ -597,7 +639,7 @@ export async function reviewGolden({ dataDir = DATA_DIR, goldenFile = null, limi
     fs.mkdirSync(path.dirname(out), { recursive: true });
     atomicWriteFileSync(out, report);
   } catch { /* 报告写不上不影响结论 */ }
-  return { reviewed: rows.length, agree, disagree: rows.length - agree - entries.filter((e) => e.abstain).length, abstain: entries.filter((e) => e.abstain).length, agreementRate: Number((agree / rows.length).toFixed(3)), report: out, entries };
+  return { reviewed: rows.length, agree, disagree: rows.length - agree - entries.filter((e) => e.abstain).length, abstain: entries.filter((e) => e.abstain).length, agreementRate: Number((agree / rows.length).toFixed(3)), report: out, entries, ...dedup };
 }
 
 /** CLI:node decisionModel.mjs --classify "prompt1" "prompt2" ...

@@ -379,7 +379,8 @@ async function rerankLocal(query, pool, firstStage, chunks) {
       const results = new Map();
       let failedCount = 0;
       pool.forEach((i, n) => {
-        if (hosted[n] == null) { results.set(i, firstStage[i] * 0.5); failedCount++; }
+        // 20261122-S4-F1(2026-12-20 T4):失败回退=一阶段分本身(混合后 w*fs+(1-w)*fs=fs 真中性;旧 *0.5 把失败集系统性压 −13.75%)
+        if (hosted[n] == null) { results.set(i, firstStage[i]); failedCount++; }
         else results.set(i, hosted[n]);
       });
       process.stderr.write(`  模型:${rrModel}(常驻)${failedCount ? `(失败${failedCount}已回退)` : ''}\n`);
@@ -393,7 +394,7 @@ async function rerankLocal(query, pool, firstStage, chunks) {
       try {
         results.set(i, await scorePair(tokenizer, model, query, chunks[i].t.slice(0, 1600)));
       } catch {
-        results.set(i, firstStage[i] * 0.5);
+        results.set(i, firstStage[i]); // S4-F1:真中性回退(同常驻分支)
         failedCount++;
       }
       process.stderr.write(`\r[rerank] ${n + 1}/${pool.length}`);
@@ -463,9 +464,9 @@ async function rerankCandidates(query, pool, firstStage, chunks) {
           });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const v = verdict((await resp.json()).logprobs);
-          // 首 token 非 yes/no 的个别块回退半权一阶段分
-          results.set(i, v == null ? firstStage[i] * 0.5 : v);
-        } catch { results.set(i, firstStage[i] * 0.5); failedCount++; }
+          // 首 token 非 yes/no 的个别块回退一阶段分(混合后真中性)
+          results.set(i, v == null ? firstStage[i] : v);
+        } catch { results.set(i, firstStage[i]); failedCount++; }
         done++;
         process.stderr.write(`\r[rerank] ${done}/${pool.length}`);
       }

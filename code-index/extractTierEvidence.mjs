@@ -301,7 +301,19 @@ export function buildEvidence({ usageFile = DEFAULT_USAGE, dbPath = DEFAULT_DB, 
   const outRows = [];
   const seenTask = new Set();
   const mapRows = new Map();
-  let aligned = 0; let dup = 0; let pkeyJoined = 0; let missed = 0;
+  let aligned = 0; let dup = 0; let pkeyJoined = 0; let missed = 0; let sessionBlocked = 0;
+  // S4-F2(2026-12-20):既有 conv↔session 映射参与对齐约束——多代理同 ts 窗交错时,已绑定会话不得再配给
+  // 另一个 conv。只做硬过滤(不信任冲突映射的任一侧),未映射的会话/conv 仍按原窗口+弱校验规则走。
+  const existingMap = mapFile ? readJsonl(mapFile) : [];
+  const convToSession = new Map();
+  const sessionToConv = new Map();
+  for (const m of existingMap) {
+    if (!m || m.conv == null || !m.session) continue;
+    const cv = String(m.conv); const se = String(m.session);
+    if (!convToSession.has(cv)) convToSession.set(cv, se);
+    if (!sessionToConv.has(se)) sessionToConv.set(se, new Set());
+    sessionToConv.get(se).add(cv);
+  }
 
   for (const d of dbMsgs) {
     const lo = lowerBound(axis, d.ts - windowMs);
@@ -312,6 +324,13 @@ export function buildEvidence({ usageFile = DEFAULT_USAGE, dbPath = DEFAULT_DB, 
       const r = rows[axis[k].i];
       const seg = segOf[axis[k].i];
       if (!seg) continue;
+      {
+        const cv = String(seg.conv); const se = String(d.session || '');
+        const boundSession = convToSession.get(cv);
+        if (boundSession && boundSession !== se) { sessionBlocked += 1; continue; }
+        const boundConvs = sessionToConv.get(se);
+        if (boundConvs && !boundConvs.has(cv)) { sessionBlocked += 1; continue; }
+      }
       const isStart = seg.human.__idx === axis[k].i;
       // 20261119-2-S4-F2:proxy promptHead 是 200 字口径(400 侧归一后对 >200 字 prompt 恒不等),join 统一按 200 字比对
       const pkeyHit = r.promptHead ? promptKey(r.promptHead) === promptKey(d.prompt, 200) : false;
@@ -365,15 +384,29 @@ export function buildEvidence({ usageFile = DEFAULT_USAGE, dbPath = DEFAULT_DB, 
   outRows.sort((a, b) => a.ts - b.ts);
   // S5-F1(2026-11-17 夜审):0 对齐拒绝写空守卫——有候选段却零对齐时不覆盖既有证据(防 db 瞬断/口径漂移清空),与 importRoutingLog 同族
   const zeroAlign = segs.length > 0 && aligned === 0;
+  // 20261218-S5-N1(2026-12-20 T2):并集写盘(对齐 importRoutingLog S5-F3 先例)——部分收缩(db 部分清理/部分 miss)时
+  // 旧已标行不得被整文件替换丢掉;本轮新行按 pkey+ts 覆盖同键(新证据覆盖旧),未命中的旧行保留。
   if (out && !zeroAlign) {
     fs.mkdirSync(path.dirname(out), { recursive: true });
-    atomicWriteFileSync(out, outRows.map((r) => JSON.stringify(r)).join('\n') + (outRows.length ? '\n' : ''));
+    let existing = [];
+    try { existing = fs.readFileSync(out, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* 无旧文件 */ }
+    const keyOf = (r) => `${r.pkey || ''}|${Number(r.ts) || 0}`;
+    const byKey = new Map(existing.map((r) => [keyOf(r), r]));
+    for (const r of outRows) byKey.set(keyOf(r), r);
+    const union = [...byKey.values()].sort((a, b) => Number(a.ts) - Number(b.ts));
+    atomicWriteFileSync(out, union.map((r) => JSON.stringify(r)).join('\n') + (union.length ? '\n' : ''));
   }
   if (mapFile && !zeroAlign) {
     fs.mkdirSync(path.dirname(mapFile), { recursive: true });
-    atomicWriteFileSync(mapFile, [...mapRows.values()].map((r) => JSON.stringify(r)).join('\n') + (mapRows.size ? '\n' : ''));
+    let existingMap = [];
+    try { existingMap = fs.readFileSync(mapFile, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* 无旧文件 */ }
+    const mKey = (r) => `${r.conv}|${r.session}`;
+    const byKey = new Map(existingMap.map((r) => [mKey(r), r]));
+    for (const r of mapRows.values()) byKey.set(mKey(r), r);
+    const union = [...byKey.values()];
+    atomicWriteFileSync(mapFile, union.map((r) => JSON.stringify(r)).join('\n') + (union.length ? '\n' : ''));
   }
-  return { segs: segs.length, dbMsgs: dbMsgs.length, aligned, dup, pkeyJoined, missed, map: mapRows.size, rows: outRows, out, zeroAlign };
+  return { segs: segs.length, dbMsgs: dbMsgs.length, aligned, dup, pkeyJoined, missed, sessionBlocked, map: mapRows.size, rows: outRows, out, zeroAlign };
 }
 
 function lowerBound(axis, ts) {
@@ -424,7 +457,7 @@ if (directRun) {
     if (r.interval.src === 'p2-exact') p2 += 1;
   }
   console.log(`任务总数(proxy 段):${res.segs}`);
-  console.log(`db 人类消息:${res.dbMsgs} | 对齐命中:${res.aligned} | 窗口内未对齐:${res.missed} | 重复段去重:${res.dup} | pkey 精确 join:${res.pkeyJoined}`);
+  console.log(`db 人类消息:${res.dbMsgs} | 对齐命中:${res.aligned} | 窗口内未对齐:${res.missed} | 会话约束拦截:${res.sessionBlocked ?? 0} | 重复段去重:${res.dup} | pkey 精确 join:${res.pkeyJoined}`);
   console.log(`src 分布:${JSON.stringify(bySrc)}`);
   console.log(`p2-exact 行数:${p2}`);
   console.log(`servedTier 分布:${JSON.stringify(byTier)}`);

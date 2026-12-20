@@ -229,6 +229,9 @@ ZCode 数据存储路径迁移:改过 ZCode 数据存储路径的,在 data/code-
   自定义头 x-tokensaver-shutdown:<令牌>(令牌按端口落本机临时目录 tokensaver-shutdown-<port>.token,
   单源在 code-index/shutdownToken.mjs)。取不到令牌的清场一律跳过(no-shutdown-token),
   绝不退回无鉴权;旧版实例(无 shutdownAuth 字段)按旧协议退出并告警,升级即修复。
+  对话端点方法门(20261220,20261119-2-S14-F4):/apps/<宿主> 对话端点只收 POST(代理转发恒 POST;
+  GET/OPTIONS 等第三方探活/列模型请求一律 405 method not allowed,POST 空体仍 400);只读探针请改打
+  GET /health,不要打 /v1/models。
 
 ======================================================================
 四、本地模型清理策略
@@ -548,6 +551,10 @@ Local ports (split by form, 2026-12-03):
   code-index/shutdownToken.mjs). Cleanup that cannot read the token skips the instance
   (no-shutdown-token) and never falls back to unauthenticated shutdown; legacy instances
   (no shutdownAuth field) are stopped via the old protocol with a warning — upgrading fixes them.
+  Chat-endpoint method gate (20261220, 20261119-2-S14-F4): /apps/<host> chat endpoints accept
+  POST only (forwarding is always POST; GET/OPTIONS probes or /v1/models requests get 405
+  method not allowed, while an empty POST body stays 400). For read-only probing use GET /health,
+  not /v1/models.
 
 ======================================================================
 4. Local model cleanup

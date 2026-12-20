@@ -13,7 +13,10 @@ import { onnxWeightsJson } from './onnxWeights.mjs';
  *  (S14-F3 20261120 夜:原三处字面量双写收敛;tray weightsOnline 字面量由 embedProbe.test 三方一致性门对账);
  *  strands 为 q4f16 external-data 双件(图 528KB+同目录 _data 1.09GB,缺一不可)。
  *  未知模型(清单外)维持旧口径:存在且非零。 */
-const WEIGHTS = onnxWeightsJson();
+// 20261121-S14-F4(2026-12-20 T4):import-time 不得因 onnx-weights.json 缺失/坏 JSON 裸崩(检索 CLI 全入口传染)。
+// 失败降级为「无字节表」并留 [warn],localOnnxCached 回落旧口径「存在且非零」。
+let WEIGHTS = {};
+try { WEIGHTS = onnxWeightsJson(); } catch (e) { console.error(`[warn] onnx-weights.json 读取失败(${e?.message || e}),权重字节门停用(回落存在且非零)`); }
 const ONNX_BYTES = Object.fromEntries(Object.entries(WEIGHTS).filter(([k]) => !k.startsWith('strands:')));
 const STRANDS_BYTES = WEIGHTS['strands:strands-decider-2B-hobson-v19'] || {};
 
@@ -21,7 +24,9 @@ export function localOnnxCached(modelId) {
   const s = String(modelId);
   if (s.startsWith('strands:')) {
     const dir = path.join(HF_CACHE_DIR, s.slice('strands:'.length));
-    return Object.entries(STRANDS_BYTES).every(([f, n]) => {
+    const entries = Object.entries(STRANDS_BYTES);
+    if (!entries.length) { try { return fs.statSync(path.join(dir, 'model_q4f16.onnx')).size > 0; } catch { return false; } }
+    return entries.every(([f, n]) => {
       try { return fs.statSync(path.join(dir, f)).size === n; } catch { return false; }
     });
   }

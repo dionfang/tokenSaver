@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { extractMemorixInjection, memorixHookTimeoutMs, resolveMemorixHookCli, shouldCaptureEvent } from './memorix-hook.mjs';
+import { extractMemorixInjection, memorixHookTimeoutMs, memorixSpawnTimeoutMs, resolveMemorixHookCli, shouldCaptureEvent } from './memorix-hook.mjs';
 import { memorixTurnRecall, mergeTurnRecall, safeTurnRecall, semanticFallbackText } from './memorixRecall.mjs';
 import { kickWatchdogIfStale } from './memorixWatchdog.mjs';
 
@@ -103,7 +103,8 @@ export function cursorRecallPayload(payload) {
  *  每轮召回(2026-12-13,memorixRecall.mjs):beforeSubmitPrompt 按用户真实提问只读召回并与上游注入合并,
  *  项目目录取 cursorRecallPayload 归一后的值;不依赖上游结果(CLI 未装/超时/无注入都照常),
  *  召回自身出错或取不到即不注入;测试用 turnRecall / resolveCli 注入替身。 */
-export function runCursorMemorixHook({ event = '', stdinJson = '', cli = null, timeoutMs = memorixHookTimeoutMs(event), turnRecall = memorixTurnRecall, resolveCli = resolveMemorixHookCli, semanticFallback = semanticFallbackText } = {}) {
+export function runCursorMemorixHook({ event = '', stdinJson = '', cli = null, timeoutMs = memorixSpawnTimeoutMs(event), turnRecall = memorixTurnRecall, resolveCli = resolveMemorixHookCli, semanticFallback = semanticFallbackText } = {}) {
+  const startedAt = Date.now();
   let payload = null;
   try { payload = JSON.parse(stdinJson); } catch { /* 非法 JSON 交给上游 */ }
   // 工作区根/cwd 归一(见 normalizeCursorPath):必要才改写,规整载荷透传
@@ -123,8 +124,10 @@ export function runCursorMemorixHook({ event = '', stdinJson = '', cli = null, t
   const hookArgs = ['hook', '--agent', 'cursor', '--event', event];
   let out;
   try {
+    // E7 20261130-S3-N1:同 memorix-hook——spawn 只拿扣除召回/语义兜底已花墙钟后的剩余预算
+    const remainMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt));
     const r = spawnSync(resolved.command, [...resolved.args, ...hookArgs], {
-      input: fwd, encoding: 'utf8', windowsHide: true, timeout: timeoutMs,
+      input: fwd, encoding: 'utf8', windowsHide: true, timeout: remainMs,
       env: { ...process.env, __MEMORIX_HEAP: '1' },
     });
     if (r.status !== 0) return upstreamAbsent();

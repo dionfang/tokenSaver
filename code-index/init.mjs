@@ -126,8 +126,9 @@ export function ensureOllamaMaxLoaded({ platform = process.platform, env = proce
   try {
     const q = run('reg', ['query', 'HKCU\\Environment', '/v', KEY], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
     const cur = Number((/REG_SZ\s+(\S+)/.exec(String(q.stdout || '')) || [])[1]);
-    if (q.status === 0 && String(q.stdout || '').includes(KEY) && cur === Number(WANT)) {
-      return { ok: true, already: true, note: `Ollama 并发驻留上限已配置(${KEY}=${WANT})` };
+    // 20261119-2-S14-F7(2026-12-20 T4):已配 >=5 即视为已配——用户设更高值(15/50,LRU 保护更强)不得被覆写回 5。
+    if (q.status === 0 && String(q.stdout || '').includes(KEY) && Number.isFinite(cur) && cur >= Number(WANT)) {
+      return { ok: true, already: true, note: `Ollama 并发驻留上限已配置(${KEY}=${cur},≥${WANT} 不覆写)` };
     }
     const set = run('reg', ['add', 'HKCU\\Environment', '/v', KEY, '/t', 'REG_SZ', '/d', WANT, '/f'], { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
     if (set.status !== 0) return { ok: false, already: false, note: `${KEY} 写入失败(可手工设:系统环境变量同名=${WANT}),不影响安装` };
@@ -815,7 +816,10 @@ export function ensureMemorixMcp({ home = os.homedir(), cli = null } = {}) {
   cfg.mcp.servers = cfg.mcp.servers || {};
   cfg.mcp.servers.memorix = memorixMcpServerEntry(resolved);
   try {
-    fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
+    // 20261126-S14-R2-N4(2026-12-20 T3):照 Qoder/Cursor/TRAE 同族惯例——写前备份 .bak-tokensaver + 原子写
+    // (ZCode config.json 是宿主活跃配置,直接 writeFileSync 半写即损坏)。
+    try { fs.copyFileSync(file, file + '.bak-tokensaver'); } catch { /* 备份失败不阻写 */ }
+    atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
     return { registered: true, note: existing ? '入口漂移已刷新 mcp.servers.memorix' : '已注册 mcp.servers.memorix' };
   } catch (e) { return { registered: false, note: `写失败:${e.message}` }; }
 }
@@ -884,8 +888,12 @@ export function removeMemorixMcp({ home = os.homedir() } = {}) {
   try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return { removed: false }; }
   if (!cfg?.mcp?.servers?.memorix) return { removed: false };
   delete cfg.mcp.servers.memorix;
-  try { fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n'); return { removed: true }; }
-  catch { return { removed: false }; }
+  try {
+    // 20261126-S14-R2-N4(2026-12-20 T3):同族惯例——备份 + 原子写
+    try { fs.copyFileSync(file, file + '.bak-tokensaver'); } catch { /* 备份失败不阻写 */ }
+    atomicWriteFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
+    return { removed: true };
+  } catch { return { removed: false }; }
 }
 
 /** 注册 Memorix MCP 到 Qoder(B2 补全,2026-11-25):写用户级 settings.json 的 mcpServers.memorix
@@ -1697,7 +1705,7 @@ if (configExisted) {
   } else if (mr.patched) {
     cfgOld.modelRouting = mr.cfg.modelRouting;
     dirty = true;
-    ok('[user] data 配置 modelRouting 缺可选子键(decisionModel/tierOptimize/blendNotice/modelTiers/lightSuffixes/l2),已补默认骨架(其余键原样保留,不覆盖人工配置)');
+    ok('[user] data 配置 modelRouting 缺可选子键(tierOptimize/blendNotice/modelTiers/lightSuffixes),已补默认骨架(decisionModel/l2/r3Lexical 不再补段,2026-11-14 裁定;其余键原样保留,不覆盖人工配置)');
   }
   // 四档主力模型(2026-11-30 用户需求;2026-12-12 按工具分表):--primary-model 显式传值才写/改(N11 口径);
   // 按 host+档合并,没传的保留、传空=清该档;旧全局形态首次写入即迁移为分表形态(代理行为不变——旧全局=双宿主同表)
@@ -1944,29 +1952,37 @@ function ensureGitignore(root, entries) {
   ok(`[${path.basename(root)}] .gitignore 已追加:${missing.join(', ')}`);
 }
 
-/** 只认本模块的脚本。项目里别的 auto.mjs / warm.mjs 不碰。目录名不限(复制部署常用 code-index)。 */
+/** 只认本模块的脚本。项目里别的 auto.mjs / warm.mjs 不碰。
+ *  20261220(E5,20261126-S3-N1):旧实现「名单族不限目录」——第三方同名脚本(如 C:/third-party/read-guard.mjs)
+ *  会被 rewrite/uninit 当自己人静默删掉。现所有权三通道,任一命中才认领,否则保留(不证明所有权不删):
+ *    ①裸名(无目录的历史探针/旧单元口径);
+ *    ②命令带显式 `--host <已注册宿主>` 标记且脚本名在名单内(我方安装器写入的唯一标记,TRAE/Claude/Codex);
+ *    ③脚本位于已登记安装根/钩子目录(code-index/、tokensaver/、当前模块目录、
+ *      .cursor/hooks、.qoder(-cn)/hooks、.zcode/hooks)——旧安装目录(code-index/...)天然含在内。 */
 export function isCodeIndexHookRef(value) {
   // TRAE 存「整条命令串」(node "路径" 参数),脚本名后带收尾引号与参数——旧正则要求 .mjs 在串尾
   // 全漏判 ⇒ rewrite 不把安装态条目当自己人,残留与本仓条目并存(deploySync 红,2026-12-05 实弹)。
   // 归一:去引号 + 剥 node/bun/deno 启动器前缀,只留脚本路径+参数,与既有各形态同口径。
   const s = String(value || '').replace(/\\/g, '/').replace(/["']/g, '').replace(/^(?:node|bun|deno)\s+(?=\S)/, '');
-  // output-savings 已下线,仍匹配以便 rewrite 时卸掉旧钩子;尾部允许附加事件名参数(read-nudge 复用同一转发器)
-  if (/(?:^|\/)(?:warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact|probe-compact)\.mjs(?:\s+.*)?$/.test(s)) return true; // probe-compact=已下线 TEMP 探针(20261130),仍匹配以便 rewrite/uninit 摘掉旧部署条目
-  // session-start 补册(20261126 测试机实证):relay 时代 SessionStart 挂它,脚本名单漏了它——换安装
-  // 位置后 herePosix 兜底失效,旧条目(含 relay exe 形)清不掉,与新条目并存成 13 条。
-  if (/(?:^|\/)session-start\.mjs(?:\s+.*)?$/.test(s)) return true;
-  // hook-relay exe 补册(20261126):relay 已退役,历史 relay 形条目(command=bin/hook-relay.exe,
-  // 脚本进 args)在 rewrite 清理时须整体识别——exe 不带 .mjs 后缀,此前名单全漏。
-  // 收窄:必须处于 code-index/tokensaver 目录链下(与下方 names.mjs 同一目录约束),防误伤他人同名 exe。
+  // hook-relay exe 补册(20261126):relay 已退役,只认 code-index/tokensaver 目录链(防误伤他人同名 exe)。
   if (/(?:^|\/)(?:code-index|tokensaver)\/bin\/hook-relay(?:-\w+)?\.exe(?:\s+\S+)?$/.test(s)) return true;
-  // 路A(2026-11-25):Memorix 记忆钩子。ZCode 直挂 memorix-hook.mjs;Qoder 每事件 memorix-hook-<event>.mjs;Cursor 单文件 memorix-hook-cursor.mjs(可带 --event=)
-  if (/(?:^|\/)memorix-hook(?:-[A-Za-z]+)?\.mjs(?:\s+.*)?$/.test(s)) return true;
-  // settings.json 里存的是整条命令(`node .qoder/hooks/...`),.qoder 前是空格而非 /,故前缀要含空白和引号
-  if (/(?:^|[\s/"'])\.qoder(?:-cn)?\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard|read-nudge|turn-close)\.mjs(?:\s+\S+)?$/.test(s)) return true;
-  if (/(?:^|[\s/"'])\.zcode\/hooks\/(?:session-start|prompt-guard|commit-refresh|read-guard)\.mjs$/.test(s)) return true;
+  // 名单:当前脚本 + 已下线脚本(output-savings/probe-compact/warm-code-index 等仍认,便于摘旧部署)。
+  const NAME = 'warm-code-index|output-savings|prompt-guard|read-guard|read-nudge|commit-refresh|snapshot-refresh|agent-usage-scan|agent-usage|turn-close|cursor-turn-close|cursor-compact|probe-compact|session-start|memorix-hook(?:-[A-Za-z]+)?|auto|warm';
+  const bare = new RegExp(`^(?:${NAME})\\.mjs(?:\\s+.*)?$`);
+  // ③ 已登记安装根/钩子目录
   const dir = path.basename(here).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const names = 'session-start|agent-usage|agent-usage-scan|auto|commit-refresh|prompt-guard|read-guard|read-nudge|snapshot-refresh|warm|output-savings|turn-close|memorix-hook';
-  if (new RegExp(`(?:^|/)(?:code-index|tokensaver|${dir})/(?:${names})\\.mjs$`).test(s)) return true;
+  const underInstallRoot = new RegExp(`(?:^|/)(?:code-index|tokensaver|${dir})/(?:${NAME})\\.mjs(?:\\s+.*)?$`);
+  if (underInstallRoot.test(s)) return true;
+  const cursorHooks = new RegExp(`(?:^|[\\s/"'])\\.cursor/hooks/(?:${NAME})\\.mjs(?:\\s+.*)?$`);
+  if (cursorHooks.test(s)) return true;
+  const qoderHooks = new RegExp(`(?:^|[\\s/"'])\\.qoder(?:-cn)?/hooks/(?:${NAME})\\.mjs(?:\\s+.*)?$`);
+  if (qoderHooks.test(s)) return true;
+  const zcodeHooks = new RegExp(`(?:^|[\\s/"'])\\.zcode/hooks/(?:${NAME})\\.mjs(?:\\s+.*)?$`);
+  if (zcodeHooks.test(s)) return true;
+  // ② --host <已注册宿主> 标记(我方安装器写入;整串命令形态)
+  if (/(?:^|\s)--host\s+(?:zcode|qoder|cursor|trae|claude-code|codex|pi|opencode)(?:\s|$)/.test(s) && new RegExp(`(?:^|/)${NAME}\\.mjs(?:\\s|$)`).test(s)) return true;
+  // ① 裸名(无目录,历史口径)
+  if (bare.test(s)) return true;
   const herePosix = here.replace(/\\/g, '/');
   return s.includes(herePosix + '/') || s.endsWith(herePosix);
 }
@@ -2156,7 +2172,9 @@ export function cleanCursorWorkspaceHooks(root) {
       }
     } catch { /* JSON 坏了不动,只删转发器 */ }
   }
-  for (const f of ['warm-code-index.mjs', 'prompt-guard.mjs', 'read-guard.mjs', 'read-nudge.mjs', 'commit-refresh.mjs', 'output-savings.mjs']) {
+  // 20261220(E5,20261126-S3-N2):工作区清理清单从 USER_FORWARDER_FILES 单源派生(current∪legacy),
+  // 禁止硬编码子集——旧清单缺 agent-usage/memorix-hook-cursor,卸载后工作区残留 5 个转发器。
+  for (const f of new Set([...(USER_FORWARDER_FILES.cursor?.current || []), ...(USER_FORWARDER_FILES.cursor?.legacy || [])])) {
     try { fs.rmSync(path.join(hooksDir, f), { force: true }); } catch { /* 无该文件 */ }
   }
   try { fs.rmdirSync(hooksDir); } catch { /* 非空(如用户的 skills)或不存在 */ }
@@ -2287,7 +2305,8 @@ export function cleanQoderWorkspaceHooks(root) {
       }
     } catch { /* JSON 坏了不动,只删转发器 */ }
   }
-  for (const f of ['session-start.mjs', 'prompt-guard.mjs', 'commit-refresh.mjs', 'read-guard.mjs', 'read-nudge.mjs', 'output-savings.mjs']) {
+  // 20261220(E5,20261126-S3-N2):同 Cursor——工作区清理清单从 USER_FORWARDER_FILES 单源派生,不手抄子集。
+  for (const f of new Set([...(USER_FORWARDER_FILES.qoder?.current || []), ...(USER_FORWARDER_FILES.qoder?.legacy || [])])) {
     try { fs.rmSync(path.join(hooksDir, f), { force: true }); } catch { /* 无该文件 */ }
   }
   try { fs.rmdirSync(hooksDir); } catch { /* 非空或不存在 */ }
@@ -2606,7 +2625,7 @@ export function disciplineItems({ rel, dataRel, packed = false, toolDir = null }
     P(14, '**修复日志归档**:每次 bug 修复**轮次**收尾时,在本仓 `agent_reports/fix-logs/`(无则创建)落一份当轮修复日志,文件名 `fix-<YYYYMMDD>-<主题>.md`,内容至少五段:①输入文档与条目数 ②已修清单(file:行 + 验证方式) ③留待清单与理由 ④门禁/回归结果 ⑤关联指针(台账 id、缺陷文档回执位置、`bugfix-sop.md` 复盘条目)。复盘流水的当轮条目回链该日志;日志属本地资产(`agent_reports/` 已 ignore),不 commit。跨会话追溯路径:缺陷文档回执(第 12 条)→ 修复日志(本条)→ SOP 复盘(第 13 条)三层互链'),
     P(15, '**测试脚本组织**(按仓适用:按被测域分目录是 TokenSaver 路由栈的现状;测试平铺的仓(如 TSServer)按该仓现状落位,勿迁移目录):test/ 按被测域分目录——`routing/`(模型路由与成本)/`decision/`(判定与代签)/`hooks/`(钩子与端上守卫)/`tray/`(托盘客户端接入面);全局基建套件放 test/ 根,实弹评测工具进 `test/scripts/`,历史 work 档案进 `test/archive/`;新增测试脚本必须落在对应域目录,并同步 `test/readme.md` 登记与 code-index/package.json 门禁链——链外测试等于没有守卫'),
     P(16, '**删除文件必须经用户明确同意**(2026-11-26 用户立规,因误 `rm -rf tray/release3/` 整目录):删除、清空、覆盖任何非本轮自己新建的文件或目录,都要先征得同意——包括「看起来是可再生的构建产物/缓存/临时输出」。「可再生」是用户才能下的判断,不是 agent 的免责理由;构建产物里可能含历史 blockmap、未入库的验证证据等不可追回内容。清理前至少先 `ls -R` 列全并说明将删什么、为什么、影响面,等明确同意再动手。**安全例外(可不问,但仍须最小化)**:仅限本轮自己刚生成、且路径可精确断定的单个临时文件(如自己写的 `*.mjs` 探针、探针产出的 `*.log`);含用户资产、仓库文件、`agent_reports/`、`data/`、release/ 目录一律不适用例外。删除受保护资产另见第 11 条(实验数据禁止顺手清理)'),
-    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②各 agent 按**各自模型清单快照独立隔离**,互不混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按 auto 档初次调用时的入站协议锁定**,该激活段内不进行跨协议路由(跨协议桥接仅显式模型保留)。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Pi、OpenCode;Cursor、TRAE、Claude Code、Codex 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。'),
+    P(17, '**动态模型路由(auto 档)的基本要求**(2026-11-28 用户定档;②④ 按 2026-12-16 共享清单重构更新,20261218-S14-N4):①auto 档虚拟模型配置须能**写入工具内的自定义模型清单**,再由本地代理透传实现「难度定档 → 换模型」的路由;②**共享模型清单**(2026-12-16 裁定):各 auto 宿主共用一份统一清单(proxy-upstreams.json,快照 v7 带宿主前缀),按协议筛池,不按宿主混池;③**内置模型不支持路由**(只有自定义模型清单里的条目可路由);④**协议按参数配置选中的协议(config.autoProtocol)锁定**,入站端点与池协议不符时按信封桥转发(只换信封、内容逐字搬运;有损内容 fail-closed 409 拒桥),选型绝不跨出池协议;auto 段锁记池协议,同池协议下换入站端点不 409。**准入判据**:工具的模型清单本地可读可写、且能经本地代理透传 ⇒ 做 auto 档虚拟模型的自动配置导入;取不到模型清单或无法透传 ⇒ **不做导入**,其 auto 档状态灯恒灰(不支持)。当前支持方为 ZCode、Qoder、Pi、OpenCode;Cursor、TRAE、Claude Code、Codex 不支持,只保留输入端节约/记账与 memorix 跨会话记忆。'),
   ];
   return items;
 }

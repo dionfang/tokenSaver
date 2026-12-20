@@ -208,8 +208,7 @@ export function classifyDifficulty(text, { calibration = null } = {}) {
   const hasVerify = VERIFY_WORDS.some((w) => low.includes(w));
   // 档案存在时疑问拦截改按加权分触发:低纯度疑问词(样本内常伴重活)单独不足以拦停靠
   const verifyHit = calibration ? collect(low, VERIFY_WORDS, weightFn('VERIFY_WORDS', calibration)) : null;
-  // 倍率被降到 1 以下时,单个疑问词的加权分会低于 verifyMin,单句从 R1 升到 R2。
-  // 降权词仍按至少 1 分参加拦截;没有档案时保持原来的 some() 口径。
+  // 降权词(倍率<1)的加权分被兜底到至少 1 分(20261214-S2-N1:verifyMin=1 下 Math.max(score,1) 使降权词仍按 1 分参加拦截,verifyMin=1 时与原 some() 口径等价,降权倍率在 verifyMin=1 下不产生额外拦截差异);没有档案时保持原来的 some() 口径。
   const verifyWeight = weightFn('VERIFY_WORDS', calibration);
   const verifyDownweighted = !!(verifyHit && verifyHit.words.some((w) => verifyWeight(w) < 1));
   const verifyScore = verifyHit ? (verifyDownweighted ? Math.max(verifyHit.score, 1) : verifyHit.score) : null;

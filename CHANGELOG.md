@@ -3,6 +3,51 @@
 > 本文件是发布变更日志(面向使用者的摘要;逐文件技术细节见 `agent_reports/fix-logs/` 与夜审台账)。
 > 版本号遵循 semver;发布时把对应版本段落贴进 GitCode Release 说明。
 
+## v1.2.7(2026-12-20)
+
+### 修复
+
+**动态路由/代理核心**
+- 决策模型判据按后端独立:Ollama tev1 使用专用四档判据 `TIER_CRITERIA_TEV1`(strands 保持 `TIER_CRITERIA`);默认档案 arm1.minConf 按新真值重标(tev1 0.55 / strands 0.5),tev1 补 `maxLatencyMs: 3000`(对齐 strands 预算);R3→R4 升梯放行(此前封顶 R3)。
+- 并发 phase 守卫(同轮并发请求不互相覆盖阶段状态);粘住分支检查阶段模型已冷却时同档重选;`/shutdown` 授权分支补 return(修 200 后继续写响应头);`clearHealth` 带 started 只清早于本请求发出的冷却;`pickUpstream` 拒绝指向本地代理端口自身的回环上游。
+- 代理方法门:非 POST 请求返回 405(`Allow: POST`);本地 502(桥拒/构造失败)不记健康冷却;跨协议桥 usage 的 input_tokens 减去 cached;协议锁放行走 finally,异常不再悬挂段锁;embed 短路先过向量完整性门。
+- 健康表锁:外部存活 PID 持锁时不再阻塞代理主线程 ~3s(租期 10s、等待 800ms+抖动退避 + 无锁回退不盖计数);`clearHealth` 无键热路径零锁零写;健康/影子账写入失败打限频告警(此前静默吞掉),健康表写失败时内存冷却兜底。
+- 跨协议桥:OpenAI 契约 tool 消息排序修正(混合 tool_result+text 块);流式合成补 `tool_calls` 增量(此前 openai 分支丢弃);无会话 id 的护栏不再 fail-open(node 不可用 fail-closed 拒绝)。
+
+**安全护栏(read-guard)**
+- 防误删护栏族:引号含空格路径正确分词、单 `&` 串联符分段、`cd` 切换目录后相对路径跟踪、变量承载 `-C`/目标逃检、`--git-dir` 形态、跨 cwd 中间层(agent_reports/data 保护)、`bash -c`/`cmd /c`/`powershell -Command` 解包后重走守卫;`find -delete`/`rd /s`/`ri` 等删除形态一并覆盖。
+- 二进制嗅探改头 64KB+尾 8KB 扫 NUL + 魔数(PDF/PNG/ZIP/GZIP/JPEG/ELF/OLE/7z/MP4),unknown 不计入节约账。
+
+**卸载/接入**
+- 钩子所有权三通道(`isCodeIndexHookRef`):不再按 basename 误认领/误删第三方同名脚本;工作区卸载清单跟随用户级转发器单源;退役脚本(output-savings)与旧安装目录条目可被计划制 rewrite 摘除;OpenCode JSONC 播种/摘除保留注释与排版(往返逐字节复原)。
+- Qoder/TRAE 卸载后不留空骨架/空目录(连带清 `.bak-tokensaver`);ZCode MCP 配置写前备份 + 原子写;`memorixCursorPatch`/`memorix-import-docs` 落盘改原子写。
+- 上传 KNN:uploadId 所有权 capability token(防匿名撞 ID 覆盖分片回执/池行);网关超限请求排空并回契约 code=5,不断连;服务端 404 响应 Cache-Control: no-store(不再一年 immutable)。
+
+**黄金集数据/评测**
+- 黄金集多标签过判收口:新增 multi 语义侧强证据门(`MULTI_SIGN_DECISION_MIN_CONF=0.7`——multi 须 l1/l2 投 multi,或决策票 multi 且 conf≥0.7);`semanticType` 与 `ensembleType` 分离(语义轴纯净化,存量迁移 prod 642 / dev 568 行,humanLabel 零改动);复核周期自动摘标。
+- 决策档案代际守卫(`criteriaGeneration` 判据指纹 + eval `gen` 列,旧代际拒出);决策台账复用按后端代际过滤;D4 影子咨询失败 60s 负缓存;l1Optimize 落盘权重改逐折均值(与门控同一);tierOptimize 未来 promote 时钟回拨(晋升负龄豁免 / 回滚标 clock-skew 拒绝)、R1 召回/硬下界门与 live 腿同口径;maybeGrowPool 早退看 raw-labels 计数。
+- 评测/标定脚本:decision-model-report/decision4b-col/kev4b-full/strands-onnx-eval/ollama-model-eval 数据目录走沙盒双键;写盘 tmp+rename 原子替换;非空率 50% 拒写门;decision-model-report 写 `gen` 列。
+
+**其它**
+- `takeJsonLock` 半写窗口竞态:锁文件刚建未写内容时对手读到空文件会误判陈旧删锁导致双持有(修:空锁按 mtime<1s 视为新鲜不删);memorix 捕获串行/embed 锁等不再偶发区间重叠。
+- 托盘:自定义模型页新增「启用该供应商」开关(停用条目可恢复,停用后不进 auto 路由候选池);auto 模型清单「已停用」副标签;cancelAutoWeights 等待超时如实返回未让位并写日志;推送更新启动时对账 FEED 常量;installer 的 onnx 权重/exportCov 白名单等守卫。
+- 更新/S8:splitRun arm-meta 跨重复轮累积、常驻探活重试 3 轮、split 聚合 timings/teardown 字段、夜审 start 物化 hash-before 679 项(受保护数据基线)。
+- 小修:ensureOllamaMaxLoaded 已配 ≥5 不覆写(15/50 保留);gitDirtyOf 失败按脏保守;rerank 失败回退整权一阶段分(混合后真中性);gateTomb 认 r1Streak 宽限墓碑;tryEscalate 疲劳放行 gateRelease 留痕;loadShadowEvidence 事件化防跨事件伪造 R3;short-turn-replay 补 r4StepDown;modelStatus ps 加载窗 10min 上限;memorixStatus 探活晚于 CLI 判定 + 采集预算钳 15s。
+
+### 变更
+
+- `init.mjs` P17 纪律段与 AGENTS.md 同步为共享模型清单+协议锁定+有损拒桥口径。
+- 排期文档:cron 口径统一为实注册 `5 22 1 * *`(每月 1 日 22:05);playbook S0 --out 路径口径修正(`data/nightly/<RUN_DIR>/…`);段数口径改实测双射(136 段)。
+- 新增 `test/routing/wasmEmbed.test.mjs` 专项守卫;门禁链 136 段(原 135);`gateMap` 1:1 对齐。
+- 导出覆盖门禁改带 `.mjs` 边界锚定正则 + 白名单收敛断言(wasmEmbed 移出白名单);scriptsSyntax 增 ESM 命名导入链接门;gate-enclosure 补 assert。
+
+### 安装包
+
+- 文件:`TokenSaver-Setup-1.2.7.exe`
+- 大小:269466208 字节
+- SHA-256:`2cd0b8a6e4faaf5dc572af525d7e23478e7f00e0b9d52f60e1b0fea983103c22`
+- SHA-512(base64,与 latest.yml 一致):`yFkonGXzBAQzJf+ri/iClERJC4lfvg+ArkTFeyma3XTpEPFt6ojsVECSS1nDcfM/6BP0fFIbe/H++L3Tu3mpJw==`
+
 ## v1.2.6(2026-12-19)
 
 ### 修复
@@ -531,7 +576,7 @@
 - 嵌入配置跟随运行模式切换:预热收尾自动把 Memorix 嵌入端点同步到当前模式(此前切 GPU 档后配置仍指已停的 CPU 端点,语义检索全降级词法);仅重写工具生成的受管配置段,用户自定义不覆盖,记忆数据不受影响
 - 切档后记忆 MCP 自动重载:同步真改写时结束「持有旧配置」的常驻 memorix serve 进程(上游无配置热重载,provider 缓存无失效入口),宿主按注册条目重拉,无需手动重开会话;只动指向旧安装路径/旧配置的进程,用户自装实例不碰
 - 三端 MCP 接入(ZCode/Qoder/Cursor):编辑器内即用 memorix 记忆工具;init 注册/uninit 摘除对称
-- 托盘面板新增「跨会话记忆状态」模块(嵌入/数据后端/图谱新鲜/维护/冲突五状态灯 + 记忆量数字);「三端钩子配置」升级为「工具接入状态」(每工具一行:工具名 + 钩子/记忆MCP/动态路由auto 三灯 + 独立修复按钮,灯文案悬停可见);新增「计划接入工具(开发中)」区,列出 Memorix 支持的其余 12 个 agent(Windsurf/Claude Code/Codex/Copilot/Antigravity/Gemini CLI/OpenClaw/Hermes/OMP/Kiro/OpenCode/Trae,灰灯+修复禁用);修复记忆五子灯与记忆MCP/动态路由auto 灯不显示(灯 id 前缀不一致致渲染中断+记忆灯误读原始对象);面板窗高 640→960 容纳全部控件(不滚动裁定不变)
+- 托盘面板新增「跨会话记忆状态」模块(嵌入/数据后端/维护/冲突/MCP 五状态灯 + 记忆量数字;图谱 freshness 仅文字显示,parserErrors>0 仍拉红总灯);「三端钩子配置」升级为「工具接入状态」(每工具一行:工具名 + 钩子/记忆MCP/动态路由auto 三灯 + 独立修复按钮,灯文案悬停可见);新增「计划接入工具(开发中)」区,列出 Memorix 支持的其余 12 个 agent(Windsurf/Claude Code/Codex/Copilot/Antigravity/Gemini CLI/OpenClaw/Hermes/OMP/Kiro/OpenCode/Trae,灰灯+修复禁用);修复记忆五子灯与记忆MCP/动态路由auto 灯不显示(灯 id 前缀不一致致渲染中断+记忆灯误读原始对象);面板窗高 640→960 容纳全部控件(不滚动裁定不变)
 - OpenViking 退役:跨会话记忆由 Memorix 接管,历史数据归档保留可恢复
 - 审查修复四项:①记忆嵌入灯加端点真探活(维度缓存可让 doctor 假报 ready,端点连不上强制红,不再假绿);②记忆钩子按宿主分形状输出(Cursor 原生只认顶层 additionalContext,此前统一 hookSpecificOutput 包会被 Cursor 丢弃);③历史导入脚本改直 spawn CLI JS 入口(原 shell:true 会把正文里的引号/换行/& 交 cmd 拆参);④裁剪打包删权重后再 stat 同路径的崩溃点修复
 

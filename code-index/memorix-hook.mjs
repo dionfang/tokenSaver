@@ -40,6 +40,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const MEMORIX_SESSION_START_TIMEOUT_MS = 15_000;
 export const MEMORIX_DEFAULT_TIMEOUT_MS = 8_000;
 export const memorixHookTimeoutMs = (event) => (['sessionstart', 'userpromptsubmit', 'beforesubmitprompt'].includes(String(event).toLowerCase()) ? MEMORIX_SESSION_START_TIMEOUT_MS : MEMORIX_DEFAULT_TIMEOUT_MS);
+/** 宿主强杀前的内部收尾余量(20261220,E7 20261130-S3-N1):旧实现内部 spawnSync 超时与宿主挂载预算同值
+ *  (15s/8s)——CLI 一旦慢到顶线,宿主先把钩子整进程杀掉(日志记 timed_out,连 fail-open 的 {} 都写不出;
+ *  2026-12-14~12-20 实测 30 次 SessionStart timed_out 全是 15007~15051ms,另有 PostToolUse 8101ms)。
+ *  内部预算 = 宿主预算 − 余量,并让召回/语义兜底/上游 spawn 共用同一截止钟:到点自己超时返回 {}。 */
+export const MEMORIX_HOST_KILL_MARGIN_MS = 1_200;
+export const memorixSpawnTimeoutMs = (event) => Math.max(1_000, memorixHookTimeoutMs(event) - MEMORIX_HOST_KILL_MARGIN_MS);
 
 /** 解析 memorix CLI(与 memorixStatus 同口径:packed→staged→本地 vendor→PATH 兜底)。
  *  packed 自推(2026-11-25 审查修复):装机态本文件恒在 resources/node_modules/code-index/,
@@ -211,7 +217,8 @@ function spawnCaptureDetached(resolved, hookArgs, stdinJson) {
  *  每轮召回(2026-12-13,memorixRecall.mjs):提示类事件按用户真实提问只读召回相关记忆并与上游注入合并——上游只在
  *  续接/压缩后/onboarding 才注入,普通提问原本拿不到任何记忆。召回不依赖上游结果(CLI 未装/超时/无注入都照常),
  *  召回自身出错或取不到即不注入;测试用 turnRecall / resolveCli 注入替身。 */
-export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', stdinJson = '', cli = null, timeoutMs = memorixHookTimeoutMs(event), asyncCapture = true, turnRecall = memorixTurnRecall, resolveCli = resolveMemorixHookCli, semanticFallback = semanticFallbackText } = {}) {
+export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', stdinJson = '', cli = null, timeoutMs = memorixSpawnTimeoutMs(event), asyncCapture = true, turnRecall = memorixTurnRecall, resolveCli = resolveMemorixHookCli, semanticFallback = semanticFallbackText } = {}) {
+  const startedAt = Date.now();
   let payload = null;
   try { payload = JSON.parse(stdinJson); } catch { /* 非法 JSON → 放行,交上游处理 */ }
   let recallText = safeTurnRecall(turnRecall, event, payload);
@@ -234,8 +241,10 @@ export function runMemorixHook({ agent = 'claude', event = '', host = 'zcode', s
   if (detached) return {};
   let out;
   try {
+    // E7 20261130-S3-N1:召回/语义兜底已花的墙钟从同一预算里扣——spawn 只拿剩余时间,到点自己返回 {} 让宿主记成功
+    const remainMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt));
     const r = spawnSync(resolved.command, [...resolved.args, ...hookArgs], {
-      input: stdinJson, encoding: 'utf8', windowsHide: true, timeout: timeoutMs,
+      input: stdinJson, encoding: 'utf8', windowsHide: true, timeout: remainMs,
       // 2026-11-26:跳过 memorix CLI 开头的自重启 wrapper。dist/cli/index.js 首 16 行检测
       // __MEMORIX_HEAP 未设就 spawnSync 起第二个自己(为 hook 设 512MB heap),每次钩子双进程
       // 启动 4.0s(实测 --version 3.8s、wrapper 全链路 3.97s)。预设该变量后单进程 2.0s,砍半,
@@ -262,7 +271,7 @@ if (directRun) {
   let stdinJson = '';
   try { stdinJson = fs.readFileSync(0, 'utf8'); } catch { /* 无 stdin */ }
   const ev = opt('--event', '');
-  const result = runMemorixHook({ agent: opt('--agent', 'claude'), event: ev, host: opt('--host', 'zcode'), stdinJson, timeoutMs: memorixHookTimeoutMs(ev) });
+  const result = runMemorixHook({ agent: opt('--agent', 'claude'), event: ev, host: opt('--host', 'zcode'), stdinJson, timeoutMs: memorixSpawnTimeoutMs(ev) });
   process.stdout.write(JSON.stringify(result));
   process.exit(0); // 恒 0(fail-open,不阻断宿主)
 }

@@ -650,6 +650,9 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   // project 解析单源(20261127):显式参数 > env > 配置 roots 首个 git 目录 > cwd。
   const proj = resolveMemorixProject({ project, home });
   const cli = resolveMemorixCli({ resourcesPath, home });
+  // 20261126-S14-R2-N9(2026-12-20 T4):采集总预算单源 ≤ poller 45s 超时(旧最坏 ~72s=status/doctor 各 30s+探活 12s;
+  // 内部预算钳到 15s/次,双 CLI 并行 ≈15s + 探活 12s ≈ 27s < 40s 预算线,留余量给探活与遍历)。
+  const budgetedTimeoutMs = Math.max(1000, Math.min(Number(timeoutMs) || 30_000, 15_000));
   // 阶段C:per-host 子项灯数据(面板「工具接入状态」用),与 memorix 安装与否无关,恒采集
   const entries = readHostMcpEntries({ home });
   const mcpPerHost = memorixMcpPerHost({ entries });
@@ -669,8 +672,10 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   // 每项目记忆统计(2026-12-05 用户需求:记忆卡右侧滚动区);roots 取配置表,读库失败 null
   let perProject = null;
   try { perProject = await memorixPerProjectStats({ home, roots: memorixConfigRoots(here) }); } catch { perProject = null; }
-  // 端点真探活(维度缓存假绿防线):仅在 doctor 报 ready 时探(off/未装不浪费请求)
-  const endpointUp = await probeMemorixEndpoint({ home });
+  // 端点真探活(维度缓存假绿防线):仅在 CLI 在位且 doctor 报 ready 时探(off/未装不浪费请求)。
+  // 20261126-S14-N6(2026-12-20 T4):旧实现探活早于 CLI 解析结果判定——未装 CLI 仍向配置里的 embedding 端点发请求;
+  // 移入 cli 判空之后(下方 Promise.all 前,仅在已解析出 CLI 时探)。
+  const endpointUp = cli ? await probeMemorixEndpoint({ home }) : null;
   const storeReady = probeMemorixStore({ home });
   // 维护 worker 存活(2026-12-06):心跳文件直读,零 spawn;维护灯判据单源
   const worker = probeMemorixWorker({ home });
@@ -694,8 +699,8 @@ export async function collectMemorixStatus({ home = os.homedir(), resourcesPath 
   };
   const cachedDoctor = readDoctorCache();
   const [status, doctor] = await Promise.all([
-    runAsync(cli, 'status', proj, timeoutMs),
-    cachedDoctor ? Promise.resolve(cachedDoctor) : runAsync(cli, 'doctor', proj, timeoutMs).then((d) => { if (d) writeDoctorCache(d); return d; }),
+    runAsync(cli, 'status', proj, budgetedTimeoutMs),
+    cachedDoctor ? Promise.resolve(cachedDoctor) : runAsync(cli, 'doctor', proj, budgetedTimeoutMs).then((d) => { if (d) writeDoctorCache(d); return d; }),
   ]);
   return { ...normalizeMemorixStatus({ status, doctor, cli, mcpRegistered, endpointUp, storeReady, workerAlive: worker.alive, workerHeartbeatAgeMs: worker.ageMs }), ...extra };
 }

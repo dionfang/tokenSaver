@@ -193,11 +193,13 @@ export function crossValidate(rows, opts = {}) {
   const k = opts.folds || DEFAULTS.folds;
   const cand = [];
   const base = [];
+  const foldWeights = [];
   for (let fold = 0; fold < k; fold++) {
     const train = rows.filter((r) => foldOf(r.pkey, k) !== fold);
     const test = rows.filter((r) => foldOf(r.pkey, k) === fold);
     if (!test.length) continue;
     const { weights } = fitWeights(train, opts);
+    foldWeights.push(weights);
     cand.push(metrics(test, weights));
     base.push(metrics(test, null));
   }
@@ -209,16 +211,40 @@ export function crossValidate(rows, opts = {}) {
       return [t, { recall: vals.length ? r2(vals.reduce((s, v) => s + v, 0) / vals.length) : null }];
     })),
   });
-  return { base: agg(base), cand: agg(cand), folds: k };
+  return { base: agg(base), cand: agg(cand), folds: k, foldWeights };
+}
+
+/** 折均值权重(20261210-S5-N1,2026-12-20 T4):落盘档案用门控实际评估过的逐折拟合权重求均值,
+ *  不再用全量重拟合(full-fit 见过全部行,门控与交付物不同一)。只平均各折实际出现过的词,clamp 回 [wMin,wMax]。 */
+export function averageFoldWeights(foldWeights, { wMin = DEFAULTS.wMin, wMax = DEFAULTS.wMax } = {}) {
+  const acc = {};
+  for (const fw of foldWeights || []) {
+    for (const [arr, m] of Object.entries(fw || {})) {
+      for (const [w, v] of Object.entries(m || {})) {
+        const key = `${arr}\u0000${w}`;
+        if (!acc[key]) acc[key] = { arr, w, sum: 0, n: 0 };
+        acc[key].sum += Number(v); acc[key].n += 1;
+      }
+    }
+  }
+  const out = {};
+  for (const { arr, w, sum, n } of Object.values(acc)) {
+    if (!out[arr]) out[arr] = {};
+    out[arr][w] = r2(clamp(sum / n, wMin, wMax));
+  }
+  return out;
 }
 
 // ---------- 候选新词挖掘(--mine):uncertain 日志里的高频词,只进报告不进词表 ----------
 
 const MINE_STOP = new Set(['这个', '那个', '一下', '我们', '可以', '帮我', '为什么', '怎么', '什么', '现在', '还是', '就是', '然后', '已经', '没有', '一个', '你好', '继续', '执行', '场景', '内容', '上下文', '文件', '问题', '功能', '代码', '模型', '配置', '路由', '代理', '钩子', '词表', '分类', '信号', '档位', '拦截', '记账', '向量', '索引', '路由log', 'hbuilderx', 'project', 'tokensaver', 'token', 'zcode', 'qoder', 'cursor', 'mjs', 'json', 'node', 'data', 'config', 'baseurl', 'openai', 'key', 'model', 'auto', 'init', 'hooks', 'read', 'session', 'flash', 'glm', 'max']);
 
-export function mineCandidates({ logFile = f(DATA_DIR, 'log'), lexicon = L1_LEXICON, minFreq = 5, top = 40 } = {}) {
+export function mineCandidates({ dataDir = DATA_DIR, logFile = null, lexicon = L1_LEXICON, minFreq = 5, top = 40 } = {}) {
+  // 20261126-S5-F3(2026-12-20 T2):尊重 dataDir——旧默认 logFile 绑全局 DATA_DIR,隔离/沙盒调用仍读生产日志。
+  // 显式 logFile 优先;否则按 dataDir 解析日志路径(与其它入口同一 f() 布局)。
+  const resolvedLog = logFile || f(dataDir, 'log');
   const meta = (META_MARKERS || []).map((x) => String(x).toLowerCase());
-  const rows = readJsonl(logFile).filter((r) => {
+  const rows = readJsonl(resolvedLog).filter((r) => {
     if (r.type) return false;
     const head = String(r.promptHead || '').toLowerCase();
     return !meta.some((m) => m && head.includes(m)); // 讨论路由本身的行不产生候选词
@@ -310,12 +336,14 @@ function runIterate({ dataDir, opts }) {
   const verdict = acceptProfile(cv.cand, cv.base, opts);
   let profile = null;
   if (verdict.ok) {
-    const fit = fitWeights(rows, opts); // 全量重拟合(折外只用于门控,档案用全量,与 tierOptimize 同策略)
+    // 20261210-S5-N1(2026-12-20 T4):门控与交付物同一——落盘权重=逐折拟合权重的折均值(门控评估的就是这些折),
+    // 不再另做全量重拟合(旧 fitWeights(rows) 见过全部行)。meta 记录 weightAggregation=fold-average。
+    const weights = averageFoldWeights(cv.foldWeights, opts);
     profile = {
       enabled: false,
       threshold: 1,
-      weights: fit.weights,
-      meta: { ts: Date.now(), n: rows.length, folds: cv.folds, truth: opts.truth, trainAcc: fit.trainAcc, heldOutAcc: cv.cand.accuracy, heldOutAccBase: cv.base.accuracy, heldOutF1: cv.cand.macroF1, source: 'l1Optimize' },
+      weights,
+      meta: { ts: Date.now(), n: rows.length, folds: cv.folds, truth: opts.truth, trainAcc: null, heldOutAcc: cv.cand.accuracy, heldOutAccBase: cv.base.accuracy, heldOutF1: cv.cand.macroF1, weightAggregation: 'fold-average', source: 'l1Optimize' },
     };
     if (!opts.dry) {
       writeJson(f(dataDir, 'weights'), profile);

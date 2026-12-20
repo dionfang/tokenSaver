@@ -705,11 +705,10 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
       }
       tiers[t.toLowerCase()] = { models: def[t.toLowerCase()], brands };
     }
-    const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
     const providerNameOf = (pid) => String(shared?.providers?.[pid]?.providerName || ''); // 客户端显示名(2026-12-12 用户令;Qoder 空串)
     const domainOf = (pid) => domainOfBaseUrl(shared?.providers?.[pid]?.baseUrl); // 2026-12-18:下拉宿主名=去重域名(baseUrl host)
     const models = pool
-      .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
+      .sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
       // host=模型宿主显示名(2026-12-18 用户令:三协议主力下拉改显「去重域名/模型名称」;无 baseUrl 回落 providerId 前缀)
       .map((x) => ({
         model: x.modelId, provider: x.providerId,
@@ -732,9 +731,8 @@ export function primaryOptions({ cfg = null, dataDir = DATA_DIR, protocol = 'ant
   if (protocol === 'all') {
     // 共享模型池全量可用清单(2026-12-18 auto模型配置页):routablePool 单源(同厂商同模型去重同口径),
     // 不按协议筛;hostId/hostLabel 供「宿主名称/模型名称」显示,source=tokensaver 的条目属左侧自维护清单。
-    const RANK = { R1: 1, R2: 2, R3: 3, R4: 4 };
     const sharedModels = routablePool(shared, null, tierOptsOf(tco.modelTiers, tco.lightSuffixes))
-      .sort((a, b) => RANK[a.tier] - RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
+      .sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || a.modelId.localeCompare(b.modelId) || a.providerId.localeCompare(b.providerId))
       .map((x) => {
         const p = shared?.providers?.[x.providerId] || {};
         const hostId = hostOfProviderId(x.providerId);
@@ -876,10 +874,10 @@ function reportRouteWriteFail(what, err) {
  *   escalated=true + escalationFrom/To),tierReason 前缀 'p2-escalation:' 可与人类轮定档行区分——
  *   修"影子 escalated 通道事实性失效"(此前全史仅 1 行)。
  */
-export function logTierShadow({ dataDir = DATA_DIR, prompt = '', tier = null, tierConfidence = 0, tierReason = '', wouldTier = null, wouldModel = null, wouldProvider = null, downgraded = false, servedModel = null, decisionTier = null, escalated = false, switched = null, servedTier = null, ambWouldTier = null, ambWouldModel = null, escalationFrom = null, escalationTo = null, host = null, shortTurn = null, inheritWouldTier = null, inheritWouldModel = null, l2DownWouldTier = null, l2DownWouldModel = null, flagship = false } = {}) {
+export function logTierShadow({ dataDir = DATA_DIR, prompt = '', tier = null, tierConfidence = 0, tierReason = '', wouldTier = null, wouldModel = null, wouldProvider = null, downgraded = false, servedModel = null, decisionTier = null, escalated = false, switched = null, servedTier = null, ambWouldTier = null, ambWouldModel = null, escalationFrom = null, escalationTo = null, host = null, shortTurn = null, inheritWouldTier = null, inheritWouldModel = null, l2DownWouldTier = null, l2DownWouldModel = null, flagship = false, phaseEscalated = false } = {}) {
   try {
     const head = String(prompt || '').slice(0, 200);
-    const rec = { ts: Date.now(), pkey: promptKey(head), promptHead: head, source: 'tier', tier, confidence: tierConfidence, tierReason, wouldTier, wouldModel, wouldProvider, downgraded, servedModel, decisionTier, escalated, switched, servedTier, ambWouldTier, ambWouldModel, escalationFrom, escalationTo, host, shortTurn, inheritWouldTier, inheritWouldModel, l2DownWouldTier, l2DownWouldModel, flagship: flagship === true };
+    const rec = { ts: Date.now(), pkey: promptKey(head), promptHead: head, source: 'tier', tier, confidence: tierConfidence, tierReason, wouldTier, wouldModel, wouldProvider, downgraded, servedModel, decisionTier, escalated, switched, servedTier, ambWouldTier, ambWouldModel, escalationFrom, escalationTo, host, shortTurn, inheritWouldTier, inheritWouldModel, l2DownWouldTier, l2DownWouldModel, flagship: flagship === true, phaseEscalated: phaseEscalated === true };
     const file = path.join(dataDir, 'usage', 'routing-shadow.jsonl');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify(rec) + '\n');
@@ -899,9 +897,11 @@ export function cooling(modelKey, health, now = Date.now()) {
 }
 
 /** 健康表锁的租期(20261214-S1-N1):毫秒级临界区不配 6h 的 LOCK_TTL_MS——外部存活 PID 持锁时
- *  最多 10s 即被接管;等待上限也降到 250ms(原 3000ms 会用 Atomics.wait 卡死代理主线程 ~3s/次)。 */
+ *  最多 10s 即被接管;等待上限有界(<1.5s,不卡死代理主线程)。
+ *  2026-12-20(E4 门禁复测,E1 回归):250ms 固定 15ms 轮询在双进程交替抢锁时偶发饿死(markHealth-merge
+ *  3/15 少 1 计数)——超时落入无锁写会盖掉对方最新写。放宽到 800ms + 3~18ms 抖动退避,让出抢锁窗口。 */
 const HEALTH_LOCK_TTL_MS = 10 * 1000;
-const HEALTH_LOCK_WAIT_MS = 250;
+const HEALTH_LOCK_WAIT_MS = 800;
 
 /** 健康表是跨进程共享文件。整文件读改写会把另一个进程刚写下的冷却键盖掉。
  *  先抢 model-health.json.lock；抢不到则在写前重读，只合并本键，保住对方的键。 */
@@ -911,7 +911,7 @@ function withHealthLock(dataDir, fn) {
   let held = false;
   while (Date.now() < deadline) {
     if (procTakeJsonLock(lockPath, { ttlMs: HEALTH_LOCK_TTL_MS })) { held = true; break; }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3 + Math.floor(Math.random() * 16));
   }
   try { return fn(held); }
   finally { if (held) procReleaseJsonLock(lockPath); }
@@ -935,7 +935,9 @@ export function markHealth({ dataDir = DATA_DIR, modelKey, reason = '', ttlMs = 
       }
       const base = until == null ? ttlMs : Math.max(0, until - now);
       const effTtl = until != null || capMs == null ? base : Math.min(base * 2 ** (failCount - 1), capMs);
-      h.models[modelKey] = { cooldownUntil: now + effTtl, reason, failCount };
+      // 20261214-S1-N4(2026-12-20 T1):记写入时刻 at——clearHealth 凭 started 判定"该冷却是否早于本请求发出",
+      // 早发请求的成功不再抹掉晚发请求刚写入的冷却(并发/长流场景)。
+      h.models[modelKey] = { cooldownUntil: now + effTtl, reason, failCount, at: now };
       return h;
       };
       let h = paint(readHealth(dataDir));
@@ -943,7 +945,10 @@ export function markHealth({ dataDir = DATA_DIR, modelKey, reason = '', ttlMs = 
         const latest = readHealth(dataDir);
         const mine = h.models[modelKey];
         h = paint(latest);
-        h.models[modelKey] = mine;
+        // 2026-12-20(E4 复测):paint(latest) 已含最新计数+1,不再用旧快照 mine 整段覆盖;
+        // 仅当旧快照计数更高(并发写曾把计数盖回退)时取较大值,无锁回退不丢累积。
+        const fresh = h.models[modelKey];
+        if (mine && fresh && mine.failCount > fresh.failCount) h.models[modelKey] = { ...fresh, failCount: mine.failCount };
       }
       atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
       return true;
@@ -951,15 +956,20 @@ export function markHealth({ dataDir = DATA_DIR, modelKey, reason = '', ttlMs = 
   } catch (e) { reportRouteWriteFail('markHealth', e); return false; }
 }
 
-export function clearHealth({ dataDir = DATA_DIR, modelKey } = {}) {
+export function clearHealth({ dataDir = DATA_DIR, modelKey, started = null } = {}) {
   try {
     // 20261214-S1-N1:热路径(每次干净成功都调)先读后判——该键不在表里就直接返回,
     // 不抢锁、不写盘、不 mkdir(旧实现无条件进 withHealthLock,注释「热路径零开销」失真)。
+    // 20261214-S1-N4(2026-12-20 T1):带 started(请求发出时刻)时只清"写入早于本请求发出"的冷却——
+    // 晚发请求在途期间刚写入的新冷却(at >= started)不得被早发请求的成功抹掉。
     const pre = readHealth(dataDir);
     if (!pre.models || !(modelKey in pre.models)) return true;
+    const stale = (rec) => !(rec && Number.isFinite(Number(rec.at)) && started != null && Number(rec.at) >= Number(started));
+    if (!stale(pre.models[modelKey])) return true;
     return withHealthLock(dataDir, (held) => {
       const drop = (h) => {
         if (!h.models || !(modelKey in h.models)) return null;
+        if (!stale(h.models[modelKey])) return null; // 晚发新冷却:不清(视为无事可做)
         delete h.models[modelKey];
         return h;
       };
@@ -1355,8 +1365,10 @@ export function scoreGoldenDual({ dataDir = DATA_DIR, goldenFile = null, classif
   const intensity = { perType: {}, hit: 0, n: 0 };
   const misses = [];
   for (const r of rows) {
-    // 语义轴:真值取 semanticType,缺则回落 humanLabel(旧行兼容);预测 = L1 词法
-    const semTruth = normalizeType(String(r.semanticType || r.humanLabel || ''));
+    // 语义轴:真值取 semanticType;2026-12-20 起 semanticType=null(语义轴未达 quorum)是合法值,不得回落 humanLabel
+    // (那会把行为票重混回语义轴)——只对旧行(无 semanticType 字段)按 humanLabel 兼容回落。
+    const semRaw = Object.prototype.hasOwnProperty.call(r, 'semanticType') ? r.semanticType : r.humanLabel;
+    const semTruth = normalizeType(String(semRaw ?? ''));
     if (SEMANTIC_AXIS.includes(semTruth)) {
       const pred = normalizeType(classifyFn(r.prompt)?.type ?? 'uncertain');
       const p = semantic.perType[semTruth] || (semantic.perType[semTruth] = { actual: 0, hit: 0 });

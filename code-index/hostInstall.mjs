@@ -34,6 +34,9 @@ function saveJson(file, cfg, raw) {
 }
 
 // basename 不足以认领用户脚本。旧版不带 --host 的刷新钩子只能与同目录的已知计划一起摘。
+// 20261220(E5 20261214-S3-N2):退役脚本(output-savings 等已下线、不在当前 hookPlan 的名单成员)
+// 旧实现只按「当前计划命令精确匹配」剥离 → 旧安装目录的 output-savings 条目永不摘。
+// 现:带 `--host <id>` 标记且 isOurs 认领即摘(名单族老宿主同口径);第三方同名无标记仍保留。
 function stripPlan(id, hooks, isOurs, moduleDir = path.dirname(fileURLToPath(import.meta.url))) {
   const commands = new Set();
   const dirs = new Set([moduleDir]);
@@ -50,12 +53,13 @@ function stripPlan(id, hooks, isOurs, moduleDir = path.dirname(fileURLToPath(imp
     for (const g of HOSTS[id].hookPlan({ moduleDir: dir })) commands.add(g.hooks[0].command);
     commands.add(`node "${dir}/snapshot-refresh.mjs"`);
   }
+  const oursHosted = (cmd) => typeof cmd === 'string' && cmd.endsWith(` --host ${id}`) && isOurs(cmd);
   let groups = 0;
   for (const [event, rows] of Object.entries(hooks)) {
     if (!Array.isArray(rows) || !rows.length) continue;
     hooks[event] = rows.filter(g => {
       if (!Array.isArray(g?.hooks)) return true;
-      const kept = g.hooks.filter(h => !commands.has(h?.command));
+      const kept = g.hooks.filter(h => !(commands.has(h?.command) || oursHosted(h?.command)));
       if (kept.length === g.hooks.length) return true;
       groups++;
       g.hooks = kept;

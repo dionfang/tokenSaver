@@ -83,6 +83,140 @@ export function parseOpenCodeConfig(raw) {
   try { return JSON.parse(cleaned); } catch { return null; }
 }
 
+// ---------- JSONC 注释保留编辑(20261220, E5 20261214-S3-N2) ----------
+// 旧实现 seedAuto/removeAuto 直接 JSON.stringify(cfg) 回写:纯 JSON 文件无碍,但 .jsonc 用户注释、
+// 尾逗号与排版会被洗掉(播种→摘除往返不等、注释丢失)。这里做定点文本编辑:只动 tokensaver 成员,
+// 其余字节(注释/空白/尾逗号/用户条目)原样保留。解析失败/结构异常时返回 null 由调用方回退旧行为。
+function jcSkipWs(text, i) {
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (text[i] === '/' && text[i + 1] === '/') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (text[i] === '/' && text[i + 1] === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i += 2; continue; }
+    return i;
+  }
+}
+function jcSkipString(text, i) {
+  i++;
+  while (i < text.length) {
+    if (text[i] === '\\') { i += 2; continue; }
+    if (text[i] === '"') return i + 1;
+    i++;
+  }
+  return i;
+}
+function jcSkipValue(text, i) {
+  i = jcSkipWs(text, i);
+  const c = text[i];
+  if (c === '"') return jcSkipString(text, i);
+  if (c === '{' || c === '[') {
+    const open = c; const close = c === '{' ? '}' : ']';
+    let depth = 0;
+    while (i < text.length) {
+      i = jcSkipWs(text, i);
+      if (text[i] === '"') { i = jcSkipString(text, i); continue; }
+      if (text[i] === open) depth++;
+      else if (text[i] === close) { depth--; if (depth === 0) return i + 1; }
+      i++;
+    }
+    return i;
+  }
+  let j = i;
+  while (j < text.length && !/[,\}\];\s\/]/.test(text[j])) j++;
+  return j;
+}
+/** 扫描 object(从 openIdx='{' 起)的顶层成员;返回 { openIdx, closeIdx, members:[{key,keyStart,valueStart,valueEnd,commaAfter,commaPos}] } 或 null。 */
+function jcMembers(text, openIdx) {
+  if (text[openIdx] !== '{') return null;
+  const members = [];
+  let i = openIdx + 1;
+  for (;;) {
+    i = jcSkipWs(text, i);
+    if (i >= text.length) return null;
+    if (text[i] === '}') return { openIdx, closeIdx: i, members };
+    if (text[i] !== '"') return null;
+    const keyStart = i;
+    const keyEnd = jcSkipString(text, i);
+    let key;
+    try { key = JSON.parse(text.slice(keyStart, keyEnd)); } catch { return null; }
+    i = jcSkipWs(text, keyEnd);
+    if (text[i] !== ':') return null;
+    i = jcSkipWs(text, i + 1);
+    const valueStart = i;
+    const valueEnd = jcSkipValue(text, valueStart);
+    i = jcSkipWs(text, valueEnd);
+    let commaAfter = false; let commaPos = -1;
+    if (text[i] === ',') { commaAfter = true; commaPos = i; i++; }
+    members.push({ key, keyStart, valueStart, valueEnd, commaAfter, commaPos });
+  }
+}
+/** 在 raw 文本顶层找 bag 对象的位置。返回 { text, bag } 或 null。 */
+function jcLocateBag(raw, bag) {
+  if (typeof raw !== 'string') return null;
+  const text = raw;
+  let i = jcSkipWs(text, 0);
+  if (text.charCodeAt(i) === 0xfeff) i = jcSkipWs(text, i + 1);
+  if (text[i] !== '{') return null;
+  const root = jcMembers(text, i);
+  if (!root) return null;
+  const m = root.members.find((x) => x.key === bag);
+  if (!m) return { text, bag: null };
+  if (text[m.valueStart] !== '{') return null;
+  return { text, bag: jcMembers(text, m.valueStart) };
+}
+/** 定点写入/替换 tokensaver 成员(保留注释/排版);返回新文本或 null(无法安全编辑)。 */
+export function jsoncUpsertMember(raw, bag, memberKey, valueObj) {
+  const loc = jcLocateBag(raw, bag);
+  if (!loc) return null;
+  const text = loc.text;
+  const val = JSON.stringify(valueObj);
+  const keyJson = JSON.stringify(memberKey);
+  if (!loc.bag) {
+    // 没有该 bag 键:回退(结构变化多,交给调用方按旧行为处理)
+    return null;
+  }
+  const b = loc.bag;
+  const existing = b.members.find((x) => x.key === memberKey);
+  if (existing) return text.slice(0, existing.valueStart) + val + text.slice(existing.valueEnd);
+  if (!b.members.length) {
+    // 空对象:直接塞在 } 前(原空白原样保留,摘除时删成员文本即复原)
+    return text.slice(0, b.closeIdx) + `${keyJson}: ${val}` + text.slice(b.closeIdx);
+  }
+  const first = b.members[0];
+  const nl = text.lastIndexOf('\n', first.keyStart - 1);
+  const lineStart = nl + 1;
+  const prefix = text.slice(lineStart, first.keyStart);
+  if (nl >= 0 && /^[ \t]*$/.test(prefix)) {
+    // 成员各自成行:在首个成员所在行之前插入独立一行(尾逗号随行,摘除整行即复原)
+    return text.slice(0, lineStart) + `${prefix}${keyJson}: ${val},\n` + text.slice(lineStart);
+  }
+  // 单行内联对象:插到首个成员前,带 "," + 空格;摘除时连逗号与一个空格一并删
+  return text.slice(0, first.keyStart) + `${keyJson}: ${val}, ` + text.slice(first.keyStart);
+}
+/** 定点摘除 tokensaver 成员;返回新文本或 null(调用方回退)。 */
+export function jsoncRemoveMember(raw, bag, memberKey) {
+  const loc = jcLocateBag(raw, bag);
+  if (!loc || !loc.bag) return null;
+  const text = loc.text;
+  const m = loc.bag.members.find((x) => x.key === memberKey);
+  if (!m) return null;
+  let start = m.keyStart; let end = m.commaAfter ? m.commaPos + 1 : m.valueEnd;
+  const nl = text.lastIndexOf('\n', m.keyStart - 1);
+  const lineStart = nl + 1;
+  const prefix = text.slice(lineStart, m.keyStart);
+  if (nl >= 0 && /^[ \t]*$/.test(prefix)) {
+    // 独立成行:连同行尾换行一起删(seed 插入的是独立行,往返逐字节复原)
+    let e = end;
+    while (e < text.length && (text[e] === ' ' || text[e] === '\t')) e++;
+    if (text[e] === '\r') e++;
+    if (text[e] === '\n') e++;
+    return text.slice(0, lineStart) + text.slice(e);
+  }
+  // 内联:连尾逗号+一个空格一起删(与 jsoncUpsertMember 内联插入对称)
+  let e = end;
+  if (text[e] === ' ') e++;
+  return text.slice(0, start) + text.slice(e);
+}
+
 function readCfg(file) {
   try { return parseOpenCodeConfig(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
@@ -238,7 +372,8 @@ export default {
       const dir = path.join(home, '.config', 'opencode');
       if (!fs.existsSync(dir)) return { seeded: false, note: '宿主未装' };
       const file = configFile(home);
-      const cfg = fs.existsSync(file) ? readCfg(file) : { $schema: 'https://opencode.ai/config.json' };
+      const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      const cfg = raw != null ? parseOpenCodeConfig(raw) : { $schema: 'https://opencode.ai/config.json' };
       if (!validCfg(cfg)) return { seeded: false, note: 'OpenCode 配置格式异常,不动' };
       const bag = autoBag(cfg);
       if (!bag || !enabled(cfg, AUTO_ID)) return { seeded: false, note: '同名冲突或已禁用,不动' };
@@ -249,14 +384,22 @@ export default {
       if (isDeepStrictEqual(cur, next)) return { seeded: false, note: '已在位' };
       cfg[bag][AUTO_ID] = next;
       if (fs.existsSync(file) && !fs.existsSync(file + '.bak-tokensaver')) fs.copyFileSync(file, file + '.bak-tokensaver', fs.constants.COPYFILE_EXCL);
-      writeFile(file, JSON.stringify(cfg, null, 2) + '\n');
+      // 20261220(E5 20261214-S3-N2):.jsonc 用定点文本编辑保留注释/排版/尾逗号;纯 JSON 或结构变化回退 JSON.stringify。
+      const jsonc = file.endsWith('.jsonc') && raw != null ? jsoncUpsertMember(raw, bag, AUTO_ID, next) : null;
+      writeFile(file, jsonc != null ? jsonc : JSON.stringify(cfg, null, 2) + '\n');
       return { seeded: !cur, refreshed: !!cur, note: cur ? '已刷新 tokensaver' : '已播种 tokensaver' };
     },
     removeAuto: ({ home, writeFile = fs.writeFileSync }) => {
       const file = configFile(home);
-      const cfg = readCfg(file);
+      const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      const cfg = raw != null ? parseOpenCodeConfig(raw) : null;
       const bag = validCfg(cfg) && autoBag(cfg);
       if (!bag || !ownsAuto(bag, cfg[bag]?.[AUTO_ID], true)) return { removed: false };
+      const jsonc = file.endsWith('.jsonc') && raw != null ? jsoncRemoveMember(raw, bag, AUTO_ID) : null;
+      if (jsonc != null) {
+        writeFile(file, jsonc);
+        return { removed: true, file };
+      }
       delete cfg[bag][AUTO_ID];
       writeFile(file, JSON.stringify(cfg, null, 2) + '\n');
       return { removed: true, file };

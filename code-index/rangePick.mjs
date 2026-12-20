@@ -18,9 +18,12 @@ const INTENT_DIR = path.join(DATA_DIR, 'read-guard');
 export const INTENT_TTL_MS = 30 * 60 * 1000;
 
 /** 纯函数:从打分块里选连续区间。按分取前 topK,再按行号聚簇(相邻块间距 ≤ gap 同簇),
- *  取含最高分块的簇合并为区间;超过 maxLines 时锚定最高分块开窗。返回 {s,e,topScore} 或 null。 */
-export function pickSpan(items, { topK = 3, gap = 40, maxLines = 625 } = {}) {
-  const cand = (items || []).filter((c) => Number.isFinite(c.s) && Number.isFinite(c.e) && c.e >= c.s && c.score > 0)
+ *  取含最高分块的簇合并为区间;超过 maxLines 时锚定最高分块开窗。返回 {s,e,topScore} 或 null。
+ *  20261126-S4-N4(2026-12-20 T2):加 maxLine(当前文件行数)EOF 守卫——越界块先滤除(索引行号过期时
+ *  不再返回越界区间);默认 Infinity 保持旧行为。 */
+export function pickSpan(items, { topK = 3, gap = 40, maxLines = 625, maxLine = Infinity } = {}) {
+  const cand = (items || []).filter((c) => Number.isFinite(c.s) && Number.isFinite(c.e) && c.e >= c.s && c.score > 0
+    && (!Number.isFinite(maxLine) || (c.s >= 1 && c.e <= maxLine)))
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
   if (!cand.length) return null;
@@ -242,9 +245,11 @@ export async function pickRangeForFile(absFile, sessionId, { maxLines = 625, cos
   }).filter((x) => Number.isFinite(x.score));
   if (!scored.length) return null;
   // S4-F2:快照回退时行区间=嵌入时旧行号,按当前文件行数过滤越界段(防错位行写进 read-guard 区间改写)
-  if (onSnapshot) {
-    let lineCount = 0;
-    try { lineCount = fs.readFileSync(absFile, 'utf8').split('\n').length; } catch { return null; }
+  // 20261126-S4-N4(2026-12-20 T2):当前块分支同加 EOF 守卫——索引行号过期(文件变短/同名改行)时
+  // 当前 chunks 的 s/e 同样可能越界,统一按当前文件行数过滤;并传 maxLine 给 pickSpan 兜聚簇后越界。
+  let lineCount = 0;
+  try { lineCount = fs.readFileSync(absFile, 'utf8').split('\n').length; } catch { return null; }
+  {
     const inRange = scored.filter((x) => Number(x.s) >= 1 && Number(x.e) <= lineCount);
     if (!inRange.length) return null;
     scored.splice(0, scored.length, ...inRange);
@@ -256,10 +261,10 @@ export async function pickRangeForFile(absFile, sessionId, { maxLines = 625, cos
   let src = 'vec';
   const rr = await judgeIntentDocs(intent.text, byCos.map((x) => x.body));
   if (rr && rr.some((v) => v != null)) {
-    const judged = byCos.map((x, n) => ({ s: x.s, e: x.e, score: rr[n] == null ? x.score * 0.5 : rr[n] }));
+    const judged = byCos.map((x, n) => ({ s: x.s, e: x.e, score: rr[n] == null ? x.score : rr[n] })); // S4-F1:失败回退一阶段分(真中性)
     items = judged;
     src = 'rerank';
   }
-  const span = pickSpan(items, { maxLines });
+  const span = pickSpan(items, { maxLines, maxLine: lineCount });
   return span ? { ...span, src } : null;
 }

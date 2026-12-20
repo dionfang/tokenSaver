@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, MODULE_DIR, loadConfig } from './config.mjs';
 import { addReadInputTokens, appendReadEvent, findSearchEventRef, readReadEvents } from './modelStatus.mjs';
-import { resolveGuardExts } from './read-guard.mjs'; // S3-F1:与其共用的文本类型白名单——图片/二进制按 bytes/4 折账会记成天量虚账
+import { resolveGuardExts, isBinaryFile, isBinaryText } from './read-guard.mjs'; // S3-F1:与其共用的文本类型白名单——图片/二进制按 bytes/4 折账会记成天量虚账;X2/N5 复用二进制嗅探
 import { wrapCoreInjection } from './hosts/injectionShapes.mjs';
 
 const HUGE_BYTES = 8 * 1024 * 1024;
@@ -50,7 +50,7 @@ function searchCmd() {
 }
 
 /** 纯函数:依据历史与本次工具调用,决定是否注入。返回 {history, context?, accountTokens}。 */
-export function evaluateNudge({ hookEventName, toolName, toolInput, toolResponse, history, now, config, statFile }) {
+export function evaluateNudge({ hookEventName, toolName, toolInput, toolResponse, history, now, config, statFile, binaryProbe }) {
   const h = history && typeof history === 'object' ? history : {};
   if (!config.enabled) return { history: h };
   if (toolName !== 'Read' && toolName !== 'Bash' && toolName !== 'Shell') return { history: h };
@@ -82,9 +82,17 @@ export function evaluateNudge({ hookEventName, toolName, toolInput, toolResponse
     // (read-guard 有同款嗅探;此处只看结果头部 8KB,NUL=二进制不记账)。
     // 20261120-S3-F3(夜审):嗅探面扩全三路载荷——stdout 之外,Qoder 的 resp.file?.content 与 resp.content
     // 头部 8KB 同嗅(此前只嗅 stdout,Qoder 二进制载荷仍按 bytes/4 记虚账)。
-    const headNul = (s) => typeof s === 'string' && s.slice(0, 8192).includes('\u0000');
-    const extsOk = resolveGuardExts().has(path.extname(key).toLowerCase().replace(/^\./, ''))
-      && !(headNul(resp.stdout) || headNul(resp.content) || headNul(resp.file?.content));
+    // X2/N5(20261220):① 魔数嗅探(可打印无 NUL 的 PDF/ZIP 等伪装文本);② 宿主只给字节数无内容时,
+    // 用盘上文件实存嗅探分类;两者都拿不到(文件不存在且无载荷)⇒ 分类未知,不计 bytes/4(宁缺勿虚)。
+    const inlineText = [resp.stdout, resp.content, resp.file?.content].find((v) => typeof v === 'string');
+    let binClass = 'unknown';
+    if (inlineText !== undefined) binClass = isBinaryText(inlineText) ? 'binary' : 'text';
+    else if (typeof binaryProbe === 'function') {
+      const b = binaryProbe(key);
+      if (b === true) binClass = 'binary';
+      else if (b === false) binClass = 'text';
+    }
+    const extsOk = resolveGuardExts().has(path.extname(key).toLowerCase().replace(/^\./, '')) && binClass === 'text';
     const st = h.reads && typeof h.reads[key] === 'object' ? { ...h.reads[key] } : { ranges: 0, bytes: 0, lastAt: 0, nudgedAt: 0 };
     let context;
     if (ranged) {
@@ -188,6 +196,14 @@ export async function runReadNudge({ stdinText, stateDir = path.join(DATA_DIR, '
         try {
           const st = fs.statSync(f);
           return st.isFile() ? { file: f, size: st.size, lines: countLines(f, st.size) } : null;
+        } catch { return null; }
+      },
+      // X2/N5:宿主只给 stdoutBytes 无内容时,按盘上文件实存分类二进制(text/binary/unknown——拿不到=unknown 不计账)
+      binaryProbe: (f) => {
+        try {
+          const st = fs.statSync(f);
+          if (!st.isFile()) return null;
+          return isBinaryFile(f, st.size);
         } catch { return null; }
       },
     });

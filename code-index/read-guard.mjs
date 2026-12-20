@@ -151,7 +151,7 @@ export function oversizeGuidance({ file, lines, size, readMaxLines, searchCmd })
  *  命中两类:①git clean 带 -x/-X(会连带删掉被 gitignore 的 data/ab);②递归删除命中数据目录或其保护祖先。
  *  旧路径 test/ab 仍在正则内(防历史脚本/文档引用期残留)。 */
 const PROTECTED_DATA = /(^|[\\/])(?:test[\\/]ab|agent_reports[\\/]ab-logs)([\\/]|$)/i;
-const RM_CMDS = /^(?:rm|rmdir|del|erase|remove-item|rd)$/i; // S3-F2:补 rd(cmd 递归删)
+const RM_CMDS = /^(?:rm|rmdir|del|erase|remove-item|rd|ri)$/i; // S3-F2:补 rd(cmd 递归删)+ri(PowerShell 别名,20261114-S3-F2)
 /** 宿主工具输出截断阈值(ZCode persisted-output >32KB 存盘只给 2KB 预览;Qoder/Cursor 近似同量级):
  *  Bash 拦截记账的节约上限——放行时宿主也会截断,超过它的部分不算"省下的"。 */
 const HOST_OUTPUT_CAP_BYTES = 32 * 1024;
@@ -173,59 +173,188 @@ function expandTarget(t, cwd) {
   } catch { return null; }
 }
 
+/** 引号感知分段(X2,20261220):按未加引号的 && || | & ; 换行 切段;>& / &> 重定向不误切。
+ *  旧实现裸 split 正则不含单 & ⇒ echo x & rm … 整段逃判(20261218-S3-F3),且不识别引号内分隔符。 */
+export function splitCommandSegments(cmd) {
+  const out = [];
+  let cur = '';
+  let q = '';
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q) { cur += c; if (c === q && cmd[i - 1] !== '\\') q = ''; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) { out.push(cur); cur = ''; i++; continue; }
+    if (c === '&') {
+      const prev = cmd[i - 1] || '';
+      const next = cmd[i + 1] || '';
+      if (prev === '>' || prev === '<' || next === '>') { cur += c; continue; } // 2>&1 / &>file
+      out.push(cur); cur = ''; continue;
+    }
+    if (c === '|' || c === ';' || c === '\n' || c === '\r') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+/** 引号感知分词(X2,20261219-2-S3-F2):含空格全路径 "C:\Program Files\Git\cmd\git.exe" 必须整体成一个 token。
+ *  旧实现 seg.split(/\s+/) 把引号内空格劈开,命令词 basename 判定失效。返回已去引号的 token 数组。 */
+export function tokenizeSegment(seg) {
+  const tokens = [];
+  let cur = '';
+  let q = '';
+  let has = false;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (q) { if (c === q) { q = ''; continue; } cur += c; }
+    else if (c === '"' || c === "'") { q = c; has = true; }
+    else if (/\s/.test(c)) { if (has || cur) { tokens.push(cur); cur = ''; has = false; } }
+    else cur += c;
+  }
+  if (has || cur) tokens.push(cur);
+  return tokens;
+}
+
+/** 解释器包装解包(X2):bash -c "…" / cmd /c "…" / powershell -Command "…" → 内部命令文本。 */
+export function unwrapShellCommand(tokens) {
+  if (!tokens || !tokens.length) return null;
+  const base = path.basename(tokens[0]).toLowerCase().replace(/\.exe$/, '');
+  if (['bash', 'sh', 'zsh', 'dash', 'ash'].includes(base)) {
+    const i = tokens.findIndex((t) => /^-[a-z]*c$/i.test(t));
+    if (i >= 0 && tokens[i + 1]) return tokens[i + 1];
+  }
+  if (base === 'cmd') {
+    const i = tokens.findIndex((t) => /^\/[cCkK]$/.test(t));
+    if (i >= 0) return tokens.slice(i + 1).join(' ');
+  }
+  if (base === 'powershell' || base === 'pwsh') {
+    const i = tokens.findIndex((t) => /^-(?:c|command)$/i.test(t));
+    if (i >= 0) return tokens.slice(i + 1).join(' ');
+  }
+  return null;
+}
+
+/** 本地学习资产 data 目录形态(只用于跨 cwd 目标/中间层核验):含 routing/vectors/usage/nightly 等子项。 */
+function isLocalDataDir(dir) {
+  for (const n of ['routing', 'vectors', 'usage', 'nightly', 'read-guard', 'known-annotations.json', 'session-savings.json', 'code-index.config.json']) {
+    try { if (fs.existsSync(path.join(dir, n))) return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+
 /** S3-1(20261119 夜审):目录盘上实存核验——目标目录(-C 仓/递归删除目标)下现有 agent_reports/ab-logs
- *  (或旧 test/ab/result)即视为含保护数据。cwd 单点 hasProtected 挡不住跨 cwd 形态;按存在性核验,无数据目录不误伤。 */
+ *  (或旧 test/ab/result)即视为含保护数据。cwd 单点 hasProtected 挡不住跨 cwd 形态;按存在性核验,无数据目录不误伤。
+ *  20261220(X2,20261119-2-S3-F1):补中间层直查——目标自身是 <仓>/agent_reports(含 ab-logs)或 <仓>/test(含 ab/result)。 */
 function protectedUnder(dir) {
   if (!dir || typeof dir !== 'string') return false;
   try {
-    return fs.existsSync(path.join(dir, 'agent_reports', 'ab-logs')) || fs.existsSync(path.join(dir, 'test', 'ab', 'result'));
+    if (fs.existsSync(path.join(dir, 'agent_reports', 'ab-logs')) || fs.existsSync(path.join(dir, 'test', 'ab', 'result'))) return true;
+    if (fs.existsSync(path.join(dir, 'ab-logs'))) return true; // 目标是 <仓>/agent_reports
+    if (fs.existsSync(path.join(dir, 'ab', 'result'))) return true; // 目标是 <仓>/test
+    return false;
   } catch { return false; }
 }
 
+/** 跨 cwd 保护路径判定(X2,20261119-2-S3-F1):目标本体按 protectedUnder 核验;上溯只认「保护容器段」
+ *  (agent_reports / PROTECTED_DATA 段 / 本地 data 目录),不在任意祖先上套 protectedUnder——
+ *  否则删他仓 src/foo 会因仓根含 ab-logs 被过度拦截。
+ *  覆盖中间层盲区:他仓/agent_reports、他仓/test、他仓/data 子目录、git --git-dir(锚 .git 的父仓)。 */
+function protectedPath(abs) {
+  const norm = String(abs || '');
+  if (!norm) return false;
+  if (protectedUnder(norm)) return true;
+  let cur = norm;
+  for (let i = 0; i < 12; i++) {
+    if (PROTECTED_DATA.test(cur)) return true;
+    const base = path.basename(cur).toLowerCase();
+    if (base === 'data' && isLocalDataDir(cur)) return true;
+    if (base === 'agent_reports') return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 /** 纯函数:判断命令是否会清掉受保护的实验数据。hasProtected 由调用方按 cwd 下是否存在 agent_reports/ab-logs(或旧 test/ab/result)传入。
- *  S3-1(20261119 夜审):跨 cwd 形态不再只看 cwd 单点——git -C 目标仓与递归/通配删除的绝对目标按盘上实存核验(protectedUnder)。 */
+ *  S3-1(20261119 夜审):跨 cwd 形态不再只看 cwd 单点——git -C 目标仓与递归/通配删除的绝对目标按盘上实存核验(protectedUnder)。
+ *  X2(20261220):引号感知分段/分词、单 & 分段、cd 跟踪、解释器包装解包、--git-dir/--work-tree、变量 -C/拼接、
+ *  跨 cwd 中间层与 data 子目录核验(20261119-2-S3-F1/F2、20261121-S3-F3、20261218-S3-F2/F3、20261114-S3-F2)。 */
 export function evaluateCleanGuard({ command, cwd = process.cwd(), hasProtected = false } = {}) {
   const cmd = String(command ?? '');
   if (!cmd.trim()) return { permission: 'allow' };
   // 20261120-S3-F2(夜审):cwd 自身含 8.3 短名段(如 ADMINI~1 前缀)先归一长形——expandTarget 对字面
   // 短名目标做 realpath 归一会得到整条长形路径,两侧异形则 covers/path.relative 全失效误放行。
   try { if (cwd && fs.existsSync(cwd)) cwd = fs.realpathSync.native(cwd); } catch { /* 归一失败走原样 */ }
-  // 20261120-S3-F1(夜审):分割正则补单管道 |——旧分割只切 &&/||/;/换行,管道右侧的 rm/git clean 整段逃判
-  // (echo x | rm -rf test/ab 与 cat f | xargs rm -rf agent_reports/ab-logs 曾 allow)。
-  // alternation 左优先:模式串里 \|\| 在裸 \| 之前,双管道整体先匹配,不会被拆成两个单管道。
-  for (const raw of cmd.split(/&&|\|\||\||;|\n/)) {
-    const seg = raw.trim();
-    if (!seg) continue;
-    const tokens0 = seg.split(/\s+/).filter(Boolean);
+  const deny = (reason) => ({ permission: 'deny', kind: 'Clean', reason });
+  const hasVarRef = (s) => /\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z0-9_]+%/.test(s);
+  const isGlobTarget = (s) => /[*?]/.test(s) || /\[[^\]]*\]/.test(s);
+  const covers = (from, to) => { const rel = path.relative(from, to); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+  let effCwd = cwd;
+
+  for (const seg of splitCommandSegments(cmd)) {
+    const tokens0 = tokenizeSegment(seg);
     if (!tokens0.length) continue;
+    // 解释器包装解包:bash -c / cmd /c / powershell -Command 内层命令重新走本守卫(Q3-28/29、20261114-S3-F2)
+    const inner = unwrapShellCommand(tokens0);
+    if (inner) {
+      const ir = evaluateCleanGuard({ command: inner, cwd: effCwd, hasProtected });
+      if (ir.permission === 'deny') return ir;
+      continue;
+    }
+    // cd 跟踪(20261218-S3-F2):后续段的相对路径按新 cwd 解析(cd test && rm -rf ab → 实际删 test/ab)
+    const firstBase = path.basename(tokens0[0]).toLowerCase().replace(/\.exe$/, '');
+    // 注:firstBase 仅用于 cd/xargs 识别;git/rm 归属判定用下方 headBase
+    if (['cd', 'chdir', 'pushd', 'set-location', 'sl'].includes(firstBase)) {
+      const dest = tokens0.slice(1).find((t) => t && !t.startsWith('-'));
+      if (dest && !hasVarRef(dest)) {
+        try {
+          const abs = path.resolve(effCwd, dest);
+          effCwd = fs.existsSync(abs) ? fs.realpathSync.native(abs) : abs;
+        } catch { /* 解析失败保持原 cwd */ }
+      }
+      continue;
+    }
     // 20261120-S3-F1b(NP1b):管道右侧「xargs rm …」形态——头是 xargs 本身无害,危险命令嵌在其参数里;
     // 跳到 xargs 后的首个删除/git 命令再走删除判定(与单管道分段同族的第二形态,夜审 cat f | xargs rm -rf 实例)。
     let tokens = tokens0;
-    if (/^xargs(\.exe)?$/i.test(path.basename(tokens0[0].replace(/^["']|["']$/g, '')).toLowerCase())) {
-      const dangerCmd = (t) => { const b = path.basename(String(t).replace(/^["']|["']$/g, '')).toLowerCase(); return RM_CMDS.test(b) || /^git(\.exe)?$/.test(b); };
+    if (/^xargs(\.exe)?$/i.test(firstBase)) {
+      const dangerCmd = (t) => { const b = path.basename(String(t)).toLowerCase(); return RM_CMDS.test(b) || /^git(\.exe)?$/.test(b); };
       const k = tokens0.findIndex((t, idx) => idx > 0 && dangerCmd(t));
       if (k <= 0) continue; // xargs 后无删除命令:无害(如 xargs grep)
       tokens = tokens0.slice(k);
     }
-    const head = tokens[0].replace(/^["']|["']$/g, '');
-    const headBase = path.basename(head).toLowerCase(); // S3-F2:全路径 git.exe/rm 也认
+    const head = tokens[0];
+    // tokenize 已解引号:含空格全路径整体成一个 token(S3-F2);去 .exe 后缀使 rm.exe/find.exe 也归族(20261114-S3-F2 全路径形态)
+    const headBase = path.basename(head).toLowerCase().replace(/\.exe$/, '');
     // ①git clean -x / -X:连被 gitignore 的文件一起删(旧 data/ab 曾因此被误删)
     if (/^git(\.exe)?$/.test(headBase)) {
-      const sub = tokens.slice(1).map(t => t.replace(/^["']|["']$/g, ''));
-      if (sub.includes('clean') && sub.some(t => /^-[A-Za-z]*[xX][A-Za-z]*$/.test(t) || /^--ignored/i.test(t))) {
-        // S3-1(20261119 夜审):-C 目标仓实存核验——clean 的作用域是 -C 指的仓,不是会话 cwd;
-        // 他仓 cwd 的 `git -C <受保护仓> clean -x` 曾按 cwd 单点判定放行。
-        let repoDir = null;
+      const sub = tokens.slice(1);
+      if (sub.includes('clean')) {
+        const hasX = sub.some((t) => /^-[A-Za-z]*[xX][A-Za-z]*$/.test(t) || /^--ignored/i.test(t));
+        let scopeVar = null;
+        let scopeProtected = null;
         for (let i = 0; i < sub.length; i++) {
-          if (sub[i] === '-C' && sub[i + 1] != null) { repoDir = sub[i + 1]; break; }
-          const glued = /^-C(.+)$/.exec(sub[i]);
-          if (glued) { repoDir = glued[1].replace(/^["']|["']$/g, ''); break; }
+          let val = null; let name = '';
+          if (sub[i] === '-C' && sub[i + 1] != null) { val = sub[i + 1]; name = '-C'; i++; }
+          else if (/^-C(.+)$/.test(sub[i])) { val = sub[i].slice(2); name = '-C'; }
+          else if (sub[i] === '--git-dir' && sub[i + 1] != null) { val = sub[i + 1]; name = '--git-dir'; i++; }
+          else if (/^--git-dir=(.+)$/.test(sub[i])) { val = sub[i].slice(10); name = '--git-dir'; }
+          else if (sub[i] === '--work-tree' && sub[i + 1] != null) { val = sub[i + 1]; name = '--work-tree'; i++; }
+          else if (/^--work-tree=(.+)$/.test(sub[i])) { val = sub[i].slice(12); name = '--work-tree'; }
+          if (val == null) continue;
+          if (hasVarRef(val)) { scopeVar = scopeVar || `${name} ${val}`; continue; }
+          let abs;
+          try { abs = path.resolve(effCwd, val); } catch { continue; }
+          // --git-dir 指向 <仓>/.git(或裸仓):取父目录作为仓根再核验(20261119-2-S3-F1 N3 形态)
+          let target = abs;
+          if (name === '--git-dir' && path.basename(abs).toLowerCase() === '.git') target = path.dirname(abs);
+          if (protectedUnder(target) || protectedPath(target)) scopeProtected = scopeProtected || `${name} ${val}`;
         }
-        let repoHas = false;
-        if (repoDir != null) { try { repoHas = protectedUnder(path.resolve(cwd, repoDir)); } catch { repoHas = false; } }
-        if (hasProtected || repoHas) {
-          return { permission: 'deny', kind: 'Clean', reason: repoDir != null ? `git clean 带 -x/-X(-C 目标仓含保护数据 ${repoDir})` : 'git clean 带 -x/-X' };
-        }
+        const anyVar = sub.some(hasVarRef);
+        if (hasX && scopeVar) return deny(`git clean 的 ${scopeVar} 目标含变量引用,无法静态验证——请改用字面量路径`);
+        if (hasX && scopeProtected) return deny(`git clean 带 -x/-X(${scopeProtected} 目标仓含保护数据)`);
+        if (hasProtected && (hasX || anyVar)) return deny(anyVar ? 'git clean 参数经变量承载(无法确认是否带 -x/-X)' : 'git clean 带 -x/-X');
       }
       continue;
     }
@@ -247,33 +376,33 @@ export function evaluateCleanGuard({ command, cwd = process.cwd(), hasProtected 
     // (与递归分支「变量整体承载」同口径)。
     // S3-F2(20261118):**绝对路径**通配目标与递归分支对齐——绝对路径可指向别仓的证据目录,
     // 不能凭本 cwd 的 hasProtected 判安全;相对路径仍按 hasProtected(无数据工作区不误伤)。
-    const isGlobTarget = (s) => /[*?]/.test(s) || /\[[^\]]*\]/.test(s);
-    const hasVarRef = (s) => /\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z0-9_]+%/.test(s);
-    const covers = (from, to) => { const rel = path.relative(from, to); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+    // X2(20261220):跨 cwd 相对路径(../repoA/agent_reports/ab-logs/*)按盘上实存 protectedPath 核验,补中间层盲区。
     for (const t of rest) {
       if (t.startsWith('-')) continue;
-      const bare = t.replace(/^["']|["']$/g, '');
+      const bare = t;
       if (!isGlobTarget(bare)) continue;
-      if (hasVarRef(bare)) {
-        return { permission: 'deny', kind: 'Clean', reason: `通配删除目标含变量引用(${t}),无法静态验证——请改用字面量路径` };
-      }
+      if (hasVarRef(bare)) return deny(`通配删除目标含变量引用(${t}),无法静态验证——请改用字面量路径`);
       const dirPart = bare.split(/[\\/]/).filter((s) => s && !isGlobTarget(s)).join('/');
-      const absDir = expandTarget(dirPart || '.', cwd);
+      const absDir = expandTarget(dirPart || '.', effCwd);
       if (!absDir) continue;
       const norm = absDir.replace(/[\\/]+$/, '');
       const isAbs = path.isAbsolute(bare);
+      const crossCwd = !covers(effCwd, norm);
+      const crossProtected = (protectedUnder(absDir) || protectedPath(absDir)) && crossCwd &&
+        (fs.existsSync(absDir) || protectedUnder(absDir));
       if (PROTECTED_DATA.test(absDir) || /(^|[\\/])data$/i.test(norm)) {
-        if (isAbs || hasProtected) return { permission: 'deny', kind: 'Clean', reason: `通配删除命中保护目录 ${bare}(非递归也可清空证据)` };
+        if (isAbs || hasProtected || crossProtected) return deny(`通配删除命中保护目录 ${bare}(非递归也可清空证据)`);
       }
       // 2A(20261119 用户裁定):data/ 子目录通配清空同拦(rm data/routing/* 等)
-      { const rel = path.relative(path.resolve(cwd, 'data'), norm); if ((rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) && (isAbs || hasProtected)) return { permission: 'deny', kind: 'Clean', reason: `通配删除命中本地数据目录 ${bare}(data/ 子目录为本地资产)` }; }
+      { const rel = path.relative(path.resolve(effCwd, 'data'), norm); if ((rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) && (isAbs || hasProtected)) return deny(`通配删除命中本地数据目录 ${bare}(data/ 子目录为本地资产)`); }
       // S3-1(20261119 夜审):绝对路径通配打他仓根,与递归分支同口径盘上核验(相对路径仍按 hasProtected 不误伤)
-      if (isAbs && protectedUnder(absDir)) return { permission: 'deny', kind: 'Clean', reason: `通配删除目标目录含保护数据 ${bare}` };
+      if (isAbs && protectedUnder(absDir)) return deny(`通配删除目标目录含保护数据 ${bare}`);
+      if (crossProtected) return deny(`通配删除目标目录含保护数据 ${bare}`);
       if (hasProtected) {
-        if (covers(absDir, path.resolve(cwd, 'agent_reports', 'ab-logs'))
-          || covers(absDir, path.resolve(cwd, 'test', 'ab'))
-          || norm === path.resolve(cwd)) {
-          return { permission: 'deny', kind: 'Clean', reason: `通配删除命中保护目录 ${bare}(非递归也可清空证据)` };
+        if (covers(absDir, path.resolve(effCwd, 'agent_reports', 'ab-logs'))
+          || covers(absDir, path.resolve(effCwd, 'test', 'ab'))
+          || norm === path.resolve(effCwd)) {
+          return deny(`通配删除命中保护目录 ${bare}(非递归也可清空证据)`);
         }
       }
     }
@@ -282,30 +411,33 @@ export function evaluateCleanGuard({ command, cwd = process.cwd(), hasProtected 
       if (t.startsWith('-')) continue;
       // S3-F1(2026-11-11 夜审):目标整体是变量引用($D/"${D}"/%D%)时静态解析不出真实路径——
       // 变量可整体承载受保护段(实测绕过形态),无法证明安全即按危险处理,提示改字面量路径。
-      const bare = t.replace(/^["']|["']$/g, '');
-      if (hasProtected && (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(bare) || /^%[A-Za-z0-9_]+%$/.test(bare))) {
-        return { permission: 'deny', kind: 'Clean', reason: `递归删除目标是变量引用(${t}),无法静态验证——请改用字面量路径` };
+      // X2(20261220):放宽为 token 含变量引用即拦(agent_reports/$X、$D/ab-logs 部分拼接同族;G15 实证)。
+      const bare = t;
+      if (hasProtected && hasVarRef(bare)) {
+        return deny(`递归删除目标是变量引用(${t}),无法静态验证——请改用字面量路径`);
       }
-      const abs = expandTarget(t, cwd);
+      const abs = expandTarget(bare, effCwd);
       if (!abs) continue;
-      if (PROTECTED_DATA.test(abs)) return { permission: 'deny', kind: 'Clean', reason: `递归删除命中 ${abs}` };
+      if (PROTECTED_DATA.test(abs)) return deny(`递归删除命中 ${abs}`);
       const norm = abs.replace(/[\\/]+$/, '');
-      if (/(^|[\\/])data$/i.test(norm)) return { permission: 'deny', kind: 'Clean', reason: `递归删除命中 ${abs}` };
+      if (/(^|[\\/])data$/i.test(norm)) return deny(`递归删除命中 ${abs}`);
       // 2A(20261119 用户裁定):data/ 全子目录(routing/vectors/usage/nightly…)为本地学习资产,
       // 删了不可再生且无版本控制兜底——定向递归删同样拦截,不止整 data 目录。
-      { const rel = path.relative(path.resolve(cwd, 'data'), norm); if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return { permission: 'deny', kind: 'Clean', reason: `递归删除命中本地数据目录 ${abs}(data/ 子目录为本地资产,禁递归清理)` }; }
+      { const rel = path.relative(path.resolve(effCwd, 'data'), norm); if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return deny(`递归删除命中本地数据目录 ${abs}(data/ 子目录为本地资产,禁递归清理)`); }
       // S3-1(20261119 夜审):仓根实存核验——`rm -rf <他仓根>` 路径本体不带保护段、hasProtected 又按本 cwd
       // 判 false ⇒ 曾放行;目标目录实存且其下有保护数据即拦。与 -C 目标仓同一 protectedUnder。
-      if (protectedUnder(abs)) return { permission: 'deny', kind: 'Clean', reason: `递归删除目标含保护数据目录 ${abs}` };
-      if (norm === path.resolve(cwd) || /(^|[\\/])\*$/.test(norm)) {
-        return { permission: 'deny', kind: 'Clean', reason: `递归删除命中工作区根 ${norm}` };
+      if (protectedUnder(abs)) return deny(`递归删除目标含保护数据目录 ${abs}`);
+      // X2(20261220,20261119-2-S3-F1):跨 cwd 中间层/他仓 data 子目录——沿目标上溯核验
+      const crossCwd = !covers(effCwd, norm);
+      if (crossCwd && protectedPath(norm)) return deny(`递归删除目标含保护数据目录 ${abs}`);
+      if (norm === path.resolve(effCwd) || /(^|[\\/])\*$/.test(norm)) {
+        return deny(`递归删除命中工作区根 ${norm}`);
       }
       // S3-F1(2026-11-11 夜审):目标覆盖保护目录或 cwd 即拦——`rm -rf ..`/`../..`/`test/ab/result/../..`
       // 解析后落在保护目录的祖先(旧四条规则按"目标是保护路径后缀"判,祖先全不命中)。
       if (hasProtected) {
-        const covers = (from, to) => { const rel = path.relative(from, to); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
-        if (covers(abs, path.resolve(cwd, 'agent_reports', 'ab-logs')) || covers(abs, path.resolve(cwd, 'test', 'ab')) || covers(abs, path.resolve(cwd))) {
-          return { permission: 'deny', kind: 'Clean', reason: `递归删除命中保护目录祖先/工作区自身 ${abs}` };
+        if (covers(abs, path.resolve(effCwd, 'agent_reports', 'ab-logs')) || covers(abs, path.resolve(effCwd, 'test', 'ab')) || covers(abs, path.resolve(effCwd))) {
+          return deny(`递归删除命中保护目录祖先/工作区自身 ${abs}`);
         }
       }
     }
@@ -496,16 +628,51 @@ function saveDenials(convId, denials) {
   fs.writeFileSync(statePath(convId), JSON.stringify({ denials }));
 }
 
-/** 二进制嗅探:前 8KB 含 NUL 字节即判二进制(任何文本编码都绝无 NUL;UTF-16 文件不在索引白名单,可接受)。
+/** 常见二进制魔数(20261220 X2/N5 增强):可打印无 NUL 的伪装文本(如 %PDF-1.7 存成 .json)按二进制处置。 */
+const BINARY_MAGIC = [
+  Buffer.from('%PDF-'),
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), // PNG
+  Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.from([0x50, 0x4b, 0x07, 0x08]), // ZIP
+  Buffer.from([0x1f, 0x8b, 0x08]), // GZIP
+  Buffer.from('GIF87a'), Buffer.from('GIF89a'),
+  Buffer.from([0xff, 0xd8, 0xff]), // JPEG
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46]), // ELF
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0]), // OLE
+  Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]), // 7z
+];
+function hasBinaryMagic(buf) {
+  for (const m of BINARY_MAGIC) if (buf.length >= m.length && buf.subarray(0, m.length).equals(m)) return true;
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('latin1') === 'ftyp') return true; // MP4
+  return false;
+}
+
+/** 文本载荷二进制判定(20261220 X2/N5):read-nudge 对 inline 字符串载荷复用同一魔数/NUL 口径。 */
+export function isBinaryText(s) {
+  if (typeof s !== 'string') return false;
+  if (s.slice(0, 8192).includes('\u0000')) return true;
+  return hasBinaryMagic(Buffer.from(s.slice(0, 64), 'utf8'));
+}
+
+/** 二进制嗅探(20261220 X2/N5 增强):头部 64KB + 尾部 8KB 扫 NUL(8KB 后才出现的 NUL 不再漏),
+ *  再认常见二进制魔数(可打印无 NUL 的 PDF/ZIP/PNG 伪装成白名单文本扩展时拦下)。
  *  仅对 exts 白名单内的文件兜底(名义 .json/.xml 实为二进制的边缘);白名单外已在入口统一放行。 */
-function isBinaryFile(file, size) {
-  if (!(Number(size) > 0)) return false;
+export function isBinaryFile(file, size) {
+  const n = Number(size);
+  if (!(n > 0)) return false;
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(Math.min(Number(size), 8192));
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    return buf.slice(0, n).includes(0);
+    const HEAD = 64 * 1024, TAIL = 8 * 1024;
+    const head = Buffer.alloc(Math.min(n, HEAD));
+    const hn = fs.readSync(fd, head, 0, head.length, 0);
+    const headBuf = head.subarray(0, hn);
+    if (headBuf.includes(0) || hasBinaryMagic(headBuf)) return true;
+    if (n > HEAD) {
+      const tail = Buffer.alloc(TAIL);
+      const tn = fs.readSync(fd, tail, 0, TAIL, n - TAIL);
+      if (tail.subarray(0, tn).includes(0)) return true;
+    }
+    return false;
   } catch { return false; } finally { if (fd != null) { try { fs.closeSync(fd); } catch { /* 已关 */ } } }
 }
 

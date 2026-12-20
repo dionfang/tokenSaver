@@ -16,6 +16,7 @@ import { DATA_DIR, loadConfig, OLLAMA_KEEP_ALIVE } from './config.mjs';
 import { residentDecide } from './localResident.mjs';
 import { gpuOptions } from './ollamaGuard.mjs';
 import { shouldYieldToEmbed, EMBED_BUSY_REASON } from './embedGate.mjs';
+import { DECISION_BATCH_TIMEOUT_MS } from './thresholds.mjs'; // 20261130-S2-N5(2026-12-20 T1):决策票批量单题超时预算单源
 
 export const LOCAL_DECISION_JSON_HEADER = '输出**一个** JSON 对象(不要 markdown 围栏、不要解释):';
 
@@ -176,10 +177,16 @@ async function runChunkSystemone({ items, criteria, valid, modelName, fetchFn, o
 /** 本地判定分片:ollama generate(文本+JSON 解析)。成功返回 {text} 原始文本,失败 null。 */
 async function runChunk({ items, criteria, valid, modelName, fetchFn, ollamaBase, retries, timeoutMs, sysOnly = false }) {
   // decision 能力模型(tev1:0.8b)只吃 systemone;普通 LLM 判定模型才走文本生成(端点 404 后 10 分钟降级,过期重探)。
+  // 20261119-2-S14-F2(2026-12-20 T1):sysOnly 早退必须在粘住窗判定之前——否则 10min 粘住窗内跳过 systemone 后仍落到
+  // generate 回退(死等 (retries+1)×timeoutMs)。tev1 家族从不到达文本生成端点。
+  if (sysOnly) {
+    if (Date.now() - systemoneUnsupportedAt < SYSTEMONE_STICKY_TTL_MS) return null; // 粘住窗内已知不支持:直接放弃,不空跑
+    const sys = await runChunkSystemone({ items, criteria, valid, modelName, fetchFn, ollamaBase, retries, timeoutMs });
+    return sys || null; // 成功返回;失败(含 404 写入粘住)也返回 null——不落到 generate
+  }
   if (!(Date.now() - systemoneUnsupportedAt < SYSTEMONE_STICKY_TTL_MS)) {
     const sys = await runChunkSystemone({ items, criteria, valid, modelName, fetchFn, ollamaBase, retries, timeoutMs });
     if (sys) return sys;
-    if (sysOnly) return null; // S12-2(20261119 夜审):decision 能力模型只支持 systemone,systemone 已败不再空跑 generate 回退(免 2×timeoutMs 死等)
   }
   const prompt = buildLocalPrompt({ items, criteria });
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -256,7 +263,7 @@ export async function warmDecisionModel({ base, model, fetchFn = fetch, timeoutM
  * 返回 {rawChunks:[{chunk,text}], usage, latencyMs, endpoint, chunks, failedChunks, error?, backend}。
  * config 缺省 loadConfig();fetchFn 可注入(测试,ollama 路径用)。
  */
-export async function judgeLocal({ items, criteria = null, valid = null, config = null, dataDir = DATA_DIR, fetchFn = fetch, timeoutMs = 30000, retries = 1 } = {}) {
+export async function judgeLocal({ items, criteria = null, valid = null, config = null, dataDir = DATA_DIR, fetchFn = fetch, timeoutMs = DECISION_BATCH_TIMEOUT_MS, retries = 1 } = {}) {
   if (!items || !items.length) return { rawChunks: [], usage: null, backend: 'local:未触发' };
   // S12-C13(2026-11-10 夜审落地):判定热路径禁用 process.exit——坏 config 时判定层返回 error,
   // 上层(modelRouteProxy catch)fail-open 到词法定档;CLI 面 loadConfig 默认仍硬 exit 提醒修复。

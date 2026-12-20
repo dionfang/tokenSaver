@@ -444,6 +444,7 @@ if (directRun) {
         // 否则清场后残留死 pid,虽然 ensureLocalResident 会自愈,但面板/探针会短暂读到"有进程"。
         try { fs.unlinkSync(STATE_PATH); } catch { /* 已被清掉 */ }
         setTimeout(() => process.exit(0), 50);
+        return; // 20261214-S2-N2(2026-12-20 T1):与同处理器其他分支对齐——缺 return 会继续落到 /embed 等路由段,200 后 ERR_HTTP_HEADERS_SENT 被吞
       }
       if (!ready) {
         send(res, 503, { error: '模型仍在加载' });

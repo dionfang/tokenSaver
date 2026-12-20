@@ -10,6 +10,7 @@
  * --event 对 cursor 生效(extractEventName 先读 _memorix_event)。stage/init 重装会重打,幂等。
  */
 import fs from 'node:fs';
+import { atomicWriteFileSync } from './proc.mjs'; // 20261126-S14-R2-N12(2026-12-20 T3):补丁落盘原子写
 
 export const GATE_OLD = 'if (input.agent !== "claude" || input.event !== "user_prompt" || !input.userPrompt?.trim())';
 export const GATE_NEW = 'if ((input.agent !== "claude" && input.agent !== "cursor") || input.event !== "user_prompt" || !input.userPrompt?.trim())';
@@ -190,6 +191,6 @@ export function patchMemorixCursorContinuation(cliPath) {
     src = step.src;
     if (step.changed) changed = true;
   }
-  if (changed) fs.writeFileSync(cliPath, src);
+  if (changed) atomicWriteFileSync(cliPath, src); // 20261126-S14-R2-N12:原子写(半写会让宿主钩子入口整体失效)
   return { ok: true, changed };
 }

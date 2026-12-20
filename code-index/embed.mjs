@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ensureOllama, gpuOptions, resolveGpuMode, ensureModelPlacement, releaseReplacedOllamaModels } from './ollamaGuard.mjs';
 import { loadConfig, DATA_DIR, HF_CACHE_DIR, OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX, decisionLocalWanted } from './config.mjs';
-import { vectorPaths, readVectorMeta, writeVectorMeta, wantEmbedModel, assertEmbedRow } from './vectorStore.mjs';
+import { vectorPaths, readVectorMeta, writeVectorMeta, wantEmbedModel, assertEmbedRow, vectorStoreNeedsEmbed } from './vectorStore.mjs';
 import { ensureLocalResident, residentEmbed } from './localResident.mjs';
 import { takeJsonLock, releaseJsonLock, pidAlive, atomicWriteFileSync } from './proc.mjs';
 import { onnxWeightsJson } from './onnxWeights.mjs';
@@ -130,11 +130,18 @@ function planEmbedBatches(costs, { maxItems = BATCH, maxTokens = BATCH_TOKENS } 
 const effModel = wantEmbedModel().model;
 if (!FORCE && meta.signature === curSig && fs.existsSync(EMB_PATH) && meta.model === effModel) {
   if (!fs.existsSync(PAIRED_PATH)) fs.copyFileSync(CHUNKS_PATH, PAIRED_PATH); // 首次建立配对快照
-  // 刷新保鲜时间戳(20261127 修 P1 S11-F1):写独立 checkedAt,**不动 builtAt**——builtAt 本义=向量构建时间,
-  // 旧实现每次短路都刷它,上层据 builtAt 判"新鲜"而语料可能陈旧=假新鲜信号(auto.mjs 非 git 24h 判定改读 checkedAt)。
-  writeVectorMeta(backend, { ...meta, checkedAt: new Date().toISOString() });
-  console.log('[ok] 向量索引已是最新,无需嵌入(已刷新保鲜时间戳)');
-  process.exit(0);
+  // 20261204-S4-N2(2026-12-20 T1):旧短路不校验 paired/字节数,损坏向量库(emb 截断/paired 缺失)会反复 exit 0 不自愈;
+  // 复用 vectorStoreNeedsEmbed 的完整性结论(dim 正整数/paired 非空/pairedN*dim*4==emb 字节),不自洽→不短路走重建。
+  const integ = vectorStoreNeedsEmbed(backend, effModel);
+  if (integ.need) {
+    console.error(`[warn] 向量库完整性校验未过(${integ.reason || 'unknown'})→ 不短路,走重建`);
+  } else {
+    // 刷新保鲜时间戳(20261127 修 P1 S11-F1):写独立 checkedAt,**不动 builtAt**——builtAt 本义=向量构建时间,
+    // 旧实现每次短路都刷它,上层据 builtAt 判"新鲜"而语料可能陈旧=假新鲜信号(auto.mjs 非 git 24h 判定改读 checkedAt)。
+    writeVectorMeta(backend, { ...meta, checkedAt: new Date().toISOString() });
+    console.log('[ok] 向量索引已是最新,无需嵌入(已刷新保鲜时间戳)');
+    process.exit(0);
+  }
 }
 
 // ---------- 单实例守卫:已有嵌入进程在跑则直接退出(auto 后台分离场景防重) ----------
@@ -154,9 +161,12 @@ if (!FORCE && meta.signature === curSig && fs.existsSync(EMB_PATH) && meta.model
 }
 
 // ---------- 复用表:旧配对快照 × 旧向量,md5(块文本) → 向量 ----------
-function buildReuse(expectedDim = null) { // S4-F1(20261118):expectedDim 传入当前嵌入 dim,旧代际不符拒复用
+function buildReuse(expectedDim = null, expectedModel = null) { // S4-F1(20261118):expectedDim 传入当前嵌入 dim,旧代际不符拒复用
   try {
     if (!fs.existsSync(PAIRED_PATH) || !fs.existsSync(EMB_PATH)) return null;
+    // S4-N1(2026-12-20):复用资格同时绑定旧 meta 的模型指纹——同维换嵌入模型(如 ollama 1024 维换另一个模型)
+    // 旧向量空间与新模型不可比,按文本 md5 复用会把旧向量贴上新模型 meta。meta.model 缺失/不一致一律不复用。
+    if (expectedModel != null && meta.model !== expectedModel) return null;
     const paired = fs.readFileSync(PAIRED_PATH, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
     const buf = fs.readFileSync(EMB_PATH);
     const f32 = new Float32Array(buf.buffer, buf.byteOffset, buf.length / 4);
@@ -410,7 +420,7 @@ const t0 = Date.now();
 const emb = await makeEmbedder();
 
 let reuseMap = null;
-const reuse = FORCE ? null : buildReuse(emb.dim); // S4-F1:传入当前 dim
+const reuse = FORCE ? null : buildReuse(emb.dim, emb.model); // S4-F1:传入当前 dim;S4-N1(2026-12-20):同时绑定旧 meta.model,同维异模型不复用
 if (reuse) {
   if (reuse.dimOld === emb.dim) reuseMap = reuse.map;
   else console.warn(`[warn] 旧向量维度 ${reuse.dimOld} ≠ 本次 ${emb.dim},改为全量嵌入`);

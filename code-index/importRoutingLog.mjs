@@ -44,18 +44,25 @@ export function labelFromShape({ calls = 0, writes = 0, dispatches = 0 } = {}) {
   return labelFromCounts({ writes, dispatches, calls });
 }
 
-/** ①+②:过滤、唯一化,保序。返回 [{ts,promptHead,type}]。 */
+/** ①+②:过滤、唯一化,保序。返回 [{ts,promptHead,type}]。
+ *  20261126-S5-F4(2026-12-20 T2):同 promptKey 取**最新轮**(append-only 日志后续同 prompt 轮不再被首现永久压住)——
+ *  旧实现首现胜出,L1 预测/对齐窗口停在首轮。保序=首现位置,值=最新(ts 更大者)一条。 */
 export function pickCandidates(rows) {
-  const seen = new Set();
+  const idxByKey = new Map();
   const out = [];
   for (const r of rows || []) {
     const head = String((r && r.promptHead) || '');
     if (!head.trim() || head.trim().length < 6) continue;
     if (isProbeRow(r)) continue;
     const k = promptKey(head);
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push({ ts: Number(r.ts) || 0, promptHead: head, l1: r.type || null });
+    const item = { ts: Number(r.ts) || 0, promptHead: head, l1: r.type || null };
+    const idx = idxByKey.get(k);
+    if (idx == null) {
+      idxByKey.set(k, out.length);
+      out.push(item);
+    } else if (item.ts >= out[idx].ts) {
+      out[idx] = item; // 同 key 后轮更新(ts 更大);ts 相同保持先见
+    }
   }
   return out;
 }
@@ -169,7 +176,11 @@ export async function alignAndLabel(candidates, { dbPath = DEFAULT_DB, windowMs 
         }
       }
       rows.push({
-        promptKey: promptKey(c.promptHead),
+        // S5-N1(20261204 夜审,2026-12-20):身份键统一按**完整 prompt** 重算 promptKey(默认 400 字);
+        // 旧行存的 promptKey 是 promptHead 的 200 字键,与向量条目 pkey(400) 对不上 ⇒ LOO 自排除失效。
+        // 200 字键保留在 promptKey200(影子账本 join 继续用),不再当作身份/排除键。
+        promptKey: promptKey(hit.text || c.promptHead),
+        promptKey200: promptKey(c.promptHead),
         prompt: hit.text || c.promptHead,
         label: labelFromShape(shape),
         source: 'routing-log',
@@ -250,8 +261,11 @@ export async function buildCandidates({ logFile = DEFAULT_LOG, dbPath = DEFAULT_
     // 新对齐行按 promptKey 覆盖同键,未命中的旧行保留。增量轮同样并集(这就是"增量安全"的根)。
     let existing = [];
     try { existing = fs.readFileSync(out, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* 无旧文件 */ }
-    const byKey = new Map(existing.map((r) => [r.promptKey || promptKey(r.prompt || ''), r]));
-    for (const r of rows) byKey.set(r.promptKey || promptKey(r.prompt || ''), r);
+    // S5-N1(2026-12-20):并集键=身份键(完整 prompt 的 promptKey);旧行若只有 200 字 promptKey,按 prompt
+    // 重算一次作为并集键,使新旧口径的同 prompt 行合并为一条(新行覆盖旧行),不产生重复。
+    const unionKeyOf = (r) => promptKey(r.prompt || '') || r.promptKey || '';
+    const byKey = new Map(existing.map((r) => [unionKeyOf(r), r]));
+    for (const r of rows) byKey.set(unionKeyOf(r), r);
     const union = [...byKey.values()];
     atomicWriteFileSync(out, union.map((r) => JSON.stringify(r)).join('\n') + (union.length ? '\n' : '')); // S5-F1 原子写保留
   }

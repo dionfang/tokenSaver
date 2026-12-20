@@ -18,7 +18,8 @@ import { DATA_DIR } from './config.mjs';
 import { labelFromCounts } from './tierTruth.mjs';
 import { normalizeType } from './classify.mjs';
 import { promptKey } from './buildExemplars.mjs'; // S2-N2:文本 join 与 golden pkey 同口径,禁自造归一
-import { R1_AMBIGUOUS_CONF } from './thresholds.mjs'; // S1-F2(2026-11-17):歧义窗阈值取单源,消标定器硬编码 0.5
+import { R1_AMBIGUOUS_CONF, MULTI_SIGN_DECISION_MIN_CONF } from './thresholds.mjs'; // S1-F2(2026-11-17):歧义窗阈值取单源,消标定器硬编码 0.5;S2-N2(2026-12-20):multi 语义侧强证据门同步
+import { TYPE_CRITERIA, criteriaGeneration } from './decisionModel.mjs'; // 20261218-S2-N4(2026-12-20 T2):判定列代际指纹
 
 const readJsonl = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
 const TYPE2TIER = { multi: 'R2', routine: 'R1', light: 'R1' };
@@ -29,7 +30,7 @@ const labelFromShape = (ev = {}) => {
   if (!Number.isFinite(c) || !Number.isFinite(w)) return null;
   return labelFromCounts({ writes: w, calls: c });
 };
-/** voteLabel 精确复刻(autoLabel.mjs):唯一领先 + 权重≥2 + ≥2 源;决策票与行为票相左权重降 1。 */
+/** voteLabel 精确复刻(autoLabel.mjs):唯一领先 + 权重≥2 + ≥2 源;决策票与行为票相左权重降 1;multi 语义侧强证据门(2026-12-20)。 */
 function voteLabel(voters) {
   const tally = {}, detail = {};
   let total = 0;
@@ -45,7 +46,16 @@ function voteLabel(voters) {
   const [top, n] = entries[0];
   const tied = entries.length > 1 && entries[1][1] === n;
   const topSources = (detail[top] || []).length;
-  const ok = !tied && n >= 2 && topSources >= 2;
+  let ok = !tied && n >= 2 && topSources >= 2;
+  // multi 语义侧强证据门(2026-12-20):与正本同口径——multi 须 l1/l2 投 multi,或决策票 multi 且 conf≥MULTI_SIGN_DECISION_MIN_CONF
+  if (ok && normalizeType(top) === 'multi') {
+    const l1m = voters.l1 && normalizeType(String(voters.l1.type)) === 'multi';
+    const l2m = voters.l2 && normalizeType(String(voters.l2.type)) === 'multi';
+    const d = voters.decision || {};
+    const dm = d.type && normalizeType(String(d.type)) === 'multi';
+    const dConf = d.confidence != null ? Number(d.confidence) : (Number(d.weight) >= 2 ? 1 : -1);
+    if (!(l1m || l2m || (dm && dConf >= MULTI_SIGN_DECISION_MIN_CONF))) ok = false;
+  }
   // 1B(20261119):与正本 autoLabel.voteLabel 同口径——行为票明确相左时否决文本联盟
   const behaviorOpposes = ok && voters.behavior && voters.behavior.type && normalizeType(String(voters.behavior.type)) !== normalizeType(top);
   return { type: (ok && !behaviorOpposes) ? top : null };
@@ -68,7 +78,20 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
     const k = normPromptKey(g.prompt);
     if (k && !gmapText.has(k)) gmapText.set(k, g); // 同 prompt 多行取首条(代签去重后通常唯一)
   }
-  const lookupGolden = (r) => gmapText.get(normPromptKey(r.text)) || gmap.get(r.id) || null;
+  // S2-N1(20261204 夜审,2026-12-20):文本 join 全等未命中后,id 回落必须校验 prompt 身份——
+  // renumberGolden 重排后 eval.id 可能指向另一条 prompt(实测 12/240 行),旧码无条件 gmap.get(r.id) 会错配
+  // 行为票/一致率。身份判据=归一化前缀包含:120 字预览与 golden 全文互为前/后缀(空白收缩造成的边界差异容忍)。
+  const normPromptText = (p) => String(p || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const samePromptPrefix = (a, b) => { const x = normPromptText(a); const y = normPromptText(b); if (!x || !y) return false; return x.startsWith(y) || y.startsWith(x); };
+  const lookupStats = { text: 0, idVerified: 0, idMismatch: 0, none: 0 };
+  const lookupGolden = (r) => {
+    const hit = gmapText.get(normPromptKey(r.text));
+    if (hit) { lookupStats.text += 1; return hit; }
+    const byId = gmap.get(r.id) || null;
+    if (byId && samePromptPrefix(byId.prompt, r.text)) { lookupStats.idVerified += 1; return byId; }
+    if (byId) lookupStats.idMismatch += 1; else lookupStats.none += 1;
+    return null;
+  };
   // 后端列:tev1(ollama systemone)/strands(本地常驻 ONNX q4f16 当前指针;q8 仅历史备档)——同一套标定流程,只换判定列。
   const COL = backend === 'strands' ? 'strands' : 'tev1';
   const rows = evalRows.map((r) => ({
@@ -86,6 +109,7 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
     // 并在报告中明确标成低可信，不能再用“>1200 字为 0”支撑参数变更。
     promptChars: Number.isFinite(Number(r.promptChars)) ? Number(r.promptChars) : String(r.text || '').length,
     hasPromptChars: Number.isFinite(Number(r.promptChars)),
+    gen: r.gen || null, // 20261218-S2-N4:判据代际指纹(守卫第二维;旧 eval 无此列=旧代际)
   })).filter((r) => r.truth === 'R1' || r.truth === 'R2');
 
   // S2-F3(20261118 P2):判定列覆盖率守卫——tev1/knn 列大面积空(曾 8/240)时网格数字无代表性,
@@ -96,6 +120,21 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
   if (coverage < 0.8) {
     console.error(`[guard] 判定列 ${COL} 覆盖率 ${(coverage * 100).toFixed(1)}%(${dmNonEmpty}/${dmTotal})< 80%——网格无代表性,拒出(修好判定链后重跑)`);
     return { refused: true, backend: COL, coverage, nonEmpty: dmNonEmpty, total: dmTotal };
+  }
+  // 20261218-S2-N4(2026-12-20 T2):第二维——判定列代际校验。旧 eval 文件(缺 gen 列或 gen 与当前判据指纹不符)
+  // 是旧代际产物,覆盖率再高也无代表性(20261118-S7-F4 前的 strands 列即此);拒出并点明重跑报告脚本。
+  {
+    const expectedGen = criteriaGeneration(TYPE_CRITERIA);
+    const genRows = rows.filter((r) => r.gen != null && r.gen !== '');
+    const mismatch = genRows.filter((r) => String(r.gen) !== expectedGen).length;
+    if (!genRows.length) {
+      console.error(`[guard] 判定列 ${COL} 为旧代际(缺 gen 列;当前判据指纹 ${expectedGen})——网格无代表性,拒出;先重跑 node test/scripts/decision-model-report.mjs 重生 eval`);
+      return { refused: true, backend: COL, coverage, nonEmpty: dmNonEmpty, total: dmTotal, generation: { expected: expectedGen, found: null, missing: dmTotal, mismatch: 0 } };
+    }
+    if (mismatch > 0) {
+      console.error(`[guard] 判定列 ${COL} 代际不符(${mismatch}/${genRows.length} 行 gen≠${expectedGen})——判据已变,旧票不可复用,拒出;先重跑 node test/scripts/decision-model-report.mjs`);
+      return { refused: true, backend: COL, coverage, nonEmpty: dmNonEmpty, total: dmTotal, generation: { expected: expectedGen, found: null, missing: dmTotal - genRows.length, mismatch } };
+    }
   }
 
   // ---- arm1 网格:窗口 × 置信闸 ----
@@ -198,7 +237,7 @@ export function calibrateProfile({ dataDir = DATA_DIR, backend = 'tev1' } = {}) 
   ].join('\n');
   const out = path.join(dataDir, 'routing', `profile-calibration-${COL}.md`);
   try { fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, lines); } catch { /* 报告写不上不影响结论 */ }
-  return { out, arm1, signing, arm2Candidates, arm2Rows: arm2Rows.length, over1200: over(1200), over800: over(800), legacyLengthRows, backend: COL };
+  return { out, arm1, signing, arm2Candidates, arm2Rows: arm2Rows.length, over1200: over(1200), over800: over(800), legacyLengthRows, lookupStats, backend: COL };
 }
 
 const directRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
