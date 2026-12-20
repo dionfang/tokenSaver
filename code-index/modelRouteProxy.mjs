@@ -158,7 +158,7 @@ function logRRefShadow(usageDir, rec) {
   try {
     fs.mkdirSync(usageDir, { recursive: true });
     fs.appendFileSync(path.join(usageDir, 'r-ref-shadow.jsonl'), JSON.stringify(rec) + '\n');
-  } catch { /* 影子失败不影响路由 */ }
+  } catch (e) { reportUsageWriteFail(e, 'r-ref-shadow'); /* 20261126-S7-F4:影子失败不影响路由但必须计数告警 */ }
 }
 
 // 冷却 TTL 分级(2026-11-03 用户定档,按错误性质而非单纯状态码;从低到高 5min/30min/2h/5h):
@@ -766,9 +766,15 @@ function canonicalToChat(c) {
       else if (blk.type === 'tool_use') toolCalls.push({ id: blk.id, type: 'function', function: { name: blk.name, arguments: JSON.stringify(blk.input ?? {}) } });
       else if (blk.type === 'tool_result') toolMsgs.push({ role: 'tool', tool_call_id: blk.tool_use_id, content: textOf(blk.content) });
     }
-    if (toolCalls.length) messages.push({ role: m.role, content: texts.join('\n') || null, tool_calls: toolCalls });
-    else if (texts.length) messages.push({ role: m.role, content: texts.join('\n') });
-    messages.push(...toolMsgs);
+    if (toolCalls.length) {
+      messages.push({ role: m.role, content: texts.join('\n') || null, tool_calls: toolCalls });
+      messages.push(...toolMsgs);
+    } else {
+      // S14-R2-N1(2026-12-20):tool 消息必须紧跟 assistant tool_calls(OpenAI 契约);
+      // 混合块 [tool_result, text] 时先落 tool 结果,残余文本挪后(语义仍为同轮补充)。
+      messages.push(...toolMsgs);
+      if (texts.length) messages.push({ role: m.role, content: texts.join('\n') });
+    }
   }
   return {
     model: c.model, messages,
@@ -899,9 +905,16 @@ export function synthesizeStream(inboundAdapter, clientBody) {
     return parts.join('');
   }
   if (inboundAdapter.name === 'openai') {
+    // S14-R2-N2(2026-12-20):openai 入站流式跨协议桥此前丢弃 tool_calls(客户端拿 finish_reason=tool_calls
+    // 却无调用体 → 工具链断)。补 delta.tool_calls(整包一次性,index 递增),content 空时置 null。
+    const msg = clientBody.choices?.[0]?.message || {};
+    const delta = { role: 'assistant', content: msg.content ?? null };
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      delta.tool_calls = msg.tool_calls.map((tc, i) => ({ index: i, ...tc }));
+    }
     const chunk = {
       id: clientBody.id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: clientBody.model,
-      choices: [{ index: 0, delta: { content: clientBody.choices?.[0]?.message?.content ?? '' }, finish_reason: clientBody.choices?.[0]?.finish_reason ?? null }],
+      choices: [{ index: 0, delta, finish_reason: clientBody.choices?.[0]?.finish_reason ?? null }],
     };
     return `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`;
   }
@@ -1924,6 +1937,28 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
   // chainsOverride:测试注入的四档位链(生产恒走快照派生)
   const state = new Map(); // convKey → {model,baseRequested,humanTurns,rev}:升档阶段驻留(#1/#5 阶段粘住);rev=提交代次(并发守卫,2026-12-19)
   let phaseRevSeq = 0; // 2026-12-19 P1(20261126-S1-N1 / 20261120-S1-F2):phase 提交代次单源(单调不复用,跨 convKey 比较只同 key 内有效)
+  // 20261126-S7-F4:健康表写失败(磁盘满/权限/路径坏)时的内存冷却兜底——持久化没写进去也要在本进程生效,
+  // 否则下一轮继续打刚失败的模型;healthWithMem 把内存冷却并入读端,冷却到期自动清。
+  const memCool = new Map(); // modelKey → {cooldownUntil, reason, failCount}
+  const healthWithMem = () => {
+    const h = readHealth(healthDataDir);
+    if (!memCool.size) return h;
+    const now = Date.now();
+    h.models = h.models || {};
+    for (const [k, v] of memCool) {
+      if (Number(v.cooldownUntil) > now) { if (!h.models[k] || Number(h.models[k].cooldownUntil) < v.cooldownUntil) h.models[k] = v; }
+      else memCool.delete(k);
+    }
+    return h;
+  };
+  const markHealthChecked = (args) => {
+    const ok = markHealthCool(args);
+    if (ok === false) {
+      // 写失败:内存兜底(本进程生效)+ 告警已在 modelRoute 内限频落 stderr;不阻断当前响应
+      if (args && args.modelKey) memCool.set(args.modelKey, { cooldownUntil: Date.now() + (Number(args.ttlMs) || 30000), reason: `${args.reason || ''}(mem-fallback)`, failCount: 1 });
+    } else if (args && args.modelKey) memCool.delete(args.modelKey); // 持久化成功:内存兜底可清
+    return ok;
+  };
   const autoProtocolLocks = new Map(); // autoSegmentKey → {protocol,generation,pending,established,at};独立于阶段状态
   const sessionL2 = { embedFn: undefined, vectors: undefined }; // L2 融合票缓存(懒初始化:首次 L2 票时挂 embedFn/vectors;l2Live 恒开)
   const shutdownGuard = createShutdownGuard(); // 控制通道鉴权单源(shutdownToken.mjs):/health 与 /shutdown 共用
@@ -2309,7 +2344,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         const tierChains = chainsOverride || deriveTierChains(routeUpstreams, { brandPriority: ro.brandPriority, modelTiers: ro.modelTiers, lightSuffixes: ro.lightSuffixes, providerPriority: ro.providerPriority, providerOrder, primaryModels: ro.primaryModels, aliases: ro.aliases, protocols: poolProtocols });
         retryCtx = { ro, tierChains, providerOrder }; // 留给运行时 429 同轮重选:重跑 resolveTier 档内滑/降档
         // 健康/库存快照每轮读一次:实弹决策与难度裸解析审计共用(此前审计块各自重读一遍,同参数重复计算)
-        const health0 = readHealth(healthDataDir);
+        const health0 = healthWithMem();
         const inventory0 = inventoryFromUpstreams(routeUpstreams);
         const d = decideTarget({
           requestedModel: bodyObj.model, lastKind, diff: diffDecision,
@@ -2542,7 +2577,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         attempts += 1;
         const failedProvider = curUpstream?.providerId || null;
         if (failedProvider && curModel) {
-          markHealthCool({ dataDir: healthDataDir, modelKey: `${failedProvider}/${curModel}`, reason: `${cool}(http ${usage.status ?? '-'})`, ttlMs: coolTtlMs(cool), capMs: COOL_CAP[cool] || coolTtlMs(cool) });
+          markHealthChecked({ dataDir: healthDataDir, modelKey: `${failedProvider}/${curModel}`, reason: `${cool}(http ${usage.status ?? '-'})`, ttlMs: coolTtlMs(cool), capMs: COOL_CAP[cool] || coolTtlMs(cool) });
         }
         // billing 族(配额墙)直降(2026-11-04):额度耗尽时跳过同档同价重试——同档再试一次也要付一份
         // 冷读税(R2 冷读一轮 ≈0.025M R3 等效,口径见 decideTarget 粘住规则注),配额墙不会因换档内成员而解除;transient/config/unknown 保留档内滑动(限流是暂时的)。
@@ -2555,7 +2590,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
         try {
           const r = resolveTier(curSlideTier, {
             cfg: { modelRouting: { chains: retryCtx.tierChains, providerPriority: retryCtx.ro.providerPriority, providerOrder: retryCtx.providerOrder, aliases: retryCtx.ro.aliases } },
-            inventory: inventoryFromUpstreams(routeUpstreams), health: readHealth(healthDataDir),
+            inventory: inventoryFromUpstreams(routeUpstreams), health: healthWithMem(),
             reachable: ({ providerId, model }) => isProxyReachable({ providerId, model, upstreams: routeUpstreams }),
           });
           if (r && r.modelId) { nextModel = r.modelId; nextProvider = r.providerId; if (r.tier) curSlideTier = r.tier; }
@@ -2573,7 +2608,7 @@ export function createProxyServer({ port = PROXY_PORT, upstreamsFile = UPSTREAMS
       }
       // 末次服务的模型若也是可冷却错误(含 allowRetry=false 提交路径),补记冷却,惠及后续轮次
       if (cool && curUpstream?.providerId && curModel) {
-        markHealthCool({ dataDir: healthDataDir, modelKey: `${curUpstream.providerId}/${curModel}`, reason: `${cool}(http ${usage.status ?? '-'})`, ttlMs: coolTtlMs(cool), capMs: COOL_CAP[cool] || coolTtlMs(cool) });
+        markHealthChecked({ dataDir: healthDataDir, modelKey: `${curUpstream.providerId}/${curModel}`, reason: `${cool}(http ${usage.status ?? '-'})`, ttlMs: coolTtlMs(cool), capMs: COOL_CAP[cool] || coolTtlMs(cool) });
       }
       // 同轮重选换过模型:把阶段状态回写成最终实际服务的模型(2026-11-05 修复)——
       // 否则下一轮"阶段延续"又发给刚 429 的模型,每轮白付一次重试。

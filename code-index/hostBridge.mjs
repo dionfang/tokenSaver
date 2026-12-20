@@ -9,7 +9,12 @@ function run(script, args, payload, timeout = 10000) {
       const child = execFile('node', [file, ...args], {
         cwd: payload.cwd, timeout, windowsHide: true, encoding: 'utf8',
       }, (err, stdout) => {
-        if (err) return resolve({});
+        if (err) {
+          // 20261214-S3-N1:运行时不可用(node 不在 PATH → ENOENT/EACCES)不能当成"空结果放行"——
+          // 返回显式标记,由 before() 对安全护栏走 fail-closed(破坏性命令绝不因桥坏而放行)。
+          if (err.code === 'ENOENT' || err.code === 'EACCES') return resolve({ __runnerUnavailable: err.code });
+          return resolve({});
+        }
         // 整体优先；有启动日志时只接受完整 JSON 行，绝不能按最后一个左花括号截断。
         try { return resolve(JSON.parse(stdout) ?? {}); } catch { /* 日志前缀 */ }
         for (const line of stdout.trim().split(/\r?\n/).reverse()) {
@@ -65,9 +70,15 @@ function pipeline(host) {
     return { ...base, hook_event_name: event, tool_name, tool_input };
   }
   async function before(base, name, input) {
-    if (!base.session_id || !input || !['bash', 'shell', 'read', 'grep'].includes(name)) return;
+    if (!input || !['bash', 'shell', 'read', 'grep'].includes(name)) return;
+    // 20261214-S3-N1:无会话 id 时旧实现整体 return(护栏静默放行 fail-open)。
+    // 护栏是安全边界,与是否记台账无关——无 id 仍必须跑 read-guard;破坏性命令(npm deny)照常拦。
+    // session_id 空时不带账本 session 字段仍可判定(accepts no session:read-guard 自身对空 session 有兜底)。
     const p = tool(base, 'PreToolUse', name, input);
-    const out = (await run('read-guard.mjs', args, p)).hookSpecificOutput;
+    const raw = await run('read-guard.mjs', args, p);
+    // 20261214-S3-N1:护栏子进程跑不起来(node 不在 PATH/无权限)→ fail-closed 拒绝,不当放行
+    if (raw?.__runnerUnavailable) return `code-index: 护栏运行时不可用(node ${raw.__runnerUnavailable}),按安全策略拒绝执行`;
+    const out = raw.hookSpecificOutput;
     if (out?.permissionDecision === 'deny') return out.permissionDecisionReason || 'blocked by TokenSaver';
     // 不把归一化的 file_path 或 Claude 专有 head_limit 写回原生工具。
     const upd = out?.updatedInput;

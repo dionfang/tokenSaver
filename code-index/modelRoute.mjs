@@ -843,6 +843,18 @@ export function l2TierRescue(diff, l2, { minConf = 0.8, r3MinConf = 0.85 } = {})
   } catch { return null; }
 }
 
+/** 写失败告警限频(20261126-S7-F4):同 key 60s 只报一次 stderr(遥测计数恒累加),
+ *  避免每次请求失败刷屏;写函数仍返回 boolean(true=成功/false=失败,不抛)。 */
+const routeWriteFail = { lastAt: 0, lastKey: '', count: 0 };
+function reportRouteWriteFail(what, err) {
+  routeWriteFail.count += 1;
+  const key = `${what}|${err && err.code ? err.code : 'ERR'}`;
+  const now = Date.now();
+  if (key === routeWriteFail.lastKey && now - routeWriteFail.lastAt < 60000) return;
+  routeWriteFail.lastKey = key; routeWriteFail.lastAt = now;
+  console.error(`[warn] modelRoute ${what} 写入失败(累计 ${routeWriteFail.count} 次):${key} — ${err && err.message ? err.message : err}`);
+}
+
 /** 影子结果落 shadow 日志(与 L1 的 routing-log 分开,口径不同)。 */export function logShadow({ dataDir = DATA_DIR, prompt = '', result = null } = {}) {
   try {
     const rec = { ts: Date.now(), promptHead: String(prompt || '').slice(0, 200), source: result?.source ?? 'none', type: result?.type ?? null, confidence: result?.confidence ?? 0 };
@@ -850,7 +862,7 @@ export function l2TierRescue(diff, l2, { minConf = 0.8, r3MinConf = 0.85 } = {})
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify(rec) + '\n');
     return true;
-  } catch { return false; }
+  } catch (e) { reportRouteWriteFail('logShadow', e); return false; }
 }
 
 /**
@@ -872,7 +884,7 @@ export function logTierShadow({ dataDir = DATA_DIR, prompt = '', tier = null, ti
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify(rec) + '\n');
     return true;
-  } catch { return false; }
+  } catch (e) { reportRouteWriteFail('logTierShadow', e); return false; }
 }
 
 // ---------- 健康冷却(#8) ----------
@@ -886,14 +898,19 @@ export function cooling(modelKey, health, now = Date.now()) {
   return !!(e && Number(e.cooldownUntil) > now);
 }
 
+/** 健康表锁的租期(20261214-S1-N1):毫秒级临界区不配 6h 的 LOCK_TTL_MS——外部存活 PID 持锁时
+ *  最多 10s 即被接管;等待上限也降到 250ms(原 3000ms 会用 Atomics.wait 卡死代理主线程 ~3s/次)。 */
+const HEALTH_LOCK_TTL_MS = 10 * 1000;
+const HEALTH_LOCK_WAIT_MS = 250;
+
 /** 健康表是跨进程共享文件。整文件读改写会把另一个进程刚写下的冷却键盖掉。
  *  先抢 model-health.json.lock；抢不到则在写前重读，只合并本键，保住对方的键。 */
 function withHealthLock(dataDir, fn) {
   const lockPath = path.join(dataDir, 'model-health.json.lock');
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + HEALTH_LOCK_WAIT_MS;
   let held = false;
   while (Date.now() < deadline) {
-    if (procTakeJsonLock(lockPath)) { held = true; break; }
+    if (procTakeJsonLock(lockPath, { ttlMs: HEALTH_LOCK_TTL_MS })) { held = true; break; }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
   }
   try { return fn(held); }
@@ -931,11 +948,15 @@ export function markHealth({ dataDir = DATA_DIR, modelKey, reason = '', ttlMs = 
       atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
       return true;
     });
-  } catch { return false; }
+  } catch (e) { reportRouteWriteFail('markHealth', e); return false; }
 }
 
 export function clearHealth({ dataDir = DATA_DIR, modelKey } = {}) {
   try {
+    // 20261214-S1-N1:热路径(每次干净成功都调)先读后判——该键不在表里就直接返回,
+    // 不抢锁、不写盘、不 mkdir(旧实现无条件进 withHealthLock,注释「热路径零开销」失真)。
+    const pre = readHealth(dataDir);
+    if (!pre.models || !(modelKey in pre.models)) return true;
     return withHealthLock(dataDir, (held) => {
       const drop = (h) => {
         if (!h.models || !(modelKey in h.models)) return null;
@@ -951,7 +972,7 @@ export function clearHealth({ dataDir = DATA_DIR, modelKey } = {}) {
       atomicWriteFileSync(path.join(dataDir, 'model-health.json'), JSON.stringify(h, null, 2) + '\n');
       return true;
     });
-  } catch { return false; }
+  } catch (e) { reportRouteWriteFail('clearHealth', e); return false; }
 }
 
 // ---------- 降级链解析器(#7) ----------

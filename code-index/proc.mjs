@@ -19,10 +19,11 @@ export function readJsonFile(file) {
   catch { return null; }
 }
 
-export function takeJsonLock(lockPath) {
+export function takeJsonLock(lockPath, { ttlMs = LOCK_TTL_MS } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   // wx-first(2026-11-10 二次审计 P1-5):先尝试原子创建,存在才走"读-验陈-清-重试"一次,
   // 消除"读旧锁→unlink→open(wx)"之间他人新锁被误删的 TOCTOU 窗口。
+  // ttlMs 可覆盖(2026-12-20 S1-N1):短锁(如健康表毫秒级临界区)用短租期,防存活外部 PID 持锁 6h 才回收。
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
@@ -33,7 +34,7 @@ export function takeJsonLock(lockPath) {
       if (!e || e.code !== 'EEXIST') return false;
       let raw = null;
       try { raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch { /* 锁文件损坏视为陈旧 */ }
-      const stale = !raw || !pidAlive(raw.pid) || !Number.isFinite(raw.ts) || Date.now() - raw.ts >= LOCK_TTL_MS;
+      const stale = !raw || !pidAlive(raw.pid) || !Number.isFinite(raw.ts) || Date.now() - raw.ts >= ttlMs;
       if (!stale) return false;
       try { fs.unlinkSync(lockPath); } catch { /* 并发对手已清→下轮 wx 直接成功 */ }
     }
